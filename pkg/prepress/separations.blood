@@ -1,0 +1,4444 @@
+/// CMYK + spot-ink separations (`PlateSet`), ISO 32000-2 §8.6.7 overprint vs
+/// knockout compositing (OPM 0 and OPM 1), ink aliasing and spot-to-process
+/// conversion, ink-coverage % and TAC heatmap analysis, rich-black and
+/// registration-ink checks, and iterative document-rect separation.
+namespace prepress
+
+/// Classification of one separation plate.
+@derive(Copy, Eq, Show)
+pub enum InkKind {
+    Cyan
+    Magenta
+    Yellow
+    Black
+    Spot
+    Registration
+}
+
+pub fn InkKind.tag(k: InkKind) -> str {
+    match k {
+        .Cyan => "cyan",
+        .Magenta => "magenta",
+        .Yellow => "yellow",
+        .Black => "black",
+        .Spot => "spot",
+        .Registration => "registration",
+    }
+}
+
+/// Remapping rule for a spot ink (ink manager: alias or convert to process).
+@derive(Copy, Eq, Show)
+pub enum InkRule {
+    Keep
+    ConvertToProcess
+    /// Redirect onto a process plate (`0=C, 1=M, 2=Y, 3=K`).
+    AliasToProcess(u8)
+    /// Redirect onto another `SpotInk.id` (cycles are rejected).
+    AliasToSpot(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct InkAlias {
+    pub ink_id: u32
+    pub rule: InkRule
+}
+
+/// Metadata for one `R8` plate inside a `PlateSet`.
+@derive(Eq, Show)
+pub struct InkPlateMeta {
+    pub index: u32
+    pub kind: InkKind
+    /// `0` for process plates; `doc.SpotInk.id` for spot plates.
+    pub ink_id: u32
+    pub name: str
+    /// CMYK alternate in `[0, 1]` (used for convert-to-process and metadata).
+    pub alt_cmyk: [f64; 4]
+    /// D50 XYZ alternate for `cms.spot_overprint_xyz` preview compositing.
+    pub alt_xyz_d50: [f64; 3]
+    /// `0.0` = transparent ink, `1.0` = opaque ink.
+    pub solidity: f32 = 0.0f32
+    pub is_registration: bool = false
+    pub visible: bool = true
+}
+
+/// Copyable ink specification for painting onto a `PlateSet`.
+@derive(Copy, Eq, Show)
+pub enum InkPaint {
+    Process { c: f64, m: f64, y: f64, k: f64 }
+    Spot { ink_id: u32, tint: f64 }
+    /// `/Separation /All`: prints identically on every process and spot plate.
+    Registration { tint: f64 }
+}
+
+/// Thresholds defining rich black and 4-color registration black.
+@derive(Copy, Eq, Show)
+pub struct RichBlackCfg {
+    pub min_k: f64 = 0.85
+    pub min_cmy_sum: f64 = 0.15
+    pub reg_min_each: f64 = 0.99
+}
+
+/// Returns `true` when `cmyk` (`0..=1`) is rich black (heavy K boosted by CMY).
+@inline
+pub fn is_rich_black(cmyk: [f64; 4], cfg: RichBlackCfg) -> bool {
+    let c = pr_clamp01(cmyk[0u64])
+    let m = pr_clamp01(cmyk[1u64])
+    let y = pr_clamp01(cmyk[2u64])
+    let k = pr_clamp01(cmyk[3u64])
+    k >= cfg.min_k && (c + m + y) >= cfg.min_cmy_sum
+}
+
+/// Returns `true` when `cmyk` is pure 100% process black (`0/0/0/100`).
+@inline
+pub fn is_pure_black_100(cmyk: [f64; 4]) -> bool {
+    pr_clamp01(cmyk[0u64]) <= 1.0e-4
+        && pr_clamp01(cmyk[1u64]) <= 1.0e-4
+        && pr_clamp01(cmyk[2u64]) <= 1.0e-4
+        && pr_clamp01(cmyk[3u64]) >= 0.999
+}
+
+/// Returns `true` when `cmyk` is 100% on all four process plates (registration-like).
+@inline
+pub fn is_registration_cmyk(cmyk: [f64; 4], cfg: RichBlackCfg) -> bool {
+    let t = geom.clamp_f64(cfg.reg_min_each, 0.5, 1.0)
+    pr_clamp01(cmyk[0u64]) >= t
+        && pr_clamp01(cmyk[1u64]) >= t
+        && pr_clamp01(cmyk[2u64]) >= t
+        && pr_clamp01(cmyk[3u64]) >= t
+}
+
+/// Options controlling `PlateSet` creation and `separate_doc_rect`.
+@derive(Eq, Show)
+pub struct SeparationOpts {
+    pub aliases: Vec<InkAlias> = []
+    pub convert_all_spots: bool = false
+    /// Automatically overprint pure `0/0/0/100` black with OPM 1.
+    pub overprint_black_100: bool = false
+    /// When `false`, disables overprint (forces knockout preview for comparison).
+    pub honor_overprint: bool = true
+    /// Optional explicit overprint mode override (`0` or `1`). When `.None`,
+    /// each paint or stroke keeps its own `overprint_mode` (default `1`).
+    pub opm_override: Option<u8> = .None
+    /// Optional plate-name filter (empty = all plates). Matches process names
+    /// or initials (`C`/`Cyan`, `M`/`Magenta`, `Y`/`Yellow`, `K`/`Black`) and
+    /// spot-ink names case-insensitively. Unknown names return `.UnknownInk`.
+    pub plates: Vec<str> = []
+    /// 4x vertical supersampling for `paint_path` edges.
+    pub anti_alias: bool = true
+    pub tac_limit_pct: f64 = 300.0
+    pub tac_include_spots: bool = false
+    pub rich_black: RichBlackCfg = RichBlackCfg {}
+}
+
+/// ICC-backed (or analytical GCR fallback) RGB <-> CMYK and Lab/XYZ converter.
+pub struct ColorConverter {
+    priv rgb_to_cmyk: Option<cms.Transform>
+    priv cmyk_to_rgb: Option<cms.Transform>
+    pub fallback: cms.CmykFallbackOpts
+    pub has_icc_encode: bool
+    pub has_icc_decode: bool
+    priv xyz_to_srgb: [f64; 9]
+}
+
+pub fn ColorConverter.with_fallback(fallback: cms.CmykFallbackOpts) -> ColorConverter {
+    ColorConverter {
+        rgb_to_cmyk: .None,
+        cmyk_to_rgb: .None,
+        fallback,
+        has_icc_encode: false,
+        has_icc_decode: false,
+        xyz_to_srgb: pr_xyz_d50_to_srgb_mat(),
+    }
+}
+
+pub fn ColorConverter.default() -> ColorConverter {
+    ColorConverter.with_fallback(cms.CmykFallbackOpts {})
+}
+
+/// Builds a converter from parsed `cms.IccProfile`s (`src_rgb` must be RGB,
+/// `dst_cmyk` must be CMYK). If `dst_cmyk` is `A2B`-only (no `B2A`), encoding
+/// falls back cleanly to `cms.srgb_to_cmyk_fallback` and `has_icc_encode` is `false`.
+pub fn ColorConverter.from_profiles(
+    src_rgb: cms.IccProfile,
+    dst_cmyk: cms.IccProfile,
+    opts: cms.TransformOpts,
+    fallback: cms.CmykFallbackOpts,
+) -> Result<ColorConverter, Error> {
+    if !(src_rgb.header.data_space is .Rgb) {
+        return .Err(pr_err(.ColorTransform, "source ICC profile must be RGB"))
+    }
+    if !(dst_cmyk.header.data_space is .Cmyk) {
+        return .Err(pr_err(.ColorTransform, "destination ICC profile must be CMYK"))
+    }
+    let enc: Option<cms.Transform> = .None
+    let has_enc = false
+    if dst_cmyk.select_b2a(opts.intent) is .Some(_) {
+        match cms.Transform.new(src_rgb, dst_cmyk, opts) {
+            .Ok(t) => { enc = .Some(move t); has_enc = true },
+            .Err(_) => {},
+        }
+    }
+    let dec: Option<cms.Transform> = .None
+    let has_dec = false
+    if dst_cmyk.select_a2b(opts.intent) is .Some(_) {
+        match cms.Transform.new(dst_cmyk, src_rgb, opts) {
+            .Ok(t) => { dec = .Some(move t); has_dec = true },
+            .Err(_) => {},
+        }
+    }
+    .Ok(ColorConverter {
+        rgb_to_cmyk: move enc,
+        cmyk_to_rgb: move dec,
+        fallback,
+        has_icc_encode: has_enc,
+        has_icc_decode: has_dec,
+        xyz_to_srgb: pr_xyz_d50_to_srgb_mat(),
+    })
+}
+
+pub fn ColorConverter.srgb_to_cmyk(conv: ColorConverter, srgb: [f64; 3]) -> [f64; 4] {
+    let r = pr_clamp01(srgb[0u64])
+    let g = pr_clamp01(srgb[1u64])
+    let b = pr_clamp01(srgb[2u64])
+    if conv.rgb_to_cmyk is .Some(t) {
+        let inp: [f64; 8] = [r, g, b, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let out = t.eval_one(inp)
+        return [pr_clamp01(out[0u64]), pr_clamp01(out[1u64]), pr_clamp01(out[2u64]), pr_clamp01(out[3u64])]
+    }
+    cms.srgb_to_cmyk_fallback([r, g, b], conv.fallback)
+}
+
+pub fn ColorConverter.cmyk_to_srgb(conv: ColorConverter, cmyk: [f64; 4]) -> [f64; 3] {
+    let c = pr_clamp01(cmyk[0u64])
+    let m = pr_clamp01(cmyk[1u64])
+    let y = pr_clamp01(cmyk[2u64])
+    let k = pr_clamp01(cmyk[3u64])
+    if conv.cmyk_to_rgb is .Some(t) {
+        let inp: [f64; 8] = [c, m, y, k, 0.0, 0.0, 0.0, 0.0]
+        let out = t.eval_one(inp)
+        return [pr_clamp01(out[0u64]), pr_clamp01(out[1u64]), pr_clamp01(out[2u64])]
+    }
+    cms.cmyk_to_srgb_fallback([c, m, y, k], conv.fallback)
+}
+
+pub fn ColorConverter.xyz_d50_to_srgb(conv: ColorConverter, xyz: [f64; 3]) -> [f64; 3] {
+    let lin = cms.mat3_vec(conv.xyz_to_srgb, xyz)
+    [
+        pr_clamp01(geom.linear_to_srgb(pr_clamp01(lin[0u64]))),
+        pr_clamp01(geom.linear_to_srgb(pr_clamp01(lin[1u64]))),
+        pr_clamp01(geom.linear_to_srgb(pr_clamp01(lin[2u64]))),
+    ]
+}
+
+pub fn ColorConverter.srgb_to_xyz_d50(_conv: ColorConverter, srgb: [f64; 3]) -> [f64; 3] {
+    let lin: [f64; 3] = [
+        geom.srgb_to_linear(pr_clamp01(srgb[0u64])),
+        geom.srgb_to_linear(pr_clamp01(srgb[1u64])),
+        geom.srgb_to_linear(pr_clamp01(srgb[2u64])),
+    ]
+    cms.mat3_vec(cms.SRGB_TO_XYZ_D50, lin)
+}
+
+pub fn ColorConverter.color_value_to_xyz_d50(conv: ColorConverter, cv: doc.ColorValue) -> [f64; 3] {
+    match cv {
+        .Lab { l, a_ch, b_ch, alpha: _ } => {
+            cms.lab_to_xyz([
+                geom.clamp_f64(l.to_f64(), 0.0, 100.0),
+                geom.clamp_f64(a_ch.to_f64(), -128.0, 127.0),
+                geom.clamp_f64(b_ch.to_f64(), -128.0, 127.0),
+            ])
+        },
+        .Cmyk { c, m, y, k, a: _ } => {
+            let srgb = conv.cmyk_to_srgb([c.to_f64(), m.to_f64(), y.to_f64(), k.to_f64()])
+            conv.srgb_to_xyz_d50(srgb)
+        },
+        .Gray { k, a: _ } => {
+            let g = pr_clamp01(k.to_f64())
+            conv.srgb_to_xyz_d50([g, g, g])
+        },
+        .Rgb { r, g, b, a: _ } => {
+            conv.srgb_to_xyz_d50([r.to_f64(), g.to_f64(), b.to_f64()])
+        },
+        .Spot { ink_id: _, tint, a: _ } => {
+            let g = 1.0 - pr_clamp01(tint.to_f64()) * 0.5
+            conv.srgb_to_xyz_d50([g, g, g])
+        },
+    }
+}
+
+pub fn ColorConverter.color_value_to_cmyk(conv: ColorConverter, cv: doc.ColorValue) -> [f64; 4] {
+    match cv {
+        .Cmyk { c, m, y, k, a: _ } => [
+            pr_clamp01(c.to_f64()),
+            pr_clamp01(m.to_f64()),
+            pr_clamp01(y.to_f64()),
+            pr_clamp01(k.to_f64()),
+        ],
+        .Gray { k, a: _ } => {
+            // `ColorValue.Gray`: 0 = black (100% K), 1 = white (0% K).
+            [0.0, 0.0, 0.0, 1.0 - pr_clamp01(k.to_f64())]
+        },
+        .Rgb { r, g, b, a: _ } => {
+            conv.srgb_to_cmyk([r.to_f64(), g.to_f64(), b.to_f64()])
+        },
+        .Lab { l, a_ch, b_ch, alpha: _ } => {
+            let xyz = cms.lab_to_xyz([
+                geom.clamp_f64(l.to_f64(), 0.0, 100.0),
+                geom.clamp_f64(a_ch.to_f64(), -128.0, 127.0),
+                geom.clamp_f64(b_ch.to_f64(), -128.0, 127.0),
+            ])
+            let srgb = conv.xyz_d50_to_srgb(xyz)
+            conv.srgb_to_cmyk(srgb)
+        },
+        .Spot { ink_id: _, tint, a: _ } => {
+            [0.0, 0.0, 0.0, pr_clamp01(tint.to_f64())]
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ResolvedSpot {
+    Plate(u64)
+    ProcessAlt([f64; 4])
+    ProcessChannel(u64)
+    Registration
+}
+
+/// Planar `R8` separation buffer: 4 process plates (`C, M, Y, K`) plus up to
+/// `MAX_SPOT_PLATES` spot plates (`0` = 0% ink, `255` = 100% ink).
+pub struct PlateSet {
+    pub w: u32
+    pub h: u32
+    pub metas: Vec<InkPlateMeta>
+    /// Planar ink bytes: plate `p` occupies `p * px .. (p + 1) * px`.
+    pub data: Vec<u8>
+    priv spot_map: Map<u32, ResolvedSpot>
+    pub overprint_black_100: bool
+    pub honor_overprint: bool
+    pub anti_alias: bool
+    pub converted_spot_count: u64
+    pub registration_paint_count: u64
+    pub overprint_white_count: u64
+}
+
+priv fn sp_find_alias(aliases: [InkAlias], ink_id: u32) -> InkRule {
+    for i in 0u64..aliases.len() {
+        if aliases[i].ink_id == ink_id { return aliases[i].rule }
+    }
+    .Keep
+}
+
+/// Allocates a blank (0% ink / paper white) `PlateSet` with CMYK + active spot
+/// plates after resolving ink aliases and spot-to-process conversions.
+pub fn PlateSet.new(
+    w: u32,
+    h: u32,
+    spots: [doc.SpotInk],
+    opts: SeparationOpts,
+    conv: ColorConverter,
+    limits: PrepressLimits,
+) -> Result<PlateSet, Error> {
+    let lim = limits.clamped()
+    if w == 0u32 || h == 0u32 {
+        return .Err(pr_err(.InvalidDimensions, "separation dimensions must be >= 1"))
+    }
+    if w > lim.max_dim || h > lim.max_dim {
+        let big = if w > h { w } else { h }
+        return .Err(pr_err(.LimitExceeded, "separation dimension exceeds max_dim", big.to_u64()))
+    }
+    let .Some(px) = doc.checked_mul_u64(w.to_u64(), h.to_u64()) else {
+        return .Err(pr_err(.LimitExceeded, "separation pixel count overflow"))
+    }
+    if px > lim.max_pixels {
+        return .Err(pr_err(.LimitExceeded, "separation pixel count exceeds max_pixels", px))
+    }
+
+    // Validate alias process channels and detect spot-alias cycles.
+    for i in 0u64..opts.aliases.len() {
+        if opts.aliases[i].rule is .AliasToProcess(ch) && ch >= 4u8 {
+            return .Err(pr_err(.InvalidOption, "AliasToProcess channel must be in 0..=3", ch.to_u64()))
+        }
+    }
+
+    // Index non-deleted spots sorted deterministically by (order, id).
+    let live_idx: Vec<u64> = Vec.new()
+    let id_to_idx: Map<u32, u64> = Map.new()
+    for i in 0u64..spots.len() {
+        if spots[i].deleted { continue }
+        if !id_to_idx.contains(spots[i].id) {
+            id_to_idx.insert(spots[i].id, i)
+            live_idx.push(i)
+        }
+    }
+    live_idx.sort_by({ a, b =>
+        let sa = spots[a]; let sb = spots[b]
+        if sa.order < sb.order { std.Ordering.Less }
+        else if sa.order > sb.order { std.Ordering.Greater }
+        else if sa.id < sb.id { std.Ordering.Less }
+        else if sa.id > sb.id { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+
+    // Initialize 4 process plates.
+    let metas: Vec<InkPlateMeta> = Vec.with_capacity(PROCESS_PLATE_COUNT + live_idx.len())
+    let p_names: [str; 4] = ["Cyan", "Magenta", "Yellow", "Black"]
+    let p_kinds: [InkKind; 4] = [.Cyan, .Magenta, .Yellow, .Black]
+    for pi in 0u64..4u64 {
+        let cm: [f64; 4] = [
+            if pi == 0u64 { 1.0 } else { 0.0 },
+            if pi == 1u64 { 1.0 } else { 0.0 },
+            if pi == 2u64 { 1.0 } else { 0.0 },
+            if pi == 3u64 { 1.0 } else { 0.0 },
+        ]
+        let xyz = conv.srgb_to_xyz_d50(conv.cmyk_to_srgb(cm))
+        metas.push(InkPlateMeta {
+            index: pi.to_u32(),
+            kind: p_kinds[pi],
+            ink_id: 0u32,
+            name: p_names[pi].clone(),
+            alt_cmyk: cm,
+            alt_xyz_d50: xyz,
+            solidity: 0.0f32,
+            is_registration: false,
+            visible: true,
+        })
+    }
+
+    // Resolve each spot ink's terminal target (cycle-checked).
+    let terminal_plate: Map<u32, u64> = Map.new()
+    let spot_map: Map<u32, ResolvedSpot> = Map.new()
+    let converted_count: u64 = 0u64
+    let max_hops = live_idx.len() + 2u64
+
+    for li in 0u64..live_idx.len() {
+        let sp = spots[live_idx[li]]
+        if sp.is_registration {
+            spot_map.insert(sp.id, .Registration)
+            continue
+        }
+        let cur_id = sp.id
+        let hops: u64 = 0u64
+        let seen: Set<u32> = Set.new()
+        let resolved: Option<ResolvedSpot> = .None
+        loop {
+            if seen.contains(cur_id) || hops > max_hops {
+                return .Err(pr_err(.InvalidOption, "cycle detected in spot ink aliases", sp.id.to_u64()))
+            }
+            let _ = seen.insert(cur_id)
+            hops += 1u64
+            let rule = sp_find_alias(opts.aliases.view_of(), cur_id)
+            match rule {
+                .AliasToSpot(target) => {
+                    if !id_to_idx.contains(target) {
+                        return .Err(pr_err(.UnknownInk, "ink alias target spot ink not found", target.to_u64()))
+                    }
+                    cur_id = target
+                },
+                .AliasToProcess(ch) => {
+                    resolved = .Some(.ProcessChannel(ch.to_u64()))
+                    break
+                },
+                .ConvertToProcess => {
+                    let .Some(ti) = id_to_idx.lookup(cur_id) else {
+                        return .Err(pr_err(.UnknownInk, "spot ink not found", cur_id.to_u64()))
+                    }
+                    let alt = conv.color_value_to_cmyk(spots[ti].alternate)
+                    resolved = .Some(.ProcessAlt(alt))
+                    converted_count += 1u64
+                    break
+                },
+                .Keep => {
+                    let .Some(ti) = id_to_idx.lookup(cur_id) else {
+                        return .Err(pr_err(.UnknownInk, "spot ink not found", cur_id.to_u64()))
+                    }
+                    let tsp = spots[ti]
+                    if tsp.is_registration {
+                        resolved = .Some(.Registration)
+                    } else if opts.convert_all_spots {
+                        let alt = conv.color_value_to_cmyk(tsp.alternate)
+                        resolved = .Some(.ProcessAlt(alt))
+                        converted_count += 1u64
+                    } else if terminal_plate.lookup(cur_id) is .Some(pidx) {
+                        resolved = .Some(.Plate(pidx))
+                    } else {
+                        let spot_cnt = metas.len() - PROCESS_PLATE_COUNT
+                        if spot_cnt >= lim.max_spot_plates {
+                            return .Err(pr_err(.TooManyPlates, "spot plate count exceeds limit", spot_cnt + 1u64))
+                        }
+                        let pidx = metas.len()
+                        let alt_cmyk = conv.color_value_to_cmyk(tsp.alternate)
+                        let alt_xyz = conv.color_value_to_xyz_d50(tsp.alternate)
+                        let nm = if tsp.name.is_empty() { "Spot ${tsp.id}" } else { tsp.name.clone() }
+                        metas.push(InkPlateMeta {
+                            index: pidx.to_u32(),
+                            kind: .Spot,
+                            ink_id: tsp.id,
+                            name: nm,
+                            alt_cmyk,
+                            alt_xyz_d50: alt_xyz,
+                            solidity: geom.clamp_f32(tsp.solidity, 0.0f32, 1.0f32),
+                            is_registration: false,
+                            visible: true,
+                        })
+                        terminal_plate.insert(cur_id, pidx)
+                        resolved = .Some(.Plate(pidx))
+                    }
+                    break
+                },
+            }
+        }
+        if resolved is .Some(rs) {
+            spot_map.insert(sp.id, rs)
+        }
+    }
+
+    let n_plates = metas.len()
+    let .Some(total_bytes) = doc.checked_mul_u64(px, n_plates) else {
+        return .Err(pr_err(.LimitExceeded, "separation plate byte count overflow"))
+    }
+    if total_bytes > lim.max_plate_bytes {
+        return .Err(pr_err(.LimitExceeded, "separation plate bytes exceed limit", total_bytes))
+    }
+
+    .Ok(PlateSet {
+        w,
+        h,
+        metas: move metas,
+        data: Vec.filled(total_bytes, 0u8),
+        spot_map: move spot_map,
+        overprint_black_100: opts.overprint_black_100,
+        honor_overprint: opts.honor_overprint,
+        anti_alias: opts.anti_alias,
+        converted_spot_count: converted_count,
+        registration_paint_count: 0u64,
+        overprint_white_count: 0u64,
+    })
+}
+
+@inline
+pub fn PlateSet.plate_count(ps: PlateSet) -> u64 { ps.metas.len() }
+
+@inline
+pub fn PlateSet.pixel_count(ps: PlateSet) -> u64 { ps.w.to_u64() * ps.h.to_u64() }
+
+/// Returns the plate index for a kept `SpotInk.id`, if it has its own plate.
+pub fn PlateSet.spot_plate_index(ps: PlateSet, ink_id: u32) -> Option<u64> {
+    if ps.spot_map.lookup(ink_id) is .Some(rs) {
+        if rs is .Plate(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// Returns `true` when `ink_id` resolves to a known plate, alias, process alternate, or registration ink.
+pub fn PlateSet.has_spot(ps: PlateSet, ink_id: u32) -> bool {
+    ps.spot_map.contains(ink_id)
+}
+
+/// Resolves a list of requested plate names (process initials/names or spot-ink
+/// names, case-insensitive) into a per-plate selection mask. An empty list
+/// selects every plate; any unrecognized name returns `ErrKind.UnknownInk`.
+pub fn PlateSet.resolve_plate_filter(ps: PlateSet, names: [str]) -> Result<Vec<bool>, Error> {
+    let np = ps.metas.len()
+    if names.is_empty() {
+        return .Ok(Vec.filled(np, true))
+    }
+    let keep: Vec<bool> = Vec.filled(np, false)
+    for i in 0u64..names.len() {
+        let raw = names[i].trim()
+        let lo = std.text.ascii_lower_str(raw)
+        let matched = false
+        if lo == "c" || lo == "cyan" {
+            if np > PLATE_C { keep[PLATE_C] = true; matched = true }
+        } else if lo == "m" || lo == "magenta" {
+            if np > PLATE_M { keep[PLATE_M] = true; matched = true }
+        } else if lo == "y" || lo == "yellow" {
+            if np > PLATE_Y { keep[PLATE_Y] = true; matched = true }
+        } else if lo == "k" || lo == "black" || lo == "key" {
+            if np > PLATE_K { keep[PLATE_K] = true; matched = true }
+        } else {
+            for p in 0u64..np {
+                if std.text.ascii_lower_str(ps.metas[p].name.trim()) == lo {
+                    keep[p] = true
+                    matched = true
+                }
+            }
+        }
+        if !matched {
+            return .Err(pr_err(.UnknownInk, "unknown separation plate: ${pr_clean_line(raw, 128u64)}"))
+        }
+    }
+    .Ok(move keep)
+}
+
+pub fn PlateSet.set_plate_visible(mut ps: PlateSet, plate: u64, visible: bool) {
+    if plate < ps.metas.len() {
+        ps.metas[plate].visible = visible
+    }
+}
+
+pub fn PlateSet.plate_bytes(ps: PlateSet, plate: u64) -> [u8] {
+    if plate >= ps.metas.len() { return [] }
+    let px = ps.w.to_u64() * ps.h.to_u64()
+    ps.data.view_of()[(plate * px)..((plate + 1u64) * px)]
+}
+
+@inline
+pub fn PlateSet.sample_u8(ps: PlateSet, plate: u64, x: u32, y: u32) -> u8 {
+    if plate >= ps.metas.len() || x >= ps.w || y >= ps.h { return 0u8 }
+    let px = ps.w.to_u64() * ps.h.to_u64()
+    ps.data[plate * px + y.to_u64() * ps.w.to_u64() + x.to_u64()]
+}
+
+@inline
+pub fn PlateSet.sample_pct(ps: PlateSet, plate: u64, x: u32, y: u32) -> f64 {
+    ps.sample_u8(plate, x, y).to_f64() * (100.0 / 255.0)
+}
+
+/// Per-pixel ink readout (for the Separations panel pointer inspector).
+@derive(Eq, Show)
+pub struct PixelInkSample {
+    pub x: u32
+    pub y: u32
+    /// Ink coverage in percent (`0..=100`) for each plate in `PlateSet.metas` order.
+    pub plate_pct: Vec<f64>
+    pub tac_process_pct: f64
+    pub tac_total_pct: f64
+}
+
+pub fn PlateSet.sample_pixel(ps: PlateSet, x: u32, y: u32) -> PixelInkSample {
+    let np = ps.metas.len()
+    let pcts: Vec<f64> = Vec.with_capacity(np)
+    let tp = 0.0
+    let tt = 0.0
+    for p in 0u64..np {
+        let v = ps.sample_pct(p, x, y)
+        pcts.push(v)
+        if p < PROCESS_PLATE_COUNT { tp += v }
+        tt += v
+    }
+    PixelInkSample { x, y, plate_pct: move pcts, tac_process_pct: tp, tac_total_pct: tt }
+}
+
+@inline
+priv fn sp_blend_u8(dst: u8, target: f64, cov: f64) -> u8 {
+    if cov >= 0.999999 { return pr_to_u8(target) }
+    let d = dst.to_f64() / 255.0
+    pr_to_u8(d + (target - d) * cov)
+}
+
+priv fn sp_paint_idx(
+    mut ps: PlateSet,
+    idx: u64,
+    ink: InkPaint,
+    overprint_in: bool,
+    opm_in: u8,
+    cov_in: f64,
+) {
+    let cov = pr_clamp01(cov_in)
+    if cov <= 0.0 { return }
+    let px = ps.w.to_u64() * ps.h.to_u64()
+    let np = ps.metas.len()
+    let op = ps.honor_overprint && overprint_in
+    let opm = if opm_in == 0u8 { 0u8 } else { 1u8 }
+
+    // Resolve spot aliases / convert-to-process before applying ISO 32000-2 §8.6.7.
+    let eff_ink = ink
+    let spot_plate: Option<u64> = .None
+    if ink is .Spot { ink_id, tint } {
+        let t = pr_clamp01(tint)
+        let .Some(rs) = ps.spot_map.lookup(ink_id) else { return }
+        match rs {
+            .Plate(p) => { spot_plate = .Some(p) },
+            .ProcessAlt(alt) => {
+                eff_ink = .Process {
+                    c: alt[0u64] * t,
+                    m: alt[1u64] * t,
+                    y: alt[2u64] * t,
+                    k: alt[3u64] * t,
+                }
+            },
+            .ProcessChannel(ch) => {
+                eff_ink = .Process {
+                    c: if ch == 0u64 { t } else { 0.0 },
+                    m: if ch == 1u64 { t } else { 0.0 },
+                    y: if ch == 2u64 { t } else { 0.0 },
+                    k: if ch == 3u64 { t } else { 0.0 },
+                }
+            },
+            .Registration => {
+                eff_ink = .Registration { tint: t }
+            },
+        }
+    }
+
+    if spot_plate is .Some(sp_idx) {
+        let t = if ink is .Spot { ink_id: _, tint } { pr_clamp01(tint) } else { 0.0 }
+        if !op {
+            // Knockout: clear all other plates (CMYK + other spots).
+            for p in 0u64..np {
+                let off = p * px + idx
+                if p == sp_idx {
+                    ps.data[off] = sp_blend_u8(ps.data[off], t, cov)
+                } else {
+                    ps.data[off] = sp_blend_u8(ps.data[off], 0.0, cov)
+                }
+            }
+        } else {
+            // Overprint on a Separation spot plate: replace only this spot plate;
+            // leave CMYK and all other spot plates untouched (ISO 32000-2 §8.6.7).
+            let off = sp_idx * px + idx
+            ps.data[off] = sp_blend_u8(ps.data[off], t, cov)
+        }
+        return
+    }
+
+    match eff_ink {
+        .Process { c, m, y, k } => {
+            let vals: [f64; 4] = [pr_clamp01(c), pr_clamp01(m), pr_clamp01(y), pr_clamp01(k)]
+            let use_op = op
+            let use_opm = opm
+            if ps.honor_overprint && ps.overprint_black_100 && is_pure_black_100(vals) {
+                use_op = true
+                use_opm = 1u8
+            }
+            if !use_op {
+                for p in 0u64..4u64 {
+                    let off = p * px + idx
+                    ps.data[off] = sp_blend_u8(ps.data[off], vals[p], cov)
+                }
+                for p in 4u64..np {
+                    let off = p * px + idx
+                    ps.data[off] = sp_blend_u8(ps.data[off], 0.0, cov)
+                }
+            } else {
+                // Overprint: preserve all spot plates.
+                // OPM 1 preserves any process plate whose foreground component is 0.
+                // OPM 0 writes all 4 process plates (including 0 components).
+                for p in 0u64..4u64 {
+                    if use_opm == 1u8 && vals[p] <= 0.0 { continue }
+                    let off = p * px + idx
+                    ps.data[off] = sp_blend_u8(ps.data[off], vals[p], cov)
+                }
+            }
+        },
+        .Registration { tint } => {
+            let t = pr_clamp01(tint)
+            for p in 0u64..np {
+                let off = p * px + idx
+                ps.data[off] = sp_blend_u8(ps.data[off], t, cov)
+            }
+        },
+        .Spot { ink_id: _, tint: _ } => {},
+    }
+}
+
+priv fn sp_note_paint_flags(mut ps: PlateSet, ink: InkPaint, overprint: bool, opm: u8) {
+    match ink {
+        .Registration { tint } => {
+            if tint > 0.0 { ps.registration_paint_count = std.u64.saturating_add(ps.registration_paint_count, 1u64) }
+        },
+        .Spot { ink_id, tint } => {
+            if tint > 0.0 && (ps.spot_map.lookup(ink_id) is .Some(.Registration)) {
+                ps.registration_paint_count = std.u64.saturating_add(ps.registration_paint_count, 1u64)
+            }
+        },
+        .Process { c, m, y, k } => {
+            if overprint && opm != 0u8 && pr_clamp01(c) <= 0.0 && pr_clamp01(m) <= 0.0
+                && pr_clamp01(y) <= 0.0 && pr_clamp01(k) <= 0.0 {
+                ps.overprint_white_count = std.u64.saturating_add(ps.overprint_white_count, 1u64)
+            }
+        },
+    }
+}
+
+/// Paints a single pixel `(x, y)` with coverage `cov` (`0..=1`).
+pub fn PlateSet.paint_pixel(
+    mut ps: PlateSet,
+    x: u32,
+    y: u32,
+    ink: InkPaint,
+    overprint: bool,
+    opm: u8,
+    cov: f64,
+) {
+    if x >= ps.w || y >= ps.h { return }
+    sp_note_paint_flags(mut ps, ink, overprint, opm)
+    sp_paint_idx(mut ps, y.to_u64() * ps.w.to_u64() + x.to_u64(), ink, overprint, opm, cov)
+}
+
+/// Paints an integer-aligned rectangle clipped to the plate bounds.
+pub fn PlateSet.paint_rect(
+    mut ps: PlateSet,
+    x0: i32,
+    y0: i32,
+    rw: i32,
+    rh: i32,
+    ink: InkPaint,
+    overprint: bool,
+    opm: u8,
+    alpha: f64,
+) {
+    if rw <= 0i32 || rh <= 0i32 || alpha <= 0.0 { return }
+    let wi = ps.w.to_i64()
+    let hi = ps.h.to_i64()
+    let ax = if x0.to_i64() < 0i64 { 0i64 } else { x0.to_i64() }
+    let ay = if y0.to_i64() < 0i64 { 0i64 } else { y0.to_i64() }
+    let bx_raw = x0.to_i64() + rw.to_i64()
+    let by_raw = y0.to_i64() + rh.to_i64()
+    let bx = if bx_raw > wi { wi } else { bx_raw }
+    let by = if by_raw > hi { hi } else { by_raw }
+    if ax >= bx || ay >= by { return }
+    sp_note_paint_flags(mut ps, ink, overprint, opm)
+    let wu = ps.w.to_u64()
+    for y in ay.to_u64()..by.to_u64() {
+        let row = y * wu
+        for x in ax.to_u64()..bx.to_u64() {
+            sp_paint_idx(mut ps, row + x, ink, overprint, opm, alpha)
+        }
+    }
+}
+
+/// Paints through an `R8` coverage mask of size `mw x mh` placed at `(x0, y0)`.
+pub fn PlateSet.paint_mask(
+    mut ps: PlateSet,
+    x0: i32,
+    y0: i32,
+    mw: u32,
+    mh: u32,
+    mask: [u8],
+    ink: InkPaint,
+    overprint: bool,
+    opm: u8,
+    alpha: f64,
+) -> Result<(), Error> {
+    let .Some(mpx) = doc.checked_mul_u64(mw.to_u64(), mh.to_u64()) else {
+        return .Err(pr_err(.LimitExceeded, "mask pixel count overflow"))
+    }
+    if mask.len() != mpx {
+        return .Err(pr_err(.BufferLengthMismatch, "mask length mismatch", mask.len()))
+    }
+    if mw == 0u32 || mh == 0u32 || alpha <= 0.0 { return .Ok(()) }
+    sp_note_paint_flags(mut ps, ink, overprint, opm)
+    let wu = ps.w.to_u64()
+    let wi = ps.w.to_i64()
+    let hi = ps.h.to_i64()
+    let mwu = mw.to_u64()
+    for my in 0u64..mh.to_u64() {
+        let dy = y0.to_i64() + my.to_i64()
+        if dy < 0i64 || dy >= hi { continue }
+        let drow = dy.to_u64() * wu
+        let mrow = my * mwu
+        for mx in 0u64..mwu {
+            let dx = x0.to_i64() + mx.to_i64()
+            if dx < 0i64 || dx >= wi { continue }
+            let mv = mask[mrow + mx]
+            if mv == 0u8 { continue }
+            sp_paint_idx(mut ps, drow + dx.to_u64(), ink, overprint, opm, alpha * (mv.to_f64() / 255.0))
+        }
+    }
+    .Ok(())
+}
+
+/// Paints a full-frame interleaved `CMYK8` buffer (`w * h * 4` bytes, `0..255` ink).
+pub fn PlateSet.paint_cmyk_u8(
+    mut ps: PlateSet,
+    cmyk: [u8],
+    overprint: bool,
+    opm: u8,
+    alpha: f64,
+) -> Result<(), Error> {
+    let px = ps.pixel_count()
+    let .Some(expected) = doc.checked_mul_u64(px, 4u64) else {
+        return .Err(pr_err(.LimitExceeded, "CMYK buffer size overflow"))
+    }
+    if cmyk.len() != expected {
+        return .Err(pr_err(.BufferLengthMismatch, "CMYK buffer length mismatch", cmyk.len()))
+    }
+    let inv = 1.0 / 255.0
+    for i in 0u64..px {
+        let off = i * 4u64
+        let ink = InkPaint.Process {
+            c: cmyk[off].to_f64() * inv,
+            m: cmyk[off + 1u64].to_f64() * inv,
+            y: cmyk[off + 2u64].to_f64() * inv,
+            k: cmyk[off + 3u64].to_f64() * inv,
+        }
+        sp_paint_idx(mut ps, i, ink, overprint, opm, alpha)
+    }
+    .Ok(())
+}
+
+/// Paints a `raster.DecodedImage` (straight-alpha sRGB8) into `dst` (plate coords)
+/// converted through `conv` (ICC or analytical GCR fallback).
+pub fn PlateSet.paint_rgba_image(
+    mut ps: PlateSet,
+    img: raster.DecodedImage,
+    dst: geom.Rect,
+    conv: ColorConverter,
+    overprint: bool,
+    opm: u8,
+    alpha: f64,
+    clip: Option<geom.Rect>,
+    mut fuel: Fuel,
+) -> Result<(), Error> {
+    let .Some(ipx) = doc.checked_mul_u64(img.w.to_u64(), img.h.to_u64()) else {
+        return .Err(pr_err(.LimitExceeded, "image pixel count overflow"))
+    }
+    let .Some(expected) = doc.checked_mul_u64(ipx, 4u64) else {
+        return .Err(pr_err(.LimitExceeded, "image byte count overflow"))
+    }
+    if img.rgba.len() != expected {
+        return .Err(pr_err(.BufferLengthMismatch, "DecodedImage RGBA length mismatch", img.rgba.len()))
+    }
+    if img.w == 0u32 || img.h == 0u32 || !dst.is_valid() || dst.w <= 0.0 || dst.h <= 0.0 || alpha <= 0.0 {
+        return .Ok(())
+    }
+    let bounds = geom.Rect.new(0.0, 0.0, ps.w.to_f64(), ps.h.to_f64()).intersect(dst)
+    let r = if clip is .Some(cr) { bounds.intersect(cr) } else { bounds }
+    if r.is_empty() || r.w <= 0.0 || r.h <= 0.0 { return .Ok(()) }
+    let x0 = geom.clamp_f64(std.f64.floor(r.x), 0.0, ps.w.to_f64()).to_u64()
+    let y0 = geom.clamp_f64(std.f64.floor(r.y), 0.0, ps.h.to_f64()).to_u64()
+    let x1 = geom.clamp_f64(std.f64.floor(r.right() + 0.999999), 0.0, ps.w.to_f64()).to_u64()
+    let y1 = geom.clamp_f64(std.f64.floor(r.bottom() + 0.999999), 0.0, ps.h.to_f64()).to_u64()
+    if x0 >= x1 || y0 >= y1 { return .Ok(()) }
+    fuel.charge((x1 - x0) * (y1 - y0))?
+
+    let wu = ps.w.to_u64()
+    let iwu = img.w.to_u64()
+    let iwf = img.w.to_f64()
+    let ihf = img.h.to_f64()
+    let inv = 1.0 / 255.0
+    for y in y0..y1 {
+        let v = ((y.to_f64() + 0.5) - dst.y) / dst.h
+        if v < 0.0 || v >= 1.0 { continue }
+        let sy = std.num.min(std.f64.floor(v * ihf).to_u64(), img.h.to_u64() - 1u64)
+        let drow = y * wu
+        for x in x0..x1 {
+            let u = ((x.to_f64() + 0.5) - dst.x) / dst.w
+            if u < 0.0 || u >= 1.0 { continue }
+            let sx = std.num.min(std.f64.floor(u * iwf).to_u64(), iwu - 1u64)
+            let off = (sy * iwu + sx) * 4u64
+            let sa = img.rgba[off + 3u64]
+            if sa == 0u8 { continue }
+            let cm = conv.srgb_to_cmyk([
+                img.rgba[off].to_f64() * inv,
+                img.rgba[off + 1u64].to_f64() * inv,
+                img.rgba[off + 2u64].to_f64() * inv,
+            ])
+            let ink = InkPaint.Process { c: cm[0u64], m: cm[1u64], y: cm[2u64], k: cm[3u64] }
+            sp_paint_idx(mut ps, drow + x, ink, overprint, opm, alpha * (sa.to_f64() * inv))
+        }
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+priv struct ScanEdge {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    dir: i32
+}
+
+@derive(Copy, Eq, Show)
+priv struct ScanHit {
+    x: f64
+    dir: i32
+}
+
+priv fn sp_prepare_scan(
+    pw: u32,
+    ph: u32,
+    path: doc.VectorData,
+    clip: Option<geom.Rect>,
+    mut fuel: Fuel,
+) -> Result<Option<(geom.Rect, u64, u64, u64, u64, Vec<ScanEdge>)>, Error> {
+    if path.verbs.is_empty() { return .Ok(.None) }
+    let pb = vector.path_bounds(path)
+    if !pb.is_valid() || pb.w <= 0.0 || pb.h <= 0.0 { return .Ok(.None) }
+    let full = geom.Rect.new(0.0, 0.0, pw.to_f64(), ph.to_f64())
+    let cr = if clip is .Some(c) { full.intersect(c) } else { full }
+    let vis = cr.intersect(pb)
+    if vis.is_empty() || vis.w <= 0.0 || vis.h <= 0.0 { return .Ok(.None) }
+
+    let x0 = geom.clamp_f64(std.f64.floor(vis.x), 0.0, pw.to_f64()).to_u64()
+    let y0 = geom.clamp_f64(std.f64.floor(vis.y), 0.0, ph.to_f64()).to_u64()
+    let x1 = geom.clamp_f64(std.f64.floor(vis.right() + 0.999999), 0.0, pw.to_f64()).to_u64()
+    let y1 = geom.clamp_f64(std.f64.floor(vis.bottom() + 0.999999), 0.0, ph.to_f64()).to_u64()
+    if x0 >= x1 || y0 >= y1 { return .Ok(.None) }
+
+    let polys = vector.flatten(path, 0.25)
+    let edges: Vec<ScanEdge> = Vec.new()
+    let ymin_f = y0.to_f64()
+    let ymax_f = y1.to_f64()
+    for pi in 0u64..polys.len() {
+        let pts = polys[pi].pts.view_of()
+        let n = pts.len()
+        if n < 2u64 { continue }
+        fuel.charge(n)?
+        for i in 0u64..n {
+            let a = pts[i]
+            let b = pts[(i + 1u64) % n]
+            if std.f64.abs(a.y - b.y) <= 1.0e-12 { continue }
+            if a.y < b.y {
+                if b.y <= ymin_f || a.y >= ymax_f { continue }
+                edges.push(ScanEdge { x0: a.x, y0: a.y, x1: b.x, y1: b.y, dir: 1i32 })
+            } else {
+                if a.y <= ymin_f || b.y >= ymax_f { continue }
+                edges.push(ScanEdge { x0: b.x, y0: b.y, x1: a.x, y1: a.y, dir: -1i32 })
+            }
+        }
+    }
+    if edges.is_empty() { return .Ok(.None) }
+    .Ok(.Some((cr, x0, y0, x1, y1, move edges)))
+}
+
+priv fn sp_scan_row_cov(
+    edges: [ScanEdge],
+    cr: geom.Rect,
+    x0: u64,
+    x1: u64,
+    y: u64,
+    subs: u64,
+    even_odd: bool,
+    mut row_cov: Vec<f64>,
+    mut hits: Vec<ScanHit>,
+) -> bool {
+    let row_w = x1 - x0
+    let sub_wt = 1.0 / subs.to_f64()
+    let cx0 = cr.x
+    let cx1 = cr.right()
+    for rx in 0u64..row_w { row_cov[rx] = 0.0 }
+    let any_hit = false
+    for s in 0u64..subs {
+        let sy = y.to_f64() + (s.to_f64() + 0.5) * sub_wt
+        if sy < cr.y || sy >= cr.bottom() { continue }
+        hits.clear()
+        for ei in 0u64..edges.len() {
+            let e = edges[ei]
+            if e.y0 <= sy && sy < e.y1 {
+                let t = (sy - e.y0) / (e.y1 - e.y0)
+                hits.push(ScanHit { x: e.x0 + (e.x1 - e.x0) * t, dir: e.dir })
+            }
+        }
+        if hits.len() < 2u64 { continue }
+        hits.sort_by({ a, b =>
+            if a.x < b.x { std.Ordering.Less } else if a.x > b.x { std.Ordering.Greater } else { std.Ordering.Equal }
+        })
+        let wind: i32 = 0i32
+        for hi in 0u64..(hits.len() - 1u64) {
+            wind += hits[hi].dir
+            let inside = if even_odd { (wind & 1i32) != 0i32 } else { wind != 0i32 }
+            if !inside { continue }
+            let sx0 = geom.max_f64(hits[hi].x, cx0)
+            let sx1 = geom.min_f64(hits[hi + 1u64].x, cx1)
+            if sx1 <= sx0 { continue }
+            let ix0 = geom.clamp_f64(std.f64.floor(sx0), x0.to_f64(), x1.to_f64()).to_u64()
+            let ix1 = geom.clamp_f64(std.f64.floor(sx1 + 0.999999), x0.to_f64(), x1.to_f64()).to_u64()
+            for ix in ix0..ix1 {
+                let px0 = ix.to_f64()
+                let px1 = px0 + 1.0
+                let ov = geom.min_f64(sx1, px1) - geom.max_f64(sx0, px0)
+                if ov > 0.0 {
+                    row_cov[ix - x0] += ov * sub_wt
+                    any_hit = true
+                }
+            }
+        }
+    }
+    any_hit
+}
+
+/// Iterative scanline rasterizer for a `doc.VectorData` in plate-pixel coordinates
+/// (supports `EvenOdd` and `NonZero`, optional 4x vertical supersampling).
+pub fn PlateSet.paint_path(
+    mut ps: PlateSet,
+    path: doc.VectorData,
+    ink: InkPaint,
+    overprint: bool,
+    opm: u8,
+    alpha: f64,
+    clip: Option<geom.Rect>,
+    mut fuel: Fuel,
+) -> Result<(), Error> {
+    if alpha <= 0.0 { return .Ok(()) }
+    let .Some((cr, x0, y0, x1, y1, edges)) = sp_prepare_scan(ps.w, ps.h, path, clip, mut fuel)? else {
+        return .Ok(())
+    }
+    sp_note_paint_flags(mut ps, ink, overprint, opm)
+
+    let row_w = x1 - x0
+    let row_cov: Vec<f64> = Vec.filled(row_w, 0.0)
+    let hits: Vec<ScanHit> = Vec.new()
+    let subs: u64 = if ps.anti_alias { 4u64 } else { 1u64 }
+    let even_odd = path.fill_rule is .EvenOdd
+    let wu = ps.w.to_u64()
+
+    for y in y0..y1 {
+        fuel.charge(std.u64.saturating_add(std.u64.saturating_mul(edges.len(), subs), row_w))?
+        if !sp_scan_row_cov(edges.view_of(), cr, x0, x1, y, subs, even_odd, mut row_cov, mut hits) { continue }
+        let drow = y * wu
+        for rx in 0u64..row_w {
+            let c = row_cov[rx]
+            if c > 0.0 {
+                sp_paint_idx(mut ps, drow + x0 + rx, ink, overprint, opm, alpha * pr_clamp01(c))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Per-plate ink coverage statistics.
+@derive(Eq, Show)
+pub struct PlateCoverage {
+    pub index: u32
+    pub name: str
+    pub kind: InkKind
+    pub ink_id: u32
+    /// Mean ink coverage across the whole frame (`0..=100`%).
+    pub mean_pct: f64
+    /// Peak pixel ink coverage (`0..=100`%).
+    pub max_pct: f64
+    /// Number of pixels with non-zero ink on this plate.
+    pub inked_pixels: u64
+    /// Percentage of pixels with non-zero ink (`0..=100`%).
+    pub area_pct: f64
+}
+
+/// Total Area Coverage (TAC) summary across a `PlateSet`.
+@derive(Copy, Eq, Show)
+pub struct TacStats {
+    pub limit_pct: f64
+    pub include_spots: bool
+    pub max_pct: f64
+    pub mean_pct: f64
+    pub max_x: u32
+    pub max_y: u32
+    pub exceed_count: u64
+    pub exceed_pct: f64
+    pub total_pixels: u64
+}
+
+/// Full ink-coverage, TAC, rich-black, and registration-ink report.
+@derive(Eq, Show)
+pub struct InkReport {
+    pub plates: Vec<PlateCoverage>
+    pub tac: TacStats
+    pub rich_black_pixels: u64
+    pub registration_pixels: u64
+    pub registration_paint_count: u64
+    pub overprint_white_count: u64
+    pub converted_spot_count: u64
+    /// `true` when at least one visible printable node, asset, surface, or
+    /// channel could not be measured accurately; suppresses a clean TAC verdict.
+    pub incomplete: bool = false
+    /// Deduplicated affected node/channel IDs (capped at `MAX_INCOMPLETE_NODES`).
+    pub incomplete_nodes: Vec<geom.NodeId> = []
+    /// Deduplicated machine-readable reason codes (capped at `MAX_INCOMPLETE_REASONS`).
+    pub incomplete_reasons: Vec<str> = []
+}
+
+/// Returns `"exceeded"`, `"incomplete"`, or `"ok"`. Never returns `"ok"` when `incomplete`.
+pub fn InkReport.tac_status(r: InkReport) -> str {
+    if r.tac.exceed_count > 0u64 { "exceeded" }
+    else if r.incomplete { "incomplete" }
+    else { "ok" }
+}
+
+/// Returns `true` only when the analysis is complete and no pixel exceeded `tac.limit_pct`.
+pub fn InkReport.tac_passed(r: InkReport) -> bool {
+    !r.incomplete && r.tac.exceed_count == 0u64
+}
+
+pub const MAX_INCOMPLETE_NODES: u64 = 256u64
+pub const MAX_INCOMPLETE_REASONS: u64 = 32u64
+/// One `R8` plate LSB (`100 / 255` = ~0.392%) of quantization tolerance so
+/// per-channel `u8` rounding (e.g. `766 / 255` = 300.39%) does not count as
+/// exceeding a 300% TAC limit.
+pub const TAC_QUANT_TOL_PCT: f64 = 100.0 / 255.0
+
+/// Computes per-plate ink coverage, TAC statistics, rich-black pixel count, and
+/// registration-ink pixel count (using `cms.cmyk_tac` for process TAC).
+pub fn PlateSet.analyze(
+    ps: PlateSet,
+    tac_limit_pct: f64,
+    include_spots: bool,
+    rich_cfg: RichBlackCfg,
+) -> InkReport {
+    let px = ps.pixel_count()
+    let np = ps.metas.len()
+    let wu = ps.w.to_u64()
+    let lim = if std.f64.is_finite(tac_limit_pct) && tac_limit_pct >= 0.0 {
+        tac_limit_pct
+    } else {
+        DEFAULT_TAC_LIMIT_PCT
+    }
+    let inv255 = 1.0 / 255.0
+    let pxf = if px > 0u64 { px.to_f64() } else { 1.0 }
+
+    let plates: Vec<PlateCoverage> = Vec.with_capacity(np)
+    for p in 0u64..np {
+        let base = p * px
+        let sum: u64 = 0u64
+        let mx: u8 = 0u8
+        let inked: u64 = 0u64
+        for i in 0u64..px {
+            let v = ps.data[base + i]
+            if v != 0u8 {
+                sum += v.to_u64()
+                inked += 1u64
+                if v > mx { mx = v }
+            }
+        }
+        let m = ps.metas[p]
+        plates.push(PlateCoverage {
+            index: m.index,
+            name: m.name.clone(),
+            kind: m.kind,
+            ink_id: m.ink_id,
+            mean_pct: (sum.to_f64() / (pxf * 255.0)) * 100.0,
+            max_pct: mx.to_f64() * (100.0 / 255.0),
+            inked_pixels: inked,
+            area_pct: (inked.to_f64() / pxf) * 100.0,
+        })
+    }
+
+    let max_tac = 0.0
+    let sum_tac = 0.0
+    let max_x: u32 = 0u32
+    let max_y: u32 = 0u32
+    let exceed: u64 = 0u64
+    let rich_px: u64 = 0u64
+    let reg_px: u64 = 0u64
+    let reg_u8 = pr_to_u8(geom.clamp_f64(rich_cfg.reg_min_each, 0.5, 1.0))
+
+    for i in 0u64..px {
+        let c = ps.data[i].to_f64() * inv255
+        let m = ps.data[px + i].to_f64() * inv255
+        let y = ps.data[2u64 * px + i].to_f64() * inv255
+        let k = ps.data[3u64 * px + i].to_f64() * inv255
+        let cm: [f64; 4] = [c, m, y, k]
+        let tac = cms.cmyk_tac(cm)
+        if include_spots && np > 4u64 {
+            for p in 4u64..np {
+                tac += ps.data[p * px + i].to_f64() * (100.0 / 255.0)
+            }
+        }
+        sum_tac += tac
+        if tac > max_tac {
+            max_tac = tac
+            max_x = (i % wu).to_u32()
+            max_y = (i / wu).to_u32()
+        }
+        if tac > lim + TAC_QUANT_TOL_PCT + 1.0e-6 {
+            exceed += 1u64
+        }
+        if is_rich_black(cm, rich_cfg) {
+            rich_px += 1u64
+        }
+        if is_registration_cmyk(cm, rich_cfg) {
+            let all_spots = true
+            for p in 4u64..np {
+                if ps.data[p * px + i] < reg_u8 { all_spots = false; break }
+            }
+            if all_spots { reg_px += 1u64 }
+        }
+    }
+
+    InkReport {
+        plates: move plates,
+        tac: TacStats {
+            limit_pct: lim,
+            include_spots,
+            max_pct: max_tac,
+            mean_pct: sum_tac / pxf,
+            max_x,
+            max_y,
+            exceed_count: exceed,
+            exceed_pct: (exceed.to_f64() / pxf) * 100.0,
+            total_pixels: px,
+        },
+        rich_black_pixels: rich_px,
+        registration_pixels: reg_px,
+        registration_paint_count: ps.registration_paint_count,
+        overprint_white_count: ps.overprint_white_count,
+        converted_spot_count: ps.converted_spot_count,
+    }
+}
+
+/// Renders a straight-alpha sRGB8 composite preview of all currently visible
+/// plates (using `cms.spot_overprint_xyz` for spot-ink overprint simulation,
+/// or grayscale density when `single_plate_gray` is `true` and 1 plate is visible).
+pub fn PlateSet.render_preview(
+    ps: PlateSet,
+    conv: ColorConverter,
+    single_plate_gray: bool = false,
+    paper_srgb: [f64; 3] = [1.0, 1.0, 1.0],
+) -> Result<raster.RasterOut, Error> {
+    let px = ps.pixel_count()
+    let .Some(bytes) = doc.checked_mul_u64(px, 4u64) else {
+        return .Err(pr_err(.LimitExceeded, "preview RGBA byte count overflow"))
+    }
+    let np = ps.metas.len()
+    let vis_count: u64 = 0u64
+    let sole_plate: u64 = 0u64
+    for p in 0u64..np {
+        if ps.metas[p].visible {
+            vis_count += 1u64
+            sole_plate = p
+        }
+    }
+    let rgba: Vec<u8> = Vec.filled(bytes, 255u8)
+    if single_plate_gray && vis_count == 1u64 {
+        let base = sole_plate * px
+        for i in 0u64..px {
+            let g = 255u8 - ps.data[base + i]
+            let off = i * 4u64
+            rgba[off] = g
+            rgba[off + 1u64] = g
+            rgba[off + 2u64] = g
+            rgba[off + 3u64] = 255u8
+        }
+        return .Ok(raster.RasterOut { w: ps.w, h: ps.h, rgba: move rgba })
+    }
+
+    let vc = ps.metas[0u64].visible
+    let vm = ps.metas[1u64].visible
+    let vy = ps.metas[2u64].visible
+    let vk = ps.metas[3u64].visible
+    let vis_spots: Vec<u64> = Vec.new()
+    for p in 4u64..np {
+        if ps.metas[p].visible { vis_spots.push(p) }
+    }
+    let pr = pr_clamp01(paper_srgb[0u64])
+    let pg = pr_clamp01(paper_srgb[1u64])
+    let pb = pr_clamp01(paper_srgb[2u64])
+    let inv255 = 1.0 / 255.0
+
+    for i in 0u64..px {
+        let c = if vc { ps.data[i].to_f64() * inv255 } else { 0.0 }
+        let m = if vm { ps.data[px + i].to_f64() * inv255 } else { 0.0 }
+        let y = if vy { ps.data[2u64 * px + i].to_f64() * inv255 } else { 0.0 }
+        let k = if vk { ps.data[3u64 * px + i].to_f64() * inv255 } else { 0.0 }
+        let srgb = conv.cmyk_to_srgb([c, m, y, k])
+        let rgb: [f64; 3] = [srgb[0u64] * pr, srgb[1u64] * pg, srgb[2u64] * pb]
+        if !vis_spots.is_empty() {
+            let any_spot = false
+            for si in 0u64..vis_spots.len() {
+                if ps.data[vis_spots[si] * px + i] != 0u8 { any_spot = true; break }
+            }
+            if any_spot {
+                let xyz = conv.srgb_to_xyz_d50(rgb)
+                for si in 0u64..vis_spots.len() {
+                    let p = vis_spots[si]
+                    let tv = ps.data[p * px + i]
+                    if tv == 0u8 { continue }
+                    let meta = ps.metas[p]
+                    xyz = cms.spot_overprint_xyz(xyz, meta.alt_xyz_d50, tv.to_f64() * inv255, meta.solidity.to_f64())
+                }
+                rgb = conv.xyz_d50_to_srgb(xyz)
+            }
+        }
+        let off = i * 4u64
+        rgba[off] = pr_to_u8(rgb[0u64])
+        rgba[off + 1u64] = pr_to_u8(rgb[1u64])
+        rgba[off + 2u64] = pr_to_u8(rgb[2u64])
+        rgba[off + 3u64] = 255u8
+    }
+    .Ok(raster.RasterOut { w: ps.w, h: ps.h, rgba: move rgba })
+}
+
+/// Renders a straight-alpha RGBA8 TAC warning heatmap overlay. Pixels exceeding
+/// `tac_limit_pct` are tinted with `warn_color_rgb` (alpha ramping from `0.5`
+/// at the limit to `1.0` at `limit + 100%`). When `show_below_limit` is `true`,
+/// in-limit inked pixels receive a subtle cool-to-amber ramp; otherwise `alpha = 0`.
+pub fn PlateSet.render_tac_heatmap(
+    ps: PlateSet,
+    tac_limit_pct: f64,
+    include_spots: bool,
+    warn_color_rgb: u32 = 0xE02D2Du32,
+    show_below_limit: bool = false,
+) -> Result<raster.RasterOut, Error> {
+    let px = ps.pixel_count()
+    let .Some(bytes) = doc.checked_mul_u64(px, 4u64) else {
+        return .Err(pr_err(.LimitExceeded, "TAC heatmap byte count overflow"))
+    }
+    let np = ps.metas.len()
+    let lim = if std.f64.is_finite(tac_limit_pct) && tac_limit_pct > 0.0 {
+        tac_limit_pct
+    } else {
+        DEFAULT_TAC_LIMIT_PCT
+    }
+    let wr = ((warn_color_rgb >> 16u32) & 0xffu32).to_u8()
+    let wg = ((warn_color_rgb >> 8u32) & 0xffu32).to_u8()
+    let wb = (warn_color_rgb & 0xffu32).to_u8()
+    let scale = 100.0 / 255.0
+    let rgba: Vec<u8> = Vec.filled(bytes, 0u8)
+
+    for i in 0u64..px {
+        let tac = (ps.data[i].to_f64()
+            + ps.data[px + i].to_f64()
+            + ps.data[2u64 * px + i].to_f64()
+            + ps.data[3u64 * px + i].to_f64()) * scale
+        if include_spots && np > 4u64 {
+            for p in 4u64..np {
+                tac += ps.data[p * px + i].to_f64() * scale
+            }
+        }
+        let off = i * 4u64
+        if tac > lim + TAC_QUANT_TOL_PCT + 1.0e-6 {
+            let over = pr_clamp01((tac - lim) / 100.0)
+            rgba[off] = wr
+            rgba[off + 1u64] = wg
+            rgba[off + 2u64] = wb
+            rgba[off + 3u64] = pr_to_u8(0.5 + 0.5 * over)
+        } else if show_below_limit && tac > 0.0 {
+            let t = pr_clamp01(tac / lim)
+            // Subtle teal -> amber ramp below threshold.
+            rgba[off] = pr_to_u8(t)
+            rgba[off + 1u64] = pr_to_u8(0.75 * (1.0 - 0.25 * t))
+            rgba[off + 2u64] = pr_to_u8(1.0 - t)
+            rgba[off + 3u64] = pr_to_u8(0.15 + 0.25 * t)
+        }
+    }
+    .Ok(raster.RasterOut { w: ps.w, h: ps.h, rgba: move rgba })
+}
+
+@inline
+priv fn sp_eff_opm(paint_opm: u8, opm_override: Option<u8>) -> u8 {
+    let raw = match opm_override { .Some(v) => v, .None => paint_opm }
+    if raw == 0u8 { 0u8 } else { 1u8 }
+}
+
+/// Resolves a `doc.Paint` (plus optional swatch/variable lookup) into `(InkPaint, alpha, overprint, opm)`.
+priv fn sp_resolve_paint(
+    d: doc.Doc,
+    ctx_id: geom.NodeId,
+    p: doc.Paint,
+    conv: ColorConverter,
+    opm_override: Option<u8>,
+) -> (InkPaint, f64, bool, u8) {
+    let op = false
+    let opm: u8 = 1u8
+    let cv_opt: Option<doc.ColorValue> = .None
+    let tint_mul = 1.0
+    if p.ext is .Some(eb) && !eb.is_empty() {
+        let pe = eb.view()
+        op = pe.overprint
+        opm = pe.overprint_mode
+        tint_mul = pr_clamp01(pe.swatch_tint.to_f64())
+        if pe.color_val is .Some(cv) {
+            cv_opt = .Some(cv)
+        } else if (pe.swatch_id.peer != 0u64 || pe.swatch_id.seq != 0u64) {
+            if d.ext is .Some(db) && !db.is_empty() {
+                let sws = db.view().swatches.view_of()
+                for i in 0u64..sws.len() {
+                    if !sws[i].deleted && sws[i].id == pe.swatch_id {
+                        if sws[i].kind is .Spot && sws[i].spot_ink_id != 0u32 {
+                            cv_opt = .Some(.Spot { ink_id: sws[i].spot_ink_id, tint: tint_mul.to_f32(), a: 1.0f32 })
+                            tint_mul = 1.0
+                        } else {
+                            cv_opt = .Some(sws[i].color)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if cv_opt is .None && p.var_id.is_some() {
+        cv_opt = d.resolve_var_color_value(p.var_id, ctx_id)
+    }
+    let eff_opm = sp_eff_opm(opm, opm_override)
+    let p_op = pr_clamp01(p.opacity.to_f64())
+
+    if cv_opt is .Some(cv) && cv.is_finite() {
+        match cv {
+            .Cmyk { c, m, y, k, a } => {
+                return (
+                    .Process {
+                        c: pr_clamp01(c.to_f64()) * tint_mul,
+                        m: pr_clamp01(m.to_f64()) * tint_mul,
+                        y: pr_clamp01(y.to_f64()) * tint_mul,
+                        k: pr_clamp01(k.to_f64()) * tint_mul,
+                    },
+                    pr_clamp01(a.to_f64()) * p_op,
+                    op,
+                    eff_opm,
+                )
+            },
+            .Spot { ink_id, tint, a } => {
+                return (
+                    .Spot { ink_id, tint: pr_clamp01(tint.to_f64()) * tint_mul },
+                    pr_clamp01(a.to_f64()) * p_op,
+                    op,
+                    eff_opm,
+                )
+            },
+            .Gray { k, a } => {
+                let ink_k = (1.0 - pr_clamp01(k.to_f64())) * tint_mul
+                return (
+                    .Process { c: 0.0, m: 0.0, y: 0.0, k: ink_k },
+                    pr_clamp01(a.to_f64()) * p_op,
+                    op,
+                    eff_opm,
+                )
+            },
+            .Lab { l: _, a_ch: _, b_ch: _, alpha } => {
+                let cm = conv.color_value_to_cmyk(cv)
+                return (
+                    .Process { c: cm[0u64] * tint_mul, m: cm[1u64] * tint_mul, y: cm[2u64] * tint_mul, k: cm[3u64] * tint_mul },
+                    pr_clamp01(alpha.to_f64()) * p_op,
+                    op,
+                    eff_opm,
+                )
+            },
+            .Rgb { r, g, b, a } => {
+                let cm = conv.srgb_to_cmyk([r.to_f64(), g.to_f64(), b.to_f64()])
+                return (
+                    .Process { c: cm[0u64] * tint_mul, m: cm[1u64] * tint_mul, y: cm[2u64] * tint_mul, k: cm[3u64] * tint_mul },
+                    pr_clamp01(a.to_f64()) * p_op,
+                    op,
+                    eff_opm,
+                )
+            },
+        }
+    }
+
+    let col = if p.kind is .Solid { d.resolve_paint_color(p, ctx_id) }
+        else if !p.stops.is_empty() { p.stops[0u64].color }
+        else { p.color }
+    let cm = conv.srgb_to_cmyk([col.r.to_f64(), col.g.to_f64(), col.b.to_f64()])
+    (
+        .Process { c: cm[0u64], m: cm[1u64], y: cm[2u64], k: cm[3u64] },
+        pr_clamp01(col.a.to_f64()) * p_op,
+        op,
+        eff_opm,
+    )
+}
+
+@inline
+priv fn sp_paint_is_gradient(p: doc.Paint) -> bool {
+    (p.kind is .Linear || p.kind is .Radial || p.kind is .Angular || p.kind is .Diamond)
+        && !raster.paint_has_ext_fill(p)
+}
+
+@inline
+priv fn sp_paint_is_native_solid(p: doc.Paint) -> bool {
+    (p.kind is .Solid) && !raster.paint_has_ext_fill(p) && (p.blend is .Normal || p.blend is .PassThrough)
+}
+
+priv fn sp_paint_has_native_ink(d: doc.Doc, ctx_id: geom.NodeId, p: doc.Paint) -> bool {
+    if p.ext is .Some(eb) && !eb.is_empty() {
+        let pe = eb.view()
+        if pe.overprint { return true }
+        if pe.color_val is .Some(cv) && (cv is .Cmyk { .. } || cv is .Spot { .. } || cv is .Gray { .. }) {
+            return true
+        }
+        if pe.swatch_id.is_some() { return true }
+        for i in 0u64..pe.stop_colors.len() {
+            if pe.stop_colors[i] is .Some(cv) && (cv is .Cmyk { .. } || cv is .Spot { .. } || cv is .Gray { .. }) {
+                return true
+            }
+        }
+    }
+    if p.var_id.is_some() {
+        if d.resolve_var_color_value(p.var_id, ctx_id) is .Some(cv) {
+            if cv is .Cmyk { .. } || cv is .Spot { .. } || cv is .Gray { .. } { return true }
+        }
+    }
+    false
+}
+
+priv fn sp_grad_local_uv(u: f64, v: f64, p0: geom.Pt, p1: geom.Pt, p2: geom.Pt) -> (f64, f64) {
+    let ax = p1.x - p0.x
+    let ay = p1.y - p0.y
+    let bx = p2.x - p0.x
+    let by = p2.y - p0.y
+    let dx = u - p0.x
+    let dy = v - p0.y
+    let det = ax * by - ay * bx
+    if std.f64.abs(det) > 1.0e-9 {
+        let inv = 1.0 / det
+        return ((dx * by - dy * bx) * inv, (ax * dy - ay * dx) * inv)
+    }
+    let len_sq = ax * ax + ay * ay
+    if len_sq <= 1.0e-12 { return (0.0, 0.0) }
+    let inv = 1.0 / len_sq
+    ((dx * ax + dy * ay) * inv, (-dx * ay + dy * ax) * inv)
+}
+
+@inline
+priv fn sp_apply_spread(raw_t: f64, spread: doc.SpreadMethod, reverse: bool) -> f64 {
+    let t0 = geom.finite_or(raw_t, 0.0)
+    let t = match spread {
+        .Pad => geom.clamp_f64(t0, 0.0, 1.0),
+        .Repeat => t0 - std.f64.floor(t0),
+        .Reflect => {
+            let m = t0 - 2.0 * std.f64.floor(t0 * 0.5)
+            if m > 1.0 { 2.0 - m } else { m }
+        },
+    }
+    if reverse { 1.0 - t } else { t }
+}
+
+priv fn sp_stop_rgb(d: doc.Doc, ctx_id: geom.NodeId, s: doc.GradStop) -> geom.Color {
+    if s.var_id.is_some() {
+        if d.resolve_var_color(s.var_id, ctx_id) is .Some(c) { return c }
+    }
+    s.color
+}
+
+priv fn sp_stop_cv(p: doc.Paint, idx: u64) -> Option<doc.ColorValue> {
+    if p.ext is .Some(eb) && !eb.is_empty() {
+        let scs = eb.view().stop_colors.view_of()
+        if idx < scs.len() {
+            if scs[idx] is .Some(cv) && cv.is_finite() { return .Some(cv) }
+        }
+    }
+    .None
+}
+
+priv fn sp_stop_single_ink(
+    d: doc.Doc,
+    ctx_id: geom.NodeId,
+    p: doc.Paint,
+    idx: u64,
+    conv: ColorConverter,
+) -> (InkPaint, f64) {
+    if sp_stop_cv(p, idx) is .Some(cv) {
+        match cv {
+            .Cmyk { c, m, y, k, a } => return (
+                .Process { c: pr_clamp01(c.to_f64()), m: pr_clamp01(m.to_f64()), y: pr_clamp01(y.to_f64()), k: pr_clamp01(k.to_f64()) },
+                pr_clamp01(a.to_f64()),
+            ),
+            .Gray { k, a } => return (
+                .Process { c: 0.0, m: 0.0, y: 0.0, k: 1.0 - pr_clamp01(k.to_f64()) },
+                pr_clamp01(a.to_f64()),
+            ),
+            .Spot { ink_id, tint, a } => return (
+                .Spot { ink_id, tint: pr_clamp01(tint.to_f64()) },
+                pr_clamp01(a.to_f64()),
+            ),
+            .Lab { l: _, a_ch: _, b_ch: _, alpha } => {
+                let cm = conv.color_value_to_cmyk(cv)
+                return (.Process { c: cm[0u64], m: cm[1u64], y: cm[2u64], k: cm[3u64] }, pr_clamp01(alpha.to_f64()))
+            },
+            .Rgb { r, g, b, a } => {
+                let cm = conv.srgb_to_cmyk([r.to_f64(), g.to_f64(), b.to_f64()])
+                return (.Process { c: cm[0u64], m: cm[1u64], y: cm[2u64], k: cm[3u64] }, pr_clamp01(a.to_f64()))
+            },
+        }
+    }
+    let col = sp_stop_rgb(d, ctx_id, p.stops[idx])
+    let cm = conv.srgb_to_cmyk([col.r.to_f64(), col.g.to_f64(), col.b.to_f64()])
+    (.Process { c: cm[0u64], m: cm[1u64], y: cm[2u64], k: cm[3u64] }, pr_clamp01(col.a.to_f64()))
+}
+
+priv fn sp_stop_as_cmyk_a(
+    d: doc.Doc,
+    ctx_id: geom.NodeId,
+    p: doc.Paint,
+    idx: u64,
+    conv: ColorConverter,
+) -> ([f64; 4], f64) {
+    let (ink, a) = sp_stop_single_ink(d, ctx_id, p, idx, conv)
+    match ink {
+        .Process { c, m, y, k } => ([c, m, y, k], a),
+        _ => {
+            let col = sp_stop_rgb(d, ctx_id, p.stops[idx])
+            (conv.srgb_to_cmyk([col.r.to_f64(), col.g.to_f64(), col.b.to_f64()]), pr_clamp01(col.a.to_f64()))
+        },
+    }
+}
+
+priv fn sp_eval_grad_ink(
+    d: doc.Doc,
+    ctx_id: geom.NodeId,
+    p: doc.Paint,
+    u_box: f64,
+    v_box: f64,
+    conv: ColorConverter,
+) -> (InkPaint, f64) {
+    let n = p.stops.len()
+    if n == 0u64 {
+        let cm = conv.srgb_to_cmyk([p.color.r.to_f64(), p.color.g.to_f64(), p.color.b.to_f64()])
+        return (.Process { c: cm[0u64], m: cm[1u64], y: cm[2u64], k: cm[3u64] }, pr_clamp01(p.color.a.to_f64()))
+    }
+    if n == 1u64 { return sp_stop_single_ink(d, ctx_id, p, 0u64, conv) }
+
+    let raw_t = match p.kind {
+        .Linear => {
+            let dx = p.p1.x - p.p0.x
+            let dy = p.p1.y - p.p0.y
+            let len_sq = dx * dx + dy * dy
+            if len_sq <= 1.0e-12 { 0.0 } else { ((u_box - p.p0.x) * dx + (v_box - p.p0.y) * dy) / len_sq }
+        },
+        .Radial => {
+            let (gx, gy) = sp_grad_local_uv(u_box, v_box, p.p0, p.p1, p.p2)
+            if p.ext is .Some(eb) && !eb.is_empty() && eb.view().focal is .Some((fx, fy, fr)) {
+                raster.radial_focal_t(gx, gy, fx, fy, fr)
+            } else {
+                std.f64.sqrt(gx * gx + gy * gy)
+            }
+        },
+        .Angular => {
+            let (gx, gy) = sp_grad_local_uv(u_box, v_box, p.p0, p.p1, p.p2)
+            let ang = std.f64.atan2(gy, gx)
+            if ang < 0.0 { (ang + geom.TAU) / geom.TAU } else { ang / geom.TAU }
+        },
+        _ => {
+            let (gx, gy) = sp_grad_local_uv(u_box, v_box, p.p0, p.p1, p.p2)
+            std.f64.abs(gx) + std.f64.abs(gy)
+        },
+    }
+
+    let spread = doc.SpreadMethod.Pad
+    let rev = false
+    let interp = doc.GradInterp.Srgb
+    if p.ext is .Some(eb) && !eb.is_empty() {
+        let ex = eb.view()
+        spread = ex.spread
+        rev = ex.grad_reverse
+        interp = ex.grad_interp
+    }
+    let t = geom.clamp_f32(sp_apply_spread(raw_t, spread, rev).to_f32(), 0.0f32, 1.0f32)
+
+    // Find tightest bracketing stops (handles both sorted and unsorted lists).
+    let lo_idx: Option<u64> = .None
+    let hi_idx: Option<u64> = .None
+    let min_idx: u64 = 0u64
+    let max_idx: u64 = 0u64
+    for i in 0u64..n {
+        let pos = p.stops[i].pos
+        if pos < p.stops[min_idx].pos { min_idx = i }
+        if pos > p.stops[max_idx].pos { max_idx = i }
+        if pos <= t {
+            if lo_idx is .Some(li) {
+                if pos >= p.stops[li].pos { lo_idx = .Some(i) }
+            } else { lo_idx = .Some(i) }
+        }
+        if pos >= t {
+            if hi_idx is .Some(hi) {
+                if pos < p.stops[hi].pos { hi_idx = .Some(i) }
+            } else { hi_idx = .Some(i) }
+        }
+    }
+    let .Some(i0) = lo_idx else { return sp_stop_single_ink(d, ctx_id, p, min_idx, conv) }
+    let .Some(i1) = hi_idx else { return sp_stop_single_ink(d, ctx_id, p, max_idx, conv) }
+    if i0 == i1 { return sp_stop_single_ink(d, ctx_id, p, i0, conv) }
+    let span = p.stops[i1].pos - p.stops[i0].pos
+    if span <= 1.0e-6f32 { return sp_stop_single_ink(d, ctx_id, p, i1, conv) }
+    let u0 = geom.clamp_f64(((t - p.stops[i0].pos) / span).to_f64(), 0.0, 1.0)
+    let mid = if p.ext is .Some(eb) && !eb.is_empty() && i0 < eb.view().grad_midpoints.len() {
+        eb.view().grad_midpoints[i0]
+    } else { 0.0f32 }
+    let u = raster.remap_grad_midpoint(u0, mid)
+
+    let cv0 = sp_stop_cv(p, i0)
+    let cv1 = sp_stop_cv(p, i1)
+    if cv0 is .Some(.Spot { ink_id: id0, tint: t0, a: a0 }) && cv1 is .Some(.Spot { ink_id: id1, tint: t1, a: a1 }) && id0 == id1 {
+        let tint = pr_clamp01(t0.to_f64()) + (pr_clamp01(t1.to_f64()) - pr_clamp01(t0.to_f64())) * u
+        let a = pr_clamp01(a0.to_f64()) + (pr_clamp01(a1.to_f64()) - pr_clamp01(a0.to_f64())) * u
+        return (.Spot { ink_id: id0, tint }, a)
+    }
+    let nat0 = cv0 is .Some(.Cmyk { .. }) || cv0 is .Some(.Gray { .. })
+    let nat1 = cv1 is .Some(.Cmyk { .. }) || cv1 is .Some(.Gray { .. })
+    if nat0 || nat1 {
+        let (c0, a0) = sp_stop_as_cmyk_a(d, ctx_id, p, i0, conv)
+        let (c1, a1) = sp_stop_as_cmyk_a(d, ctx_id, p, i1, conv)
+        return (
+            .Process {
+                c: c0[0u64] + (c1[0u64] - c0[0u64]) * u,
+                m: c0[1u64] + (c1[1u64] - c0[1u64]) * u,
+                y: c0[2u64] + (c1[2u64] - c0[2u64]) * u,
+                k: c0[3u64] + (c1[3u64] - c0[3u64]) * u,
+            },
+            a0 + (a1 - a0) * u,
+        )
+    }
+
+    let c0 = sp_stop_rgb(d, ctx_id, p.stops[i0])
+    let c1 = sp_stop_rgb(d, ctx_id, p.stops[i1])
+    let col = if interp is .Srgb {
+        let uf = u.to_f32()
+        let omt = 1.0f32 - uf
+        let a = c0.a * omt + c1.a * uf
+        if a <= 1.0e-6f32 {
+            geom.Color.clear()
+        } else {
+            let inv_a = 1.0f32 / a
+            geom.Color.new(
+                (c0.r * c0.a * omt + c1.r * c1.a * uf) * inv_a,
+                (c0.g * c0.a * omt + c1.g * c1.a * uf) * inv_a,
+                (c0.b * c0.a * omt + c1.b * c1.a * uf) * inv_a,
+                a,
+            )
+        }
+    } else {
+        vector.interp_color(c0, c1, u, interp)
+    }
+    let cm = conv.srgb_to_cmyk([col.r.to_f64(), col.g.to_f64(), col.b.to_f64()])
+    (.Process { c: cm[0u64], m: cm[1u64], y: cm[2u64], k: cm[3u64] }, pr_clamp01(col.a.to_f64()))
+}
+
+priv fn sp_paint_path_gradient(
+    mut ps: PlateSet,
+    d: doc.Doc,
+    ctx_id: geom.NodeId,
+    path: doc.VectorData,
+    p: doc.Paint,
+    xf: geom.Affine,
+    bw: f64,
+    bh: f64,
+    conv: ColorConverter,
+    overprint: bool,
+    opm: u8,
+    alpha: f64,
+    clip: geom.Rect,
+    mut fuel: Fuel,
+) -> Result<(), Error> {
+    if alpha <= 0.0 { return .Ok(()) }
+    let .Some(inv_xf) = xf.invert() else { return .Ok(()) }
+    let .Some((cr, x0, y0, x1, y1, edges)) = sp_prepare_scan(ps.w, ps.h, path, .Some(clip), mut fuel)? else {
+        return .Ok(())
+    }
+    let row_w = x1 - x0
+    let row_cov: Vec<f64> = Vec.filled(row_w, 0.0)
+    let hits: Vec<ScanHit> = Vec.new()
+    let subs: u64 = if ps.anti_alias { 4u64 } else { 1u64 }
+    let even_odd = path.fill_rule is .EvenOdd
+    let wu = ps.w.to_u64()
+    let inv_w = if bw > 1.0e-9 { 1.0 / bw } else { 0.0 }
+    let inv_h = if bh > 1.0e-9 { 1.0 / bh } else { 0.0 }
+    let p_op = alpha * pr_clamp01(p.opacity.to_f64())
+    for y in y0..y1 {
+        fuel.charge(std.u64.saturating_add(std.u64.saturating_mul(edges.len(), subs), row_w * 2u64))?
+        if !sp_scan_row_cov(edges.view_of(), cr, x0, x1, y, subs, even_odd, mut row_cov, mut hits) { continue }
+        let sy = y.to_f64() + 0.5
+        let drow = y * wu
+        for rx in 0u64..row_w {
+            let cov = row_cov[rx]
+            if cov <= 0.0 { continue }
+            let lp = inv_xf.apply(geom.Pt.new((x0 + rx).to_f64() + 0.5, sy))
+            let (ink, sa) = sp_eval_grad_ink(d, ctx_id, p, lp.x * inv_w, lp.y * inv_h, conv)
+            let eff = p_op * sa * pr_clamp01(cov)
+            if eff > 0.0 {
+                sp_paint_idx(mut ps, drow + x0 + rx, ink, overprint, opm, eff)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Pre-sampled plate-space raster formats supplied by hosts without a live `PhotoStore` in the worker.
+pub const SEP_RASTER_RGBA8: u8 = 0u8
+pub const SEP_RASTER_CMYKA8: u8 = 1u8
+
+/// Pre-sampled tile of one isolated `.Pixel` node in plate-pixel coordinates
+/// (with the node's own `opacity`, `fill_opacity`, alpha plane, and masks baked
+/// into alpha; ancestor opacity is still applied by the plate walker).
+@derive(Eq, Show)
+pub struct SepNodeRaster {
+    /// `SEP_RASTER_RGBA8` (4 B/px straight sRGB) or `SEP_RASTER_CMYKA8` (5 B/px native CMYK + alpha).
+    pub fmt: u8 = 0u8
+    /// `true` when one or more source/mask tiles were paged out or missing.
+    pub incomplete: bool = false
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+/// Extra host-supplied raster inputs for `separate_doc_rect_with_inputs`.
+pub struct SepInputs {
+    pub node_rasters: Map<geom.NodeId, SepNodeRaster> = Map.new()
+    pub missing_nodes: Vec<geom.NodeId> = []
+}
+
+priv struct SepIncomplete {
+    flag: bool = false
+    nodes: Vec<geom.NodeId> = []
+    node_seen: Set<geom.NodeId> = Set.new()
+    reasons: Vec<str> = []
+    reason_seen: Set<str> = Set.new()
+}
+
+priv fn sp_mark_incomplete(mut inc: SepIncomplete, id: geom.NodeId, reason: str) {
+    inc.flag = true
+    if id.is_some() && inc.nodes.len() < MAX_INCOMPLETE_NODES && inc.node_seen.insert(id) {
+        inc.nodes.push(id)
+    }
+    if !reason.is_empty() && inc.reasons.len() < MAX_INCOMPLETE_REASONS && inc.reason_seen.insert(reason.clone()) {
+        inc.reasons.push(reason.clone())
+    }
+}
+
+priv fn sp_clip_tile(pw: u32, ph: u32, clip: geom.Rect, rect: geom.Rect) -> Option<(u32, u32, u32, u32)> {
+    let full = geom.Rect.new(0.0, 0.0, pw.to_f64(), ph.to_f64())
+    let r = full.intersect(clip).intersect(rect)
+    if !r.is_valid() || r.is_empty() || r.w <= 0.0 || r.h <= 0.0 { return .None }
+    let x0 = geom.clamp_f64(std.f64.floor(r.x), 0.0, pw.to_f64()).to_u32()
+    let y0 = geom.clamp_f64(std.f64.floor(r.y), 0.0, ph.to_f64()).to_u32()
+    let x1 = geom.clamp_f64(std.f64.floor(r.right() + 0.999999), 0.0, pw.to_f64()).to_u32()
+    let y1 = geom.clamp_f64(std.f64.floor(r.bottom() + 0.999999), 0.0, ph.to_f64()).to_u32()
+    if x0 >= x1 || y0 >= y1 { return .None }
+    .Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+priv fn sp_paint_rgba_tile(
+    mut ps: PlateSet,
+    tx: u32,
+    ty: u32,
+    tw: u32,
+    th: u32,
+    rgba: [u8],
+    conv: ColorConverter,
+    overprint: bool,
+    opm: u8,
+    alpha: f64,
+    clip: geom.Rect,
+    mut fuel: Fuel,
+) -> Result<(), Error> {
+    let .Some(px) = doc.checked_mul_u64(tw.to_u64(), th.to_u64()) else {
+        return .Err(pr_err(.LimitExceeded, "tile pixel count overflow"))
+    }
+    let .Some(need) = doc.checked_mul_u64(px, 4u64) else {
+        return .Err(pr_err(.LimitExceeded, "tile byte count overflow"))
+    }
+    if rgba.len() != need {
+        return .Err(pr_err(.BufferLengthMismatch, "RGBA tile length mismatch", rgba.len()))
+    }
+    if px == 0u64 || alpha <= 0.0 { return .Ok(()) }
+    fuel.charge(px)?
+    let wu = ps.w.to_u64()
+    let twu = tw.to_u64()
+    let inv = 1.0 / 255.0
+    for ry in 0u64..th.to_u64() {
+        let dy = ty.to_u64() + ry
+        if dy >= ps.h.to_u64() { break }
+        let cy = dy.to_f64() + 0.5
+        if cy < clip.y || cy >= clip.bottom() { continue }
+        let drow = dy * wu
+        let srow = ry * twu
+        for rx in 0u64..twu {
+            let dx = tx.to_u64() + rx
+            if dx >= wu { break }
+            let cx = dx.to_f64() + 0.5
+            if cx < clip.x || cx >= clip.right() { continue }
+            let off = (srow + rx) * 4u64
+            let sa = rgba[off + 3u64]
+            if sa == 0u8 { continue }
+            let cm = conv.srgb_to_cmyk([
+                rgba[off].to_f64() * inv,
+                rgba[off + 1u64].to_f64() * inv,
+                rgba[off + 2u64].to_f64() * inv,
+            ])
+            let ink = InkPaint.Process { c: cm[0u64], m: cm[1u64], y: cm[2u64], k: cm[3u64] }
+            sp_paint_idx(mut ps, drow + dx, ink, overprint, opm, alpha * (sa.to_f64() * inv))
+        }
+    }
+    .Ok(())
+}
+
+priv fn sp_paint_cmyka_tile(
+    mut ps: PlateSet,
+    tx: u32,
+    ty: u32,
+    tw: u32,
+    th: u32,
+    cmyka: [u8],
+    opm: u8,
+    alpha: f64,
+    clip: geom.Rect,
+    mut fuel: Fuel,
+) -> Result<(), Error> {
+    let .Some(px) = doc.checked_mul_u64(tw.to_u64(), th.to_u64()) else {
+        return .Err(pr_err(.LimitExceeded, "CMYKA tile pixel count overflow"))
+    }
+    let .Some(need) = doc.checked_mul_u64(px, 5u64) else {
+        return .Err(pr_err(.LimitExceeded, "CMYKA tile byte count overflow"))
+    }
+    if cmyka.len() != need {
+        return .Err(pr_err(.BufferLengthMismatch, "CMYKA tile length mismatch", cmyka.len()))
+    }
+    if px == 0u64 || alpha <= 0.0 { return .Ok(()) }
+    fuel.charge(px)?
+    let wu = ps.w.to_u64()
+    let twu = tw.to_u64()
+    let inv = 1.0 / 255.0
+    for ry in 0u64..th.to_u64() {
+        let dy = ty.to_u64() + ry
+        if dy >= ps.h.to_u64() { break }
+        let cy = dy.to_f64() + 0.5
+        if cy < clip.y || cy >= clip.bottom() { continue }
+        let drow = dy * wu
+        let srow = ry * twu
+        for rx in 0u64..twu {
+            let dx = tx.to_u64() + rx
+            if dx >= wu { break }
+            let cx = dx.to_f64() + 0.5
+            if cx < clip.x || cx >= clip.right() { continue }
+            let off = (srow + rx) * 5u64
+            let sa = cmyka[off + 4u64]
+            if sa == 0u8 { continue }
+            let ink = InkPaint.Process {
+                c: cmyka[off].to_f64() * inv,
+                m: cmyka[off + 1u64].to_f64() * inv,
+                y: cmyka[off + 2u64].to_f64() * inv,
+                k: cmyka[off + 3u64].to_f64() * inv,
+            }
+            sp_paint_idx(mut ps, drow + dx, ink, false, opm, alpha * (sa.to_f64() * inv))
+        }
+    }
+    .Ok(())
+}
+
+priv fn sp_paint_alpha_tile(
+    mut ps: PlateSet,
+    tx: u32,
+    ty: u32,
+    tw: u32,
+    th: u32,
+    rgba: [u8],
+    ink: InkPaint,
+    overprint: bool,
+    opm: u8,
+    alpha_scale: f64,
+    clip: geom.Rect,
+    mut fuel: Fuel,
+) -> Result<(), Error> {
+    let .Some(px) = doc.checked_mul_u64(tw.to_u64(), th.to_u64()) else {
+        return .Err(pr_err(.LimitExceeded, "alpha tile pixel count overflow"))
+    }
+    if rgba.len() != px * 4u64 || px == 0u64 || alpha_scale <= 0.0 { return .Ok(()) }
+    fuel.charge(px)?
+    sp_note_paint_flags(mut ps, ink, overprint, opm)
+    let wu = ps.w.to_u64()
+    let twu = tw.to_u64()
+    let inv = 1.0 / 255.0
+    for ry in 0u64..th.to_u64() {
+        let dy = ty.to_u64() + ry
+        if dy >= ps.h.to_u64() { break }
+        let cy = dy.to_f64() + 0.5
+        if cy < clip.y || cy >= clip.bottom() { continue }
+        let drow = dy * wu
+        let srow = ry * twu
+        for rx in 0u64..twu {
+            let dx = tx.to_u64() + rx
+            if dx >= wu { break }
+            let cx = dx.to_f64() + 0.5
+            if cx < clip.x || cx >= clip.right() { continue }
+            let sa = rgba[(srow + rx) * 4u64 + 3u64]
+            if sa == 0u8 { continue }
+            sp_paint_idx(mut ps, drow + dx, ink, overprint, opm, pr_clamp01(alpha_scale * (sa.to_f64() * inv)))
+        }
+    }
+    .Ok(())
+}
+
+priv struct SpTileCache {
+    handles: Vec<photo.TileHandle> = []
+    blobs: Vec<Vec<u8>> = []
+    next: u64 = 0u64
+}
+
+priv fn sp_cache_bdt2(arena: photo.TileArena, h: photo.TileHandle, mut cache: SpTileCache) -> Option<u64> {
+    for i in 0u64..cache.handles.len() {
+        if cache.handles[i] == h { return .Some(i) }
+    }
+    let .Some(comp) = arena.compressed_slice(h) else { return .None }
+    let .Ok((_meta, raw)) = photo.decode_bdt2(comp) else { return .None }
+    let cap = 8u64
+    if cache.handles.len() < cap {
+        let idx = cache.handles.len()
+        cache.handles.push(h)
+        cache.blobs.push(move raw)
+        .Some(idx)
+    } else {
+        let idx = cache.next % cap
+        cache.next = (idx + 1u64) % cap
+        cache.handles[idx] = h
+        cache.blobs[idx] = move raw
+        .Some(idx)
+    }
+}
+
+@inline
+priv fn sp_lookup_v2_live(store: photo.PhotoStore, sid: u64) -> Option<u64> {
+    if sid == 0u64 { return .None }
+    if store.surface_v2_idx(sid) is .Some(vi) && !store.surfaces_v2[vi].released {
+        return .Some(vi)
+    }
+    .None
+}
+
+priv fn sp_v2_has_unreadable_tile(arena: photo.TileArena, s: photo.TileSurfaceV2) -> bool {
+    if s.released || s.mips.is_empty() { return false }
+    let keys = s.mips[0u64].keys_view()
+    for i in 0u64..keys.len() {
+        if s.mips[0u64].lookup(keys[i]) is .Some(h) {
+            match arena.loc(h) {
+                .Some(.Solid { .. }) | .Some(.Resident { .. }) | .Some(.Compressed { .. }) => {},
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+@inline
+priv fn sp_decode_cmyk_at(fmt: doc.PixelFormat, src: [u8], at: u64) -> [f64; 4] {
+    if fmt is .Cmyk16U {
+        if at + 8u64 > src.len() { return [0.0, 0.0, 0.0, 0.0] }
+        let inv = 1.0 / 65535.0
+        [
+            std.bytes.load_u16_le(src, at).to_f64() * inv,
+            std.bytes.load_u16_le(src, at + 2u64).to_f64() * inv,
+            std.bytes.load_u16_le(src, at + 4u64).to_f64() * inv,
+            std.bytes.load_u16_le(src, at + 6u64).to_f64() * inv,
+        ]
+    } else {
+        if at + 4u64 > src.len() { return [0.0, 0.0, 0.0, 0.0] }
+        let inv = 1.0 / 255.0
+        [
+            src[at].to_f64() * inv,
+            src[at + 1u64].to_f64() * inv,
+            src[at + 2u64].to_f64() * inv,
+            src[at + 3u64].to_f64() * inv,
+        ]
+    }
+}
+
+priv fn sp_read_v2_cmyk(
+    arena: photo.TileArena,
+    s: photo.TileSurfaceV2,
+    x: i32,
+    y: i32,
+    mut cache: SpTileCache,
+    mut had_fault: bool,
+) -> [f64; 4] {
+    let ts = photo.TILE_SIZE.to_i32()
+    let tx = if x >= 0i32 { x / ts } else { (x - ts + 1i32) / ts }
+    let ty = if y >= 0i32 { y / ts } else { (y - ts + 1i32) / ts }
+    let lx = (x - tx * ts).to_u64()
+    let ly = (y - ty * ts).to_u64()
+    let def_sl: [u8] = s.default_px
+    let .Some(h) = s.get_tile(0u8, tx, ty) else {
+        return sp_decode_cmyk_at(s.fmt, def_sl, 0u64)
+    }
+    if arena.solid_px(h) is .Some(sp) {
+        let sl: [u8] = sp
+        return sp_decode_cmyk_at(s.fmt, sl, 0u64)
+    }
+    let bpp = s.fmt.bytes_per_pixel().to_u64()
+    let at = (ly * photo.TILE_SIZE.to_u64() + lx) * bpp
+    if arena.read_slice(h) is .Some(sl) && at + bpp <= sl.len() {
+        return sp_decode_cmyk_at(s.fmt, sl, at)
+    }
+    if sp_cache_bdt2(arena, h, mut cache) is .Some(ci) && at + bpp <= cache.blobs[ci].len() {
+        return sp_decode_cmyk_at(s.fmt, cache.blobs[ci].view_of(), at)
+    }
+    had_fault = true
+    sp_decode_cmyk_at(s.fmt, def_sl, 0u64)
+}
+
+priv fn sp_read_v2_mask_scalar(
+    arena: photo.TileArena,
+    s: photo.TileSurfaceV2,
+    x: i32,
+    y: i32,
+    mut cache: SpTileCache,
+    mut had_fault: bool,
+) -> f64 {
+    let ts = photo.TILE_SIZE.to_i32()
+    let tx = if x >= 0i32 { x / ts } else { (x - ts + 1i32) / ts }
+    let ty = if y >= 0i32 { y / ts } else { (y - ts + 1i32) / ts }
+    let lx = (x - tx * ts).to_u64()
+    let ly = (y - ty * ts).to_u64()
+    let bpp = s.fmt.bytes_per_pixel().to_u64()
+    let def_sl: [u8] = s.default_px
+    let .Some(h) = s.get_tile(0u8, tx, ty) else {
+        return sp_decode_mask_at(s.fmt, def_sl, 0u64)
+    }
+    if arena.solid_px(h) is .Some(sp) {
+        let sl: [u8] = sp
+        return sp_decode_mask_at(s.fmt, sl, 0u64)
+    }
+    let at = (ly * photo.TILE_SIZE.to_u64() + lx) * bpp
+    if arena.read_slice(h) is .Some(sl) && at + bpp <= sl.len() {
+        return sp_decode_mask_at(s.fmt, sl, at)
+    }
+    if sp_cache_bdt2(arena, h, mut cache) is .Some(ci) && at + bpp <= cache.blobs[ci].len() {
+        return sp_decode_mask_at(s.fmt, cache.blobs[ci].view_of(), at)
+    }
+    had_fault = true
+    0.0
+}
+
+@inline
+priv fn sp_decode_mask_at(fmt: doc.PixelFormat, src: [u8], at: u64) -> f64 {
+    match fmt {
+        .Mask8 | .Gray8 => if at < src.len() { src[at].to_f64() / 255.0 } else { 0.0 },
+        .Mask16U | .Gray16U => if at + 2u64 <= src.len() { std.bytes.load_u16_le(src, at).to_f64() / 65535.0 } else { 0.0 },
+        .Mask16F | .Gray16F => if at + 2u64 <= src.len() { pr_clamp01(photo.f16_to_f32(std.bytes.load_u16_le(src, at)).to_f64()) } else { 0.0 },
+        .Mask32F | .Gray32F => if at + 4u64 <= src.len() { pr_clamp01(std.f32.from_bits(std.bytes.load_u32_le(src, at)).to_f64()) } else { 0.0 },
+        _ => if at < src.len() { src[at].to_f64() / 255.0 } else { 0.0 },
+    }
+}
+
+priv fn sp_check_paint_assets(
+    d: doc.Doc,
+    nid: geom.NodeId,
+    p: doc.Paint,
+    images: Map<str, raster.DecodedImage>,
+    mut inc: SepIncomplete,
+) {
+    if p.kind is .Image && !p.asset_hash.is_empty() && !images.contains(p.asset_hash) {
+        sp_mark_incomplete(mut inc, nid, "missing_image")
+    }
+    if p.ext is .Some(eb) && !eb.is_empty() {
+        let pe = eb.view()
+        if pe.pattern is .Some(pp) && pp.pattern_id.is_some() {
+            if d.ext is .Some(db) && !db.is_empty() {
+                let pats = db.view().patterns.view_of()
+                for i in 0u64..pats.len() {
+                    if !pats[i].deleted && pats[i].id == pp.pattern_id {
+                        if !pats[i].asset_hash.is_empty() && !images.contains(pats[i].asset_hash) {
+                            sp_mark_incomplete(mut inc, nid, "missing_image")
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sp_node_has_vis_fx(n: doc.Node) -> bool {
+    for i in 0u64..n.effects.len() {
+        if n.effects[i].visible { return true }
+    }
+    for i in 0u64..n.adjustments.len() {
+        if n.adjustments[i].visible && n.adjustments[i].opacity > 0.0f32 { return true }
+    }
+    false
+}
+
+priv fn sp_node_has_mask_ext(n: doc.Node) -> bool {
+    if n.ext is .Some(eb) && !eb.is_empty() {
+        let ne = eb.view()
+        if ne.vector_mask is .Some(vb) && !vb.is_empty() && vb.view().enabled { return true }
+        if ne.opacity_mask is .Some(om) && om.enabled && om.mask_node.is_some() { return true }
+    }
+    false
+}
+
+priv fn sp_node_raster_bounds(d: doc.Doc, n: doc.Node, xf: geom.Affine, view_sc: f64) -> geom.Rect {
+    let bw = geom.max_f64(0.0, n.w)
+    let bh = geom.max_f64(0.0, n.h)
+    let local = if n.kind is .Text && n.text is .Some(td) && !(td.auto_resize is .Truncate) && !n.clip_content {
+        let fs = geom.clamp_f64(td.style.font_size, 1.0, 2048.0)
+        let est_w = geom.max_f64(bw, td.content.len().to_f64() * fs)
+        let est_h = geom.max_f64(bh, fs * 2.0)
+        let extra = geom.max_f64(0.0, est_w - bw)
+        geom.Rect.new(-extra, -fs * 0.25, bw + 2.0 * extra, est_h + fs * 0.5)
+    } else {
+        geom.Rect.new(0.0, 0.0, bw, bh)
+    }
+    let r = xf.transform_rect(local)
+    let pad = 2.0
+    for si in 0u64..n.strokes.len() {
+        let st = n.strokes[si]
+        if st.paint.visible && st.weight > 0.0 {
+            pad = geom.max_f64(pad, st.weight * view_sc * 2.0 + 2.0)
+        }
+    }
+    if sp_node_has_vis_fx(n) {
+        let halo = raster.estimate_tile_halo_px(d, n.id, view_sc).to_f64()
+        pad = geom.max_f64(pad, halo + 2.0)
+    }
+    geom.Rect.new(r.x - pad, r.y - pad, r.w + 2.0 * pad, r.h + 2.0 * pad)
+}
+
+priv fn sp_raster_node_into(
+    mut ps: PlateSet,
+    d: doc.Doc,
+    n: doc.Node,
+    world_rect: geom.Rect,
+    xf: geom.Affine,
+    view_sc: f64,
+    clip: geom.Rect,
+    anc_opacity: f64,
+    overprint: bool,
+    opm: u8,
+    store: photo.PhotoStore,
+    images: Map<str, raster.DecodedImage>,
+    conv: ColorConverter,
+    mut inc: SepIncomplete,
+    mut fuel: Fuel,
+) -> Result<(), Error> {
+    let dst = sp_node_raster_bounds(d, n, xf, view_sc)
+    let .Some((tx, ty, tw, th)) = sp_clip_tile(ps.w, ps.h, clip, dst) else { return .Ok(()) }
+    match raster.render_node_rect_tile(d, n.id, world_rect, ps.w, ps.h, tx, ty, tw, th, 0u32, store, images, .None, true) {
+        .Ok(ro) => {
+            if !ro.missing_luts.is_empty() { sp_mark_incomplete(mut inc, n.id, "missing_lut") }
+            sp_paint_rgba_tile(mut ps, tx, ty, ro.w, ro.h, ro.rgba.view_of(), conv, overprint, opm, anc_opacity, clip, mut fuel)
+        },
+        .Err(_) => {
+            sp_mark_incomplete(mut inc, n.id, "raster_failed")
+            .Ok(())
+        },
+    }
+}
+
+priv fn sp_subtree_can_raster_flat(
+    d: doc.Doc,
+    root_id: geom.NodeId,
+    store: photo.PhotoStore,
+    images: Map<str, raster.DecodedImage>,
+    inputs: SepInputs,
+) -> bool {
+    let st: Vec<geom.NodeId> = [root_id]
+    let seen: Set<geom.NodeId> = Set.new()
+    let count = 0u64
+    while st.try_pop() is .Some(id) {
+        if !seen.insert(id) { continue }
+        count += 1u64
+        if count > 4096u64 { return false }
+        let .Some(ni) = d.idx_of(id) else { continue }
+        let n = d.nodes[ni]
+        if n.deleted || !n.visible { continue }
+        if !pr_node_printable(n) { return false }
+        // pkg/raster does not apply `clipped_to_below`; keep those runs in the plate walker.
+        if n.clipped_to_below { return false }
+        if (n.mask is .Vector) && sp_node_is_unpainted_vector_mask(n) && sp_node_has_mask_ext(n) { return false }
+        if inputs.node_rasters.contains(id) { return false }
+        if n.ext is .Some(eb) && !eb.is_empty() {
+            let ne = eb.view()
+            if ne.live_op is .Some(lb) && !lb.is_empty() { return false }
+            if ne.filter_graph is .Some(fb) && !fb.is_empty() { return false }
+            if ne.paint_stack is .Some(pb) && !pb.is_empty() && (!pb.view().items.is_empty() || !pb.view().node_fx.is_empty()) {
+                return false
+            }
+        }
+        if n.kind is .Pixel && n.pixel is .Some(pr) {
+            if pr.surface_id != 0u64 {
+                if sp_lookup_v2_live(store, pr.surface_id) is .Some(vi) {
+                    let fmt = store.surfaces_v2[vi].fmt
+                    if fmt is .Cmyk8 || fmt is .Cmyk16U { return false }
+                    if sp_v2_has_unreadable_tile(store.arena, store.surfaces_v2[vi]) { return false }
+                } else if store.surface_idx(pr.surface_id) is .None {
+                    return false
+                }
+            } else if !pr.source_asset.is_empty() && !images.contains(pr.source_asset) {
+                return false
+            }
+        }
+        for fi in 0u64..n.fills.len() {
+            let fp = n.fills[fi]
+            if !fp.visible || fp.opacity <= 0.0f32 { continue }
+            if sp_paint_has_native_ink(d, id, fp) { return false }
+            if fp.kind is .Image && (fp.asset_hash.is_empty() || !images.contains(fp.asset_hash)) { return false }
+        }
+        for si in 0u64..n.strokes.len() {
+            let sk = n.strokes[si]
+            if !sk.paint.visible || sk.paint.opacity <= 0.0f32 || sk.weight <= 0.0 { continue }
+            if sp_paint_has_native_ink(d, id, sk.paint) { return false }
+            if sk.paint.kind is .Image && (sk.paint.asset_hash.is_empty() || !images.contains(sk.paint.asset_hash)) { return false }
+            if sk.ext is .Some(sb) && !sb.is_empty() && sb.view().overprint { return false }
+        }
+        if !(n.kind is .Boolean) {
+            for ci in 0u64..n.children.len() { st.push(n.children[ci]) }
+        }
+    }
+    true
+}
+
+priv fn sp_paint_cmyk_v2_node(
+    mut ps: PlateSet,
+    d: doc.Doc,
+    n: doc.Node,
+    pr: doc.PixelRef,
+    vi: u64,
+    world_rect: geom.Rect,
+    xf: geom.Affine,
+    clip: geom.Rect,
+    anc_opacity: f64,
+    opm: u8,
+    store: photo.PhotoStore,
+    images: Map<str, raster.DecodedImage>,
+    mut inc: SepIncomplete,
+    mut fuel: Fuel,
+) -> Result<(), Error> {
+    if n.w <= 0.0 || n.h <= 0.0 { return .Ok(()) }
+    let .Some(inv_xf) = xf.invert() else { return .Ok(()) }
+    let dst = xf.transform_rect(geom.Rect.new(0.0, 0.0, n.w, n.h))
+    let .Some((tx, ty, tw, th)) = sp_clip_tile(ps.w, ps.h, clip, dst) else { return .Ok(()) }
+    let sv2 = store.surfaces_v2[vi]
+    let sw = if sv2.width > 0u32 { sv2.width } else { pr.width }
+    let sh = if sv2.height > 0u32 { sv2.height } else { pr.height }
+    if sw == 0u32 || sh == 0u32 { return .Ok(()) }
+
+    if sv2.alpha_plane_id != 0u64 {
+        if sp_lookup_v2_live(store, sv2.alpha_plane_id) is .Some(ai) {
+            if sp_v2_has_unreadable_tile(store.arena, store.surfaces_v2[ai]) {
+                sp_mark_incomplete(mut inc, n.id, "paged_surface")
+            }
+        } else if store.mask_idx(sv2.alpha_plane_id) is .None {
+            sp_mark_incomplete(mut inc, n.id, "missing_mask")
+        }
+    }
+    if pr.mask_enabled && pr.mask_surface_id != 0u64 {
+        if sp_lookup_v2_live(store, pr.mask_surface_id) is .Some(mi) {
+            if sp_v2_has_unreadable_tile(store.arena, store.surfaces_v2[mi]) {
+                sp_mark_incomplete(mut inc, n.id, "paged_surface")
+            }
+        } else if store.mask_idx(pr.mask_surface_id) is .None {
+            sp_mark_incomplete(mut inc, n.id, "missing_mask")
+        }
+    }
+
+    // Reuse pkg/raster solely for exact per-pixel coverage (alpha plane, v1/v2 mask,
+    // invert/density, corner radii, vector/opacity masks, node & fill opacity).
+    let .Ok(ro) = raster.render_node_rect_tile(d, n.id, world_rect, ps.w, ps.h, tx, ty, tw, th, 0u32, store, images, .None, false) else {
+        sp_mark_incomplete(mut inc, n.id, "raster_failed")
+        return .Ok(())
+    }
+    let px = tw.to_u64() * th.to_u64()
+    if ro.rgba.len() != px * 4u64 {
+        sp_mark_incomplete(mut inc, n.id, "raster_failed")
+        return .Ok(())
+    }
+    fuel.charge(px)?
+    let cache = SpTileCache {}
+    let had_fault = false
+    let wu = ps.w.to_u64()
+    let twu = tw.to_u64()
+    let inv = 1.0 / 255.0
+    let (cx0, cy0, cw, ch) = if pr.crop_rect is .Some(cr) && cr.w > 0i32 && cr.h > 0i32 {
+        (cr.x.to_f64(), cr.y.to_f64(), cr.w.to_f64(), cr.h.to_f64())
+    } else {
+        (0.0f64, 0.0f64, sw.to_f64(), sh.to_f64())
+    }
+    let max_sx = (sw - 1u32).to_f64()
+    let max_sy = (sh - 1u32).to_f64()
+    for ry in 0u64..th.to_u64() {
+        let dy = ty.to_u64() + ry
+        let py = dy.to_f64() + 0.5
+        if py < clip.y || py >= clip.bottom() { continue }
+        let drow = dy * wu
+        let srow = ry * twu
+        for rx in 0u64..twu {
+            let dx = tx.to_u64() + rx
+            let pxf = dx.to_f64() + 0.5
+            if pxf < clip.x || pxf >= clip.right() { continue }
+            let a_u8 = ro.rgba[(srow + rx) * 4u64 + 3u64]
+            if a_u8 == 0u8 { continue }
+            let lp = inv_xf.apply(geom.Pt.new(pxf, py))
+            let u = geom.clamp_f64(lp.x / n.w, 0.0, 1.0)
+            let v = geom.clamp_f64(lp.y / n.h, 0.0, 1.0)
+            let sxi = geom.clamp_f64(std.f64.floor(cx0 + u * cw), 0.0, max_sx).to_i32()
+            let syi = geom.clamp_f64(std.f64.floor(cy0 + v * ch), 0.0, max_sy).to_i32()
+            let cm = sp_read_v2_cmyk(store.arena, sv2, sxi, syi, mut cache, mut had_fault)
+            let ink = InkPaint.Process { c: cm[0u64], m: cm[1u64], y: cm[2u64], k: cm[3u64] }
+            sp_paint_idx(mut ps, drow + dx, ink, false, opm, anc_opacity * (a_u8.to_f64() * inv))
+        }
+    }
+    if had_fault { sp_mark_incomplete(mut inc, n.id, "paged_surface") }
+    .Ok(())
+}
+
+priv fn sp_paint_spot_channels(
+    mut ps: PlateSet,
+    d: doc.Doc,
+    w2p: geom.Affine,
+    store: photo.PhotoStore,
+    mut inc: SepIncomplete,
+    mut fuel: Fuel,
+) -> Result<(), Error> {
+    let .Some(eb) = d.ext else { return .Ok(()) }
+    if eb.is_empty() { return .Ok(()) }
+    let ev = eb.view()
+    if ev.channels.is_empty() { return .Ok(()) }
+    let .Some(inv_v) = w2p.invert() else { return .Ok(()) }
+    let full = geom.Rect.new(0.0, 0.0, ps.w.to_f64(), ps.h.to_f64())
+    let cache = SpTileCache {}
+    let wu = ps.w.to_u64()
+    for ci in 0u64..ev.channels.len() {
+        let ch = ev.channels[ci]
+        if ch.deleted || !ch.visible || !(ch.kind is .Spot) || ch.surface_id == 0u64 { continue }
+        if ch.spot_ink_id == 0u32 || !ps.has_spot(ch.spot_ink_id) {
+            sp_mark_incomplete(mut inc, ch.id, "unknown_spot_ink")
+            continue
+        }
+        let m_v2 = sp_lookup_v2_live(store, ch.surface_id)
+        let m_v1: Option<u64> = if m_v2 is .None { store.mask_idx(ch.surface_id) } else { .None }
+        if m_v2 is .None && m_v1 is .None {
+            sp_mark_incomplete(mut inc, ch.id, "missing_spot_channel")
+            continue
+        }
+        let (sw, sh) = if m_v2 is .Some(vi) {
+            (store.surfaces_v2[vi].width, store.surfaces_v2[vi].height)
+        } else if m_v1 is .Some(mi) {
+            (store.masks[mi].width, store.masks[mi].height)
+        } else { (0u32, 0u32) }
+        if sw == 0u32 || sh == 0u32 { continue }
+        let dst = w2p.transform_rect(geom.Rect.new(0.0f64, 0.0f64, sw.to_f64(), sh.to_f64()))
+        let .Some((tx, ty, tw, th)) = sp_clip_tile(ps.w, ps.h, full, dst) else { continue }
+        fuel.charge(tw.to_u64() * th.to_u64())?
+        let had_fault = false
+        for ry in 0u64..th.to_u64() {
+            let dy = ty.to_u64() + ry
+            let py = dy.to_f64() + 0.5
+            let drow = dy * wu
+            for rx in 0u64..tw.to_u64() {
+                let dx = tx.to_u64() + rx
+                let wp = inv_v.apply(geom.Pt.new(dx.to_f64() + 0.5, py))
+                if wp.x < 0.0 || wp.y < 0.0 || wp.x >= sw.to_f64() || wp.y >= sh.to_f64() { continue }
+                let sxi = std.f64.floor(wp.x).to_i32()
+                let syi = std.f64.floor(wp.y).to_i32()
+                let tint = if m_v2 is .Some(vi) {
+                    sp_read_v2_mask_scalar(store.arena, store.surfaces_v2[vi], sxi, syi, mut cache, mut had_fault)
+                } else if m_v1 is .Some(mi) {
+                    store.masks[mi].get(store.arena, sxi, syi).to_f64() / 255.0
+                } else { 0.0 }
+                if tint > 0.0005 {
+                    sp_paint_idx(mut ps, drow + dx, .Spot { ink_id: ch.spot_ink_id, tint }, true, 1u8, 1.0)
+                }
+            }
+        }
+        if had_fault { sp_mark_incomplete(mut inc, ch.id, "paged_surface") }
+    }
+    .Ok(())
+}
+
+/// Output of `separate_doc_rect`.
+pub struct SeparationResult {
+    pub plates: PlateSet
+    pub report: InkReport
+    pub used_cmyk_fallback: bool
+    /// Mirrors `report.incomplete`: `true` when any visible content could not be measured.
+    pub incomplete: bool = false
+    pub nodes_visited: u64
+    pub fuel_used: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SepFrame {
+    id: geom.NodeId
+    depth: u32
+    opacity: f64
+    clip: geom.Rect
+}
+
+/// Active saved-backdrop mask scope for a sibling `MaskKind` or `clipped_to_below` run.
+/// The run paints directly into `ps` clipped to `[x, y, w, h]` (preserving native
+/// CMYK, spot, overprint, and nested masks); `sp_pop_mask_scope` blends the result
+/// back over `saved` using `mask * opacity`.
+priv struct SepMaskScope {
+    x: u32
+    y: u32
+    w: u32
+    h: u32
+    opacity: f64
+    bytes: u64
+    mask: Vec<u8>
+    saved: Vec<u8>
+}
+
+priv enum SepMaskBuild {
+    Active(SepMaskScope)
+    Empty
+    Unmeasurable
+}
+
+@derive(Copy, Eq, Show)
+priv enum SepWork {
+    Node { id: geom.NodeId, depth: u32, opacity: f64, clip: geom.Rect }
+    Children {
+        parent_id: geom.NodeId
+        step: u64
+        depth: u32
+        opacity: f64
+        clip: geom.Rect
+        /// `0` = none, `1` = active scope on `mask_scopes`, `2` = empty mask (skip run),
+        /// `3` = unmeasurable mask (already marked incomplete).
+        mask_state: u8
+        mask_clip: geom.Rect
+    }
+    SeedClipBase
+    PopMask
+}
+
+@inline
+priv fn sp_node_opacity_mask_id(n: doc.Node) -> geom.NodeId {
+    if n.ext is .Some(eb) && !eb.is_empty() {
+        if eb.view().opacity_mask is .Some(om) && om.enabled && om.mask_node.is_some() {
+            return om.mask_node
+        }
+    }
+    geom.NodeId.none()
+}
+
+/// Matches `pkg/raster`'s `rs_node_is_unpainted_vector_mask`.
+priv fn sp_node_is_unpainted_vector_mask(n: doc.Node) -> bool {
+    let is_shape = match n.kind {
+        .Rect | .Ellipse | .Polygon | .Star | .Vector | .Boolean => true,
+        .Frame | .Section | .Component | .ComponentSet | .Instance => n.children.is_empty(),
+        _ => false,
+    }
+    if !is_shape { return false }
+    for i in 0u64..n.fills.len() {
+        let f = n.fills[i]
+        if f.visible && f.opacity > 0.0005f32 && (!(f.kind is .Solid) || f.color.a > 0.0005f32) {
+            return false
+        }
+    }
+    for i in 0u64..n.strokes.len() {
+        let s = n.strokes[i]
+        if s.paint.visible && s.paint.opacity > 0.0005f32 && s.weight > 0.0 {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpBoolTask {
+    Visit { id: geom.NodeId, depth: u32, apply_xf: bool }
+    Combine { op: doc.BoolOp, start: u64, xf: geom.Affine, apply_xf: bool }
+}
+
+/// Iterative counterpart of `pkg/raster`'s `node_to_vector_data` (zero recursion).
+/// Returns `.None` if an unbaked boolean tree exceeds depth or node bounds.
+priv fn sp_eval_mask_vector_data(d: doc.Doc, root: doc.Node, tol: f64) -> Option<doc.VectorData> {
+    if root.kind is .Vector {
+        return .Some(if root.vector is .Some(v) { v.clone() } else { doc.VectorData {} })
+    }
+    if !(root.kind is .Boolean) {
+        return .Some(vector.shape_to_path(root.kind, root.w, root.h, root.radii, root.shape))
+    }
+    if root.vector is .Some(v) && !v.verbs.is_empty() {
+        return .Some(v.clone())
+    }
+    let tasks: Vec<SpBoolTask> = [.Visit { id: root.id, depth: 0u32, apply_xf: false }]
+    let vals: Vec<doc.VectorData> = []
+    let count = 0u64
+    while tasks.try_pop() is .Some(t) {
+        match t {
+            .Visit { id, depth, apply_xf } => {
+                count += 1u64
+                if count > 1024u64 || depth > MAX_TREE_DEPTH { return .None }
+                let .Some(ni) = d.idx_of(id) else { continue }
+                let n = d.nodes[ni]
+                if n.deleted || !n.visible { continue }
+                if n.kind is .Boolean && !(n.vector is .Some(v) && !v.verbs.is_empty()) {
+                    let op = if n.vector is .Some(v) { v.bool_op } else { doc.BoolOp.Union }
+                    tasks.push(.Combine { op, start: vals.len(), xf: n.local_transform(), apply_xf })
+                    let k = n.children.len()
+                    while k > 0u64 {
+                        k -= 1u64
+                        tasks.push(.Visit { id: n.children[k], depth: depth + 1u32, apply_xf: true })
+                    }
+                } else {
+                    let cv = if n.kind is .Vector || n.kind is .Boolean {
+                        if n.vector is .Some(v) { v.clone() } else { doc.VectorData {} }
+                    } else {
+                        vector.shape_to_path(n.kind, n.w, n.h, n.radii, n.shape)
+                    }
+                    if !cv.verbs.is_empty() {
+                        vals.push(if apply_xf { vector.transform_path(cv, n.local_transform()) } else { cv })
+                    }
+                }
+            },
+            .Combine { op, start, xf, apply_xf } => {
+                let parts: Vec<doc.VectorData> = []
+                for i in start..vals.len() { parts.push(vals[i].clone()) }
+                vals.truncate(start)
+                if !parts.is_empty() {
+                    let res = vector.boolean_many(parts.view_of(), op, tol)
+                    if !res.verbs.is_empty() {
+                        vals.push(if apply_xf { vector.transform_path(res, xf) } else { res })
+                    }
+                }
+            },
+        }
+    }
+    if vals.is_empty() { .Some(doc.VectorData {}) } else { .Some(vals[0u64].clone()) }
+}
+
+/// Iteratively computes conservative plate-space bounds for a mask node and its
+/// visible descendants (handling zero-sized groups, vector paths, text, and FX).
+priv fn sp_mask_plate_bounds(
+    d: doc.Doc,
+    root_id: geom.NodeId,
+    w2p: geom.Affine,
+    view_sc: f64,
+    fallback: geom.Rect,
+) -> geom.Rect {
+    let st: Vec<(geom.NodeId, u32)> = [(root_id, 0u32)]
+    let seen: Set<geom.NodeId> = Set.new()
+    let bb = geom.Rect.empty()
+    let count = 0u64
+    while st.try_pop() is .Some((id, depth)) {
+        if !seen.insert(id) { continue }
+        count += 1u64
+        if count > 4096u64 || depth > MAX_TREE_DEPTH { return fallback }
+        let .Some(ni) = d.idx_of(id) else { continue }
+        let n = d.nodes[ni]
+        if n.deleted || !n.visible { continue }
+        let xf = w2p.mul(n.world_xf)
+        if !(n.kind is .Group) || (n.w > 0.0 && n.h > 0.0) {
+            let r = sp_node_raster_bounds(d, n, xf, view_sc)
+            if r.is_valid() && r.w > 0.0 && r.h > 0.0 { bb = bb.union(r) }
+        }
+        if n.vector is .Some(vd) && !vd.verbs.is_empty() {
+            let pb = vector.path_bounds(vd)
+            if pb.is_valid() {
+                let pr = xf.transform_rect(pb)
+                bb = bb.union(geom.Rect.new(pr.x - 2.0, pr.y - 2.0, pr.w + 4.0, pr.h + 4.0))
+            }
+        }
+        let descend = !n.children.is_empty() && (!(n.kind is .Boolean) || !(n.vector is .Some(bv) && !bv.verbs.is_empty()))
+        if descend && !n.clip_content {
+            for ci in 0u64..n.children.len() { st.push((n.children[ci], depth + 1u32)) }
+        }
+    }
+    if !bb.is_empty() {
+        let halo = raster.estimate_tile_halo_px(d, root_id, view_sc).to_f64()
+        if halo > 0.0 {
+            bb = geom.Rect.new(bb.x - halo, bb.y - halo, bb.w + 2.0 * halo, bb.h + 2.0 * halo)
+        }
+    }
+    bb
+}
+
+/// Returns `true` when `pkg/raster` can faithfully render `root_id` as a mask;
+/// otherwise marks `inc` with the offending node and reason and returns `false`.
+priv fn sp_check_mask_node_measurable(
+    d: doc.Doc,
+    root_id: geom.NodeId,
+    store: photo.PhotoStore,
+    images: Map<str, raster.DecodedImage>,
+    inputs: SepInputs,
+    mut inc: SepIncomplete,
+) -> bool {
+    let st: Vec<(geom.NodeId, u32)> = [(root_id, 0u32)]
+    let seen: Set<geom.NodeId> = Set.new()
+    let count = 0u64
+    let ok = true
+    while st.try_pop() is .Some((id, depth)) {
+        if !seen.insert(id) { continue }
+        count += 1u64
+        if count > 4096u64 || depth > MAX_TREE_DEPTH {
+            sp_mark_incomplete(mut inc, root_id, "unsupported_mask")
+            return false
+        }
+        let .Some(ni) = d.idx_of(id) else { continue }
+        let n = d.nodes[ni]
+        if n.deleted || !n.visible { continue }
+        if id == root_id && (n.kind is .Adjustment || n.kind is .Slice || n.kind is .Page) {
+            sp_mark_incomplete(mut inc, id, "unsupported_mask")
+            return false
+        }
+        if id != root_id && n.clipped_to_below {
+            sp_mark_incomplete(mut inc, id, "unsupported_mask")
+            ok = false
+        }
+        if id != root_id && !pr_node_printable(n) {
+            sp_mark_incomplete(mut inc, id, "unsupported_mask")
+            ok = false
+        }
+        if inputs.node_rasters.contains(id) {
+            sp_mark_incomplete(mut inc, id, "unsupported_mask")
+            ok = false
+        }
+        if n.ext is .Some(eb) && !eb.is_empty() {
+            let ne = eb.view()
+            if ne.live_op is .Some(lb) && !lb.is_empty() { sp_mark_incomplete(mut inc, id, "unbaked_live_op"); ok = false }
+            if ne.filter_graph is .Some(fb) && !fb.is_empty() { sp_mark_incomplete(mut inc, id, "unsupported_filter_graph"); ok = false }
+            if ne.paint_stack is .Some(pb) && !pb.is_empty() && (!pb.view().items.is_empty() || !pb.view().node_fx.is_empty()) {
+                sp_mark_incomplete(mut inc, id, "unsupported_paint_stack"); ok = false
+            }
+        }
+        if n.kind is .Pixel && n.pixel is .Some(pr) {
+            let s_v1: Option<u64> = if pr.surface_id != 0u64 { store.surface_idx(pr.surface_id) } else { .None }
+            let s_v2: Option<u64> = if s_v1 is .None { sp_lookup_v2_live(store, pr.surface_id) } else { .None }
+            if pr.surface_id != 0u64 && s_v1.is_none() && s_v2.is_none() {
+                sp_mark_incomplete(mut inc, id, "missing_surface"); ok = false
+            } else if pr.surface_id == 0u64 && !pr.source_asset.is_empty() && !images.contains(pr.source_asset) {
+                sp_mark_incomplete(mut inc, id, "missing_image"); ok = false
+            }
+            if s_v2 is .Some(vi) {
+                let sv2 = store.surfaces_v2[vi]
+                if sp_v2_has_unreadable_tile(store.arena, sv2) { sp_mark_incomplete(mut inc, id, "paged_surface"); ok = false }
+                if sv2.alpha_plane_id != 0u64 {
+                    if sp_lookup_v2_live(store, sv2.alpha_plane_id) is .Some(ai) {
+                        if sp_v2_has_unreadable_tile(store.arena, store.surfaces_v2[ai]) { sp_mark_incomplete(mut inc, id, "paged_surface"); ok = false }
+                    } else if store.mask_idx(sv2.alpha_plane_id) is .None {
+                        sp_mark_incomplete(mut inc, id, "missing_mask"); ok = false
+                    }
+                }
+            }
+            if pr.mask_enabled && pr.mask_surface_id != 0u64 {
+                if sp_lookup_v2_live(store, pr.mask_surface_id) is .Some(mi) {
+                    if sp_v2_has_unreadable_tile(store.arena, store.surfaces_v2[mi]) { sp_mark_incomplete(mut inc, id, "paged_surface"); ok = false }
+                } else if store.mask_idx(pr.mask_surface_id) is .None {
+                    sp_mark_incomplete(mut inc, id, "missing_mask"); ok = false
+                }
+            }
+        }
+        for fi in 0u64..n.fills.len() {
+            let fp = n.fills[fi]
+            if !fp.visible || fp.opacity <= 0.0f32 { continue }
+            if fp.kind is .Image && (fp.asset_hash.is_empty() || !images.contains(fp.asset_hash)) {
+                if !fp.asset_hash.is_empty() { sp_mark_incomplete(mut inc, id, "missing_image") }
+                else { sp_mark_incomplete(mut inc, id, "unsupported_mask") }
+                ok = false
+            }
+            let before_n = inc.reasons.len()
+            let before_f = inc.flag
+            sp_check_paint_assets(d, id, fp, images, mut inc)
+            if (!before_f && inc.flag) || inc.reasons.len() != before_n { ok = false }
+            if fp.ext is .Some(eb) && !eb.is_empty() && eb.view().pattern is .Some(pp) && pp.pattern_id.is_some() {
+                if d.ext is .Some(db) && !db.is_empty() {
+                    let pats = db.view().patterns.view_of()
+                    for pi in 0u64..pats.len() {
+                        if !pats[pi].deleted && pats[pi].id == pp.pattern_id && !pats[pi].asset_hash.is_empty() && !images.contains(pats[pi].asset_hash) {
+                            ok = false; break
+                        }
+                    }
+                }
+            }
+        }
+        for si in 0u64..n.strokes.len() {
+            let sk = n.strokes[si]
+            if !sk.paint.visible || sk.paint.opacity <= 0.0f32 || sk.weight <= 0.0 { continue }
+            if sk.paint.kind is .Image && (sk.paint.asset_hash.is_empty() || !images.contains(sk.paint.asset_hash)) {
+                if !sk.paint.asset_hash.is_empty() { sp_mark_incomplete(mut inc, id, "missing_image") }
+                else { sp_mark_incomplete(mut inc, id, "unsupported_mask") }
+                ok = false
+            }
+        }
+        if !(n.kind is .Boolean) {
+            for ci in 0u64..n.children.len() { st.push((n.children[ci], depth + 1u32)) }
+        }
+    }
+    ok
+}
+
+priv fn sp_make_mask_scope(
+    ps: PlateSet,
+    tx: u32,
+    ty: u32,
+    tw: u32,
+    th: u32,
+    move mask: Vec<u8>,
+    opacity: f64,
+    lim: PrepressLimits,
+    mask_bytes_used: u64,
+    scope_depth: u64,
+    mask_id: geom.NodeId,
+    mut inc: SepIncomplete,
+    mut fuel: Fuel,
+) -> Result<SepMaskBuild, Error> {
+    let any_nz = false
+    for i in 0u64..mask.len() {
+        if mask[i] != 0u8 { any_nz = true; break }
+    }
+    if !any_nz { return .Ok(.Empty) }
+    let .Some(tpx) = doc.checked_mul_u64(tw.to_u64(), th.to_u64()) else {
+        sp_mark_incomplete(mut inc, mask_id, "unsupported_mask")
+        return .Ok(.Unmeasurable)
+    }
+    let np = ps.metas.len()
+    let .Some(saved_bytes) = doc.checked_mul_u64(tpx, np) else {
+        sp_mark_incomplete(mut inc, mask_id, "unsupported_mask")
+        return .Ok(.Unmeasurable)
+    }
+    let total = std.u64.saturating_add(saved_bytes, tpx)
+    if scope_depth >= MAX_TREE_DEPTH.to_u64() || total > lim.max_plate_bytes || mask_bytes_used > lim.max_plate_bytes - total {
+        sp_mark_incomplete(mut inc, mask_id, "unsupported_mask")
+        return .Ok(.Unmeasurable)
+    }
+    fuel.charge(total)?
+    let saved = Vec.zeroed_u8(saved_bytes)
+    let px = ps.pixel_count()
+    let wu = ps.w.to_u64()
+    let twu = tw.to_u64()
+    let thu = th.to_u64()
+    for p in 0u64..np {
+        let pbase = p * px
+        let sbase = p * tpx
+        for ry in 0u64..thu {
+            let drow = pbase + (ty.to_u64() + ry) * wu + tx.to_u64()
+            let srow = sbase + ry * twu
+            for rx in 0u64..twu {
+                saved[srow + rx] = ps.data[drow + rx]
+            }
+        }
+    }
+    .Ok(.Active(SepMaskScope { x: tx, y: ty, w: tw, h: th, opacity, bytes: total, mask: move mask, saved: move saved }))
+}
+
+priv fn sp_build_mask_tile(
+    d: doc.Doc,
+    mask_id: geom.NodeId,
+    mk: doc.MaskKind,
+    world_rect: geom.Rect,
+    w2p: geom.Affine,
+    view_sc: f64,
+    ps: PlateSet,
+    clip: geom.Rect,
+    scope_opacity: f64,
+    conv: ColorConverter,
+    store: photo.PhotoStore,
+    images: Map<str, raster.DecodedImage>,
+    inputs: SepInputs,
+    lim: PrepressLimits,
+    mask_bytes_used: u64,
+    scope_depth: u64,
+    mut inc: SepIncomplete,
+    mut fuel: Fuel,
+) -> Result<SepMaskBuild, Error> {
+    let .Some(mi) = d.idx_of(mask_id) else { return .Ok(.Empty) }
+    let mn = d.nodes[mi]
+    let is_lum = mk is .Luminance
+
+    // Unpainted MaskKind.Vector (such as PDF-imported clip paths): rasterize silhouette
+    // with its own fill rule (NonZero / EvenOdd) and live corners, matching pkg/raster.
+    if (mk is .Vector) && sp_node_is_unpainted_vector_mask(mn) {
+        if sp_node_has_mask_ext(mn) {
+            sp_mark_incomplete(mut inc, mask_id, "unsupported_mask")
+            return .Ok(.Unmeasurable)
+        }
+        let op = pr_clamp01(if std.f32.is_finite(mn.opacity) { mn.opacity.to_f64() } else { 1.0 })
+        if op <= 0.0005 { return .Ok(.Empty) }
+        let nxf = w2p.mul(mn.world_xf)
+        let psc = geom.max_f64(nxf.scale_x(), nxf.scale_y())
+        let tol = geom.clamp_f64(0.3 / geom.max_f64(psc, 0.01), 0.02, 4.0)
+        let .Some(vd_raw) = sp_eval_mask_vector_data(d, mn, tol) else {
+            sp_mark_incomplete(mut inc, mask_id, "unsupported_mask")
+            return .Ok(.Unmeasurable)
+        }
+        let vd = if !vd_raw.corners.is_empty() { vector.apply_live_corners(vd_raw) } else { vd_raw }
+        if vd.verbs.is_empty() { return .Ok(.Empty) }
+        let plate_vd = vector.transform_path(vd, nxf)
+        let .Some((cr, x0, y0, x1, y1, edges)) = sp_prepare_scan(ps.w, ps.h, plate_vd, .Some(clip), mut fuel)? else {
+            return .Ok(.Empty)
+        }
+        let row_w = x1 - x0
+        let th_u = y1 - y0
+        let mask = Vec.zeroed_u8(row_w * th_u)
+        let row_cov: Vec<f64> = Vec.filled(row_w, 0.0)
+        let hits: Vec<ScanHit> = Vec.new()
+        let subs: u64 = if ps.anti_alias { 4u64 } else { 1u64 }
+        let even_odd = plate_vd.fill_rule is .EvenOdd
+        for y in y0..y1 {
+            fuel.charge(std.u64.saturating_add(std.u64.saturating_mul(edges.len(), subs), row_w))?
+            if !sp_scan_row_cov(edges.view_of(), cr, x0, x1, y, subs, even_odd, mut row_cov, mut hits) { continue }
+            let mrow = (y - y0) * row_w
+            for rx in 0u64..row_w {
+                let c = row_cov[rx]
+                if c > 0.0 { mask[mrow + rx] = pr_to_u8(pr_clamp01(c) * op) }
+            }
+        }
+        return sp_make_mask_scope(ps, x0.to_u32(), y0.to_u32(), row_w.to_u32(), th_u.to_u32(), move mask, scope_opacity, lim, mask_bytes_used, scope_depth, mask_id, mut inc, mut fuel)
+    }
+
+    // Host-sampled single .Pixel mask node (editor/worker without a live PhotoStore).
+    if mn.kind is .Pixel && inputs.node_rasters.get_view(mask_id) is .Some(nr) {
+        if nr.incomplete { sp_mark_incomplete(mut inc, mask_id, "paged_surface") }
+        let bpp = if nr.fmt == SEP_RASTER_CMYKA8 { 5u64 } else { 4u64 }
+        let .Some(npx) = doc.checked_mul_u64(nr.w.to_u64(), nr.h.to_u64()) else {
+            sp_mark_incomplete(mut inc, mask_id, "raster_failed"); return .Ok(.Unmeasurable)
+        }
+        let .Some(need) = doc.checked_mul_u64(npx, bpp) else {
+            sp_mark_incomplete(mut inc, mask_id, "raster_failed"); return .Ok(.Unmeasurable)
+        }
+        if nr.data.len() != need {
+            sp_mark_incomplete(mut inc, mask_id, "raster_failed"); return .Ok(.Unmeasurable)
+        }
+        let nr_rect = geom.Rect.new(nr.x.to_f64(), nr.y.to_f64(), nr.w.to_f64(), nr.h.to_f64())
+        let .Some((tx, ty, tw, th)) = sp_clip_tile(ps.w, ps.h, clip, nr_rect) else { return .Ok(.Empty) }
+        let twu = tw.to_u64(); let thu = th.to_u64(); let nwu = nr.w.to_u64()
+        fuel.charge(twu * thu)?
+        let mask = Vec.zeroed_u8(twu * thu)
+        let inv = 1.0 / 255.0
+        for ry in 0u64..thu {
+            let sy = (ty.to_u64() + ry) - nr.y.to_u64()
+            for rx in 0u64..twu {
+                let sx = (tx.to_u64() + rx) - nr.x.to_u64()
+                let off = (sy * nwu + sx) * bpp
+                let a8 = nr.data[off + (bpp - 1u64)]
+                if a8 == 0u8 { continue }
+                mask[ry * twu + rx] = if is_lum {
+                    let rgb: [f64; 3] = if nr.fmt == SEP_RASTER_CMYKA8 {
+                        conv.cmyk_to_srgb([nr.data[off].to_f64() * inv, nr.data[off + 1u64].to_f64() * inv, nr.data[off + 2u64].to_f64() * inv, nr.data[off + 3u64].to_f64() * inv])
+                    } else {
+                        [nr.data[off].to_f64() * inv, nr.data[off + 1u64].to_f64() * inv, nr.data[off + 2u64].to_f64() * inv]
+                    }
+                    pr_to_u8((0.2126 * rgb[0u64] + 0.7152 * rgb[1u64] + 0.0722 * rgb[2u64]) * (a8.to_f64() * inv))
+                } else { a8 }
+            }
+        }
+        return sp_make_mask_scope(ps, tx, ty, tw, th, move mask, scope_opacity, lim, mask_bytes_used, scope_depth, mask_id, mut inc, mut fuel)
+    }
+
+    // Painted Vector, Alpha, Luminance, or clipped_to_below base: render via pkg/raster.
+    let mbb = sp_mask_plate_bounds(d, mask_id, w2p, view_sc, clip)
+    let .Some((tx, ty, tw, th)) = sp_clip_tile(ps.w, ps.h, clip, mbb) else { return .Ok(.Empty) }
+    if !sp_check_mask_node_measurable(d, mask_id, store, images, inputs, mut inc) {
+        return .Ok(.Unmeasurable)
+    }
+    let .Ok(ro) = raster.render_node_rect_tile(d, mask_id, world_rect, ps.w, ps.h, tx, ty, tw, th, 0u32, store, images, .None, true) else {
+        sp_mark_incomplete(mut inc, mask_id, "raster_failed")
+        return .Ok(.Unmeasurable)
+    }
+    if !ro.missing_luts.is_empty() { sp_mark_incomplete(mut inc, mask_id, "missing_lut") }
+    let tpx = tw.to_u64() * th.to_u64()
+    if ro.rgba.len() != tpx * 4u64 {
+        sp_mark_incomplete(mut inc, mask_id, "raster_failed")
+        return .Ok(.Unmeasurable)
+    }
+    fuel.charge(tpx)?
+    let mask = Vec.zeroed_u8(tpx)
+    let inv = 1.0 / 255.0
+    for i in 0u64..tpx {
+        let off = i * 4u64
+        let a8 = ro.rgba[off + 3u64]
+        if a8 == 0u8 { continue }
+        mask[i] = if is_lum {
+            let mr = ro.rgba[off].to_f64() * inv
+            let mg = ro.rgba[off + 1u64].to_f64() * inv
+            let mb = ro.rgba[off + 2u64].to_f64() * inv
+            pr_to_u8((0.2126 * mr + 0.7152 * mg + 0.0722 * mb) * (a8.to_f64() * inv))
+        } else { a8 }
+    }
+    sp_make_mask_scope(ps, tx, ty, tw, th, move mask, scope_opacity, lim, mask_bytes_used, scope_depth, mask_id, mut inc, mut fuel)
+}
+
+/// Un-blends a `clipped_to_below` base layer against its saved backdrop on
+/// partially covered pixels so clipped siblings composite against the base's
+/// unpremultiplied ink before `sp_pop_mask_scope` reapplies the base alpha.
+priv fn sp_seed_clip_base(mut ps: PlateSet, sc: SepMaskScope) {
+    let px = ps.pixel_count()
+    let np = ps.metas.len()
+    let wu = ps.w.to_u64()
+    let twu = sc.w.to_u64()
+    let thu = sc.h.to_u64()
+    let tpx = twu * thu
+    let inv = 1.0 / 255.0
+    for ry in 0u64..thu {
+        let drow = (sc.y.to_u64() + ry) * wu + sc.x.to_u64()
+        let srow = ry * twu
+        for rx in 0u64..twu {
+            let ti = srow + rx
+            let m8 = sc.mask[ti]
+            if m8 == 0u8 || m8 == 255u8 { continue }
+            let m = m8.to_f64() * inv
+            let omt = 1.0 - m
+            let inv_m = 1.0 / m
+            let di = drow + rx
+            for p in 0u64..np {
+                let bg = sc.saved[p * tpx + ti].to_f64() * inv
+                let cur = ps.data[p * px + di].to_f64() * inv
+                ps.data[p * px + di] = pr_to_u8((cur - bg * omt) * inv_m)
+            }
+        }
+    }
+}
+
+priv fn sp_pop_mask_scope(mut ps: PlateSet, mut scopes: Vec<SepMaskScope>, mut mask_bytes_used: u64) {
+    let .Some(sc) = scopes.try_pop() else { return }
+    mask_bytes_used = if mask_bytes_used >= sc.bytes { mask_bytes_used - sc.bytes } else { 0u64 }
+    let px = ps.pixel_count()
+    let np = ps.metas.len()
+    let wu = ps.w.to_u64()
+    let twu = sc.w.to_u64()
+    let thu = sc.h.to_u64()
+    let tpx = twu * thu
+    let inv = 1.0 / 255.0
+    let full_op = sc.opacity >= 0.999999
+    for ry in 0u64..thu {
+        let drow = (sc.y.to_u64() + ry) * wu + sc.x.to_u64()
+        let srow = ry * twu
+        for rx in 0u64..twu {
+            let ti = srow + rx
+            let m8 = sc.mask[ti]
+            if full_op && m8 == 255u8 { continue }
+            let di = drow + rx
+            if m8 == 0u8 || sc.opacity <= 0.0 {
+                for p in 0u64..np { ps.data[p * px + di] = sc.saved[p * tpx + ti] }
+            } else {
+                let m = pr_clamp01((m8.to_f64() * inv) * sc.opacity)
+                for p in 0u64..np {
+                    let bg = sc.saved[p * tpx + ti]
+                    let fg = ps.data[p * px + di]
+                    if fg != bg { ps.data[p * px + di] = sp_blend_u8(bg, fg.to_f64() * inv, m) }
+                }
+            }
+        }
+    }
+}
+
+/// Iteratively separates `world_rect` of `page_id` into `w x h` CMYK + spot plates
+/// in exact back-to-front painter's order (zero recursion), without pixel surfaces.
+/// Any visible pixel node referencing a missing surface marks the result `incomplete`.
+pub fn separate_doc_rect(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    world_rect: geom.Rect,
+    w: u32,
+    h: u32,
+    opts: SeparationOpts,
+    conv: ColorConverter,
+    images: Map<str, raster.DecodedImage>,
+    limits: PrepressLimits,
+) -> Result<SeparationResult, Error> {
+    let empty_store = photo.PhotoStore.new()
+    let empty_inputs = SepInputs {}
+    sp_separate_doc_rect_impl(d, page_id, world_rect, w, h, opts, conv, images, empty_store, empty_inputs, limits)
+}
+
+/// Like `separate_doc_rect`, accepting host-sampled `.Pixel` node rasters (for
+/// sandboxed workers that do not hold the editor's live `PhotoStore`).
+pub fn separate_doc_rect_with_inputs(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    world_rect: geom.Rect,
+    w: u32,
+    h: u32,
+    opts: SeparationOpts,
+    conv: ColorConverter,
+    images: Map<str, raster.DecodedImage>,
+    inputs: SepInputs,
+    limits: PrepressLimits,
+) -> Result<SeparationResult, Error> {
+    let empty_store = photo.PhotoStore.new()
+    sp_separate_doc_rect_impl(d, page_id, world_rect, w, h, opts, conv, images, empty_store, inputs, limits)
+}
+
+/// Like `separate_doc_rect`, reading v1 and v2 pixel surfaces (including native
+/// `Cmyk8`/`Cmyk16U` plates and spot channels) directly from `store`.
+pub fn separate_doc_rect_with_store(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    world_rect: geom.Rect,
+    w: u32,
+    h: u32,
+    opts: SeparationOpts,
+    conv: ColorConverter,
+    images: Map<str, raster.DecodedImage>,
+    store: photo.PhotoStore,
+    limits: PrepressLimits,
+    target_id: geom.NodeId = geom.NodeId.none(),
+) -> Result<SeparationResult, Error> {
+    let empty_inputs = SepInputs {}
+    sp_separate_doc_rect_impl(d, page_id, world_rect, w, h, opts, conv, images, store, empty_inputs, limits, target_id)
+}
+
+/// Maps a node ID from a `vector.eval_live_doc` copy back to the nearest
+/// existing node ID in `orig` (returning `id` unchanged when already in `orig`).
+priv fn pr_remap_baked_id(orig: doc.Doc, baked: doc.Doc, id: geom.NodeId) -> geom.NodeId {
+    if id.is_none() || orig.contains(id) { return id }
+    let cur = id
+    let steps = 0u32
+    while cur.is_some() && steps < MAX_TREE_DEPTH {
+        let .Some(bi) = baked.idx_of(cur) else { break }
+        let par = baked.nodes[bi].parent
+        if par.is_some() && orig.contains(par) { return par }
+        cur = par
+        steps += 1u32
+    }
+    id
+}
+
+priv fn sp_bounds_eval(d: doc.Doc, page_id: geom.NodeId, node_id: geom.NodeId) -> geom.Rect {
+    let pid = page_id
+    if node_id.is_some() {
+        let .Some(ni) = d.idx_of(node_id) else { return geom.Rect.empty() }
+        if d.nodes[ni].deleted { return geom.Rect.empty() }
+        if !(d.nodes[ni].kind is .Page) { return d.bounds_of([node_id]) }
+        pid = node_id
+    }
+    let .Some(pi) = d.idx_of(pid) else { return geom.Rect.empty() }
+    let bb = geom.Rect.empty()
+    for k in 0u64..d.nodes[pi].children.len() {
+        let cid = d.nodes[pi].children[k]
+        if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible && !(d.nodes[ci].kind is .Slice) {
+            let cxf = d.nodes[ci].local_transform()
+            let cbb = cxf.transform_rect(geom.Rect.new(0.0, 0.0, geom.max_f64(0.0, d.nodes[ci].w), geom.max_f64(0.0, d.nodes[ci].h)))
+            bb = bb.union(cbb)
+        }
+    }
+    bb
+}
+
+/// Computes the target `world_rect` for separating `node_id` (when non-none and
+/// not a page) or all visible non-slice top-level children of `page_id`,
+/// evaluating live vector ops, paint stacks, live FX, and brushes first so the
+/// bounds include baked geometry.
+pub fn separation_bounds(d: doc.Doc, page_id: geom.NodeId, node_id: geom.NodeId) -> geom.Rect {
+    let baked = if node_id.is_some() { vector.eval_live_doc_for(d, [node_id]) } else { vector.eval_live_doc(d) }
+    if baked is .Some(ed) {
+        return sp_bounds_eval(ed, page_id, node_id)
+    }
+    sp_bounds_eval(d, page_id, node_id)
+}
+
+priv fn sp_doc_has_vector_brush(d: doc.Doc, bid: geom.NodeId) -> bool {
+    let .Some(eb) = d.ext else { return false }
+    if eb.is_empty() { return false }
+    let bs = eb.view().brushes.view_of()
+    for i in 0u64..bs.len() {
+        if !bs[i].deleted && bs[i].id == bid {
+            return match bs[i].kind {
+                .VectorCalligraphic | .VectorArt | .VectorPattern | .VectorScatter => true,
+                _ => false,
+            }
+        }
+    }
+    false
+}
+
+priv fn sp_is_non_vector_drawable(k: doc.NodeKind) -> bool {
+    match k {
+        .Text | .Pixel | .Shader | .Code | .Adjustment => true,
+        _ => false,
+    }
+}
+
+priv fn sp_fx_has_rasterize(chain: [doc.LiveVecFx]) -> bool {
+    for i in 0u64..chain.len() {
+        if chain[i].visible && chain[i].kind is .Rasterize { return true }
+    }
+    false
+}
+
+/// Checks whether a node with an evaluable `LiveOp` (Blend/Repeat/Envelope)
+/// contains non-vector drawables, lazy instances, or unsupported blend-key
+/// containers that `vector.eval_live_doc` cannot bake (and clears for idempotence).
+priv fn sp_live_op_unbaked_children(d: doc.Doc, root: doc.Node) -> (bool, Vec<geom.NodeId>) {
+    let dropped: Vec<geom.NodeId> = []
+    if root.lazy_children || sp_is_non_vector_drawable(root.kind) { return (true, dropped) }
+    if !root.kind.is_container() || root.kind is .Boolean { return (false, dropped) }
+    let om_id = geom.NodeId.none()
+    let top_id = geom.NodeId.none()
+    let is_blend = false
+    if root.ext is .Some(eb) && !eb.is_empty() {
+        if eb.view().opacity_mask is .Some(om) && om.enabled { om_id = om.mask_node }
+        if eb.view().live_op is .Some(lb) && !lb.is_empty() {
+            match lb.view() {
+                .Envelope { top_node, .. } => { top_id = top_node },
+                .Blend { .. } => { is_blend = true },
+                _ => {},
+            }
+        }
+    }
+    let st: Vec<(geom.NodeId, u32)> = []
+    for i in 0u64..root.children.len() { st.push((root.children[i], 1u32)) }
+    let seen = 0u64
+    let bad = false
+    while st.try_pop() is .Some((cid, dep)) {
+        if dep > 32u32 || seen >= 4096u64 { break }
+        if (om_id.is_some() && cid == om_id) || (top_id.is_some() && cid == top_id) { continue }
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        let cn = d.nodes[ci]
+        if cn.deleted || !cn.visible || !pr_node_printable(cn) || cn.kind is .Slice { continue }
+        seen += 1u64
+        if cn.lazy_children || sp_is_non_vector_drawable(cn.kind) {
+            bad = true
+            if dropped.len() < MAX_INCOMPLETE_NODES { dropped.push(cid) }
+            continue
+        }
+        if is_blend && dep == 1u32 && cn.kind is .Group && !cn.children.is_empty() {
+            bad = true
+        }
+        if cn.kind.is_container() && !(cn.kind is .Boolean) {
+            for k in 0u64..cn.children.len() { st.push((cn.children[k], dep + 1u32)) }
+        }
+    }
+    (bad, dropped)
+}
+
+/// Records visible printable nodes on `page_id` whose live state `eval_live_doc`
+/// clears without faithfully baking (e.g. live ops over Text/Pixel, Group
+/// `node_fx`, `Rasterize` FX, or missing vector brush presets). Nodes whose live
+/// markers `eval_live_doc` leaves in place (`RegionPaint`, `filter_graph`,
+/// `Text`/`Pixel` `paint_stack`) are still flagged during the main plate walk.
+priv fn sp_collect_unbaked_live(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    world_rect: geom.Rect,
+    w: u32,
+    h: u32,
+    max_nodes: u64,
+    mut inc: SepIncomplete,
+) {
+    let .Some(pi) = d.idx_of(page_id) else { return }
+    if w == 0u32 || h == 0u32 { return }
+    let sx = w.to_f64() / world_rect.w
+    let sy = h.to_f64() / world_rect.h
+    let view_sc = geom.max_f64(sx, sy)
+    let w2p = geom.Affine { a: sx, b: 0.0, c: 0.0, d: sy, tx: -world_rect.x * sx, ty: -world_rect.y * sy }
+    let full_clip = geom.Rect.new(0.0, 0.0, w.to_f64(), h.to_f64())
+    let st: Vec<SepFrame> = []
+    let pkids = d.nodes[pi].children.view_of()
+    let ci = pkids.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        st.push(SepFrame { id: pkids[ci], depth: 1u32, opacity: 1.0, clip: full_clip })
+    }
+    let seen: Set<geom.NodeId> = Set.new()
+    let visited = 0u64
+    while st.try_pop() is .Some(fr) {
+        if fr.depth > MAX_TREE_DEPTH || !seen.insert(fr.id) { continue }
+        let .Some(ni) = d.idx_of(fr.id) else { continue }
+        let n = d.nodes[ni]
+        if n.deleted || !n.visible || !pr_node_printable(n) || n.kind is .Slice || n.kind is .Page { continue }
+        visited += 1u64
+        if visited > max_nodes { break }
+        let eff_op = fr.opacity * pr_clamp01(n.opacity.to_f64())
+        if eff_op <= 0.0 { continue }
+        let xf = w2p.mul(n.world_xf)
+        let in_clip = sp_clip_tile(w, h, fr.clip, sp_node_raster_bounds(d, n, xf, view_sc)) is .Some(_)
+            || (n.kind is .Group && (n.w <= 0.0 || n.h <= 0.0) && !fr.clip.is_empty())
+        if in_clip {
+            if vector.node_has_live_op(n) {
+                let (bad, dropped) = sp_live_op_unbaked_children(d, n)
+                if bad || vector.node_live_op_unsupported_reason(d, n) is .Some(_) {
+                    sp_mark_incomplete(mut inc, n.id, "unbaked_live_op")
+                    for di in 0u64..dropped.len() {
+                        sp_mark_incomplete(mut inc, dropped[di], "unbaked_live_op")
+                    }
+                }
+            }
+            if n.ext is .Some(eb) && !eb.is_empty() {
+                if eb.view().paint_stack is .Some(pb) && !pb.is_empty() {
+                    let ps = pb.view()
+                    if n.kind is .Group {
+                        for fi in 0u64..ps.node_fx.len() {
+                            if ps.node_fx[fi].visible {
+                                sp_mark_incomplete(mut inc, n.id, "unsupported_paint_stack")
+                                break
+                            }
+                        }
+                    }
+                    let has_rast = sp_fx_has_rasterize(ps.node_fx.view_of())
+                    if !has_rast {
+                        for ii in 0u64..ps.items.len() {
+                            if sp_fx_has_rasterize(ps.items[ii].fx.view_of()) { has_rast = true; break }
+                        }
+                    }
+                    if has_rast { sp_mark_incomplete(mut inc, n.id, "unsupported_paint_stack") }
+                }
+            }
+            for si in 0u64..n.strokes.len() {
+                let sk = n.strokes[si]
+                if !sk.paint.visible || sk.paint.opacity <= 0.0f32 { continue }
+                if sk.ext is .Some(sb) && !sb.is_empty() && sb.view().brush is .Some(br) && br.brush_id.is_some() {
+                    if !sp_doc_has_vector_brush(d, br.brush_id) {
+                        sp_mark_incomplete(mut inc, n.id, "missing_brush")
+                    }
+                }
+            }
+        }
+        if !n.children.is_empty() && !(n.kind is .Boolean) {
+            let child_clip = if n.clip_content {
+                fr.clip.intersect(xf.transform_rect(geom.Rect.new(0.0, 0.0, n.w, n.h)))
+            } else { fr.clip }
+            if !child_clip.is_empty() && child_clip.w > 0.0 && child_clip.h > 0.0 {
+                let k = n.children.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    st.push(SepFrame { id: n.children[k], depth: fr.depth + 1u32, opacity: eff_op, clip: child_clip })
+                }
+            }
+        }
+    }
+}
+
+priv fn sp_separate_doc_rect_impl(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    world_rect: geom.Rect,
+    w: u32,
+    h: u32,
+    opts: SeparationOpts,
+    conv: ColorConverter,
+    images: Map<str, raster.DecodedImage>,
+    store: photo.PhotoStore,
+    inputs: SepInputs,
+    limits: PrepressLimits,
+    target_id: geom.NodeId = geom.NodeId.none(),
+) -> Result<SeparationResult, Error> {
+    if opts.opm_override is .Some(ov) && ov > 1u8 {
+        return .Err(pr_err(.InvalidOption, "opm_override must be 0 or 1", ov.to_u64()))
+    }
+    if !world_rect.is_valid() || world_rect.w <= 0.0 || world_rect.h <= 0.0 {
+        return .Err(pr_err(.InvalidDimensions, "world_rect must be valid with positive size"))
+    }
+    if d.idx_of(page_id) is .None {
+        return .Err(pr_err(.MissingPage, "page_id not found in document"))
+    }
+    // Bake live vector ops, paint stacks, live FX, and stroke brushes into a
+    // working copy before walking; existing node IDs (including .Pixel keys in
+    // `inputs.node_rasters`) and native CMYK/spot/overprint paint extensions are
+    // preserved.
+    let baked = if target_id.is_some() { vector.eval_live_doc_for_ex(d, [target_id]) } else { vector.eval_live_doc_ex(d) }
+    if baked is .Some((ed, trunc)) {
+        let lim = limits.clamped()
+        let pre = SepIncomplete {}
+        sp_collect_unbaked_live(d, page_id, world_rect, w, h, lim.max_nodes, mut pre)
+        if trunc || (ed.nodes.len() > d.nodes.len() && ed.nodes.len() - d.nodes.len() >= vector.MAX_EVAL_DOC_NODES) {
+            sp_mark_incomplete(mut pre, geom.NodeId.none(), "live_eval_truncated")
+        }
+        let sr = sp_separate_doc_rect_eval(ed, page_id, world_rect, w, h, opts, conv, images, store, inputs, limits)?
+        if sr.report.incomplete || pre.flag {
+            let merged = SepIncomplete {}
+            for i in 0u64..sr.report.incomplete_nodes.len() {
+                sp_mark_incomplete(mut merged, pr_remap_baked_id(d, ed, sr.report.incomplete_nodes[i]), "")
+            }
+            for i in 0u64..sr.report.incomplete_reasons.len() {
+                sp_mark_incomplete(mut merged, geom.NodeId.none(), sr.report.incomplete_reasons[i])
+            }
+            for i in 0u64..pre.nodes.len() {
+                sp_mark_incomplete(mut merged, pre.nodes[i], "")
+            }
+            for i in 0u64..pre.reasons.len() {
+                sp_mark_incomplete(mut merged, geom.NodeId.none(), pre.reasons[i])
+            }
+            sr.report.incomplete = true
+            sr.report.incomplete_nodes = move merged.nodes
+            sr.report.incomplete_reasons = move merged.reasons
+            sr.incomplete = true
+        }
+        return .Ok(move sr)
+    }
+    sp_separate_doc_rect_eval(d, page_id, world_rect, w, h, opts, conv, images, store, inputs, limits)
+}
+
+priv fn sp_separate_doc_rect_eval(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    world_rect: geom.Rect,
+    w: u32,
+    h: u32,
+    opts: SeparationOpts,
+    conv: ColorConverter,
+    images: Map<str, raster.DecodedImage>,
+    store: photo.PhotoStore,
+    inputs: SepInputs,
+    limits: PrepressLimits,
+) -> Result<SeparationResult, Error> {
+    let lim = limits.clamped()
+    if opts.opm_override is .Some(ov) && ov > 1u8 {
+        return .Err(pr_err(.InvalidOption, "opm_override must be 0 or 1", ov.to_u64()))
+    }
+    if !world_rect.is_valid() || world_rect.w <= 0.0 || world_rect.h <= 0.0 {
+        return .Err(pr_err(.InvalidDimensions, "world_rect must be valid with positive size"))
+    }
+    let .Some(pi) = d.idx_of(page_id) else {
+        return .Err(pr_err(.MissingPage, "page_id not found in document"))
+    }
+    let spots: Vec<doc.SpotInk> = if d.ext is .Some(db) && !db.is_empty() {
+        db.view().spot_inks.clone()
+    } else {
+        Vec.new()
+    }
+    let ps = PlateSet.new(w, h, spots.view_of(), opts, conv, lim)?
+    let keep_plates = ps.resolve_plate_filter(opts.plates.view_of())?
+    let fuel = Fuel.new(lim.max_fuel)
+    let inc = SepIncomplete {}
+    for mi in 0u64..inputs.missing_nodes.len() {
+        sp_mark_incomplete(mut inc, inputs.missing_nodes[mi], "missing_surface")
+    }
+
+    let sx = w.to_f64() / world_rect.w
+    let sy = h.to_f64() / world_rect.h
+    let view_sc = geom.max_f64(sx, sy)
+    let w2p = geom.Affine {
+        a: sx, b: 0.0, c: 0.0, d: sy,
+        tx: -world_rect.x * sx,
+        ty: -world_rect.y * sy,
+    }
+    let full_clip = geom.Rect.new(0.0, 0.0, w.to_f64(), h.to_f64())
+    let def_opm = sp_eff_opm(1u8, opts.opm_override)
+
+    let _ = pi
+    let stack: Vec<SepWork> = [.Children {
+        parent_id: page_id, step: 0u64, depth: 1u32, opacity: 1.0,
+        clip: full_clip, mask_state: 0u8, mask_clip: full_clip,
+    }]
+    let mask_scopes: Vec<SepMaskScope> = Vec.new()
+    let mask_bytes_used: u64 = 0u64
+
+    let visited: u64 = 0u64
+    let seen_ids: Set<geom.NodeId> = Set.new()
+    while !stack.is_empty() {
+        let work = stack.pop() catch { std.NotFound { .. } => break }
+        let fr = match work {
+            .PopMask => {
+                sp_pop_mask_scope(mut ps, mut mask_scopes, mut mask_bytes_used)
+                continue
+            },
+            .SeedClipBase => {
+                if !mask_scopes.is_empty() {
+                    sp_seed_clip_base(mut ps, mask_scopes[mask_scopes.len() - 1u64])
+                }
+                continue
+            },
+            .Children { parent_id, step: step_in, depth, opacity, clip, mask_state: ms_in, mask_clip: mc_in } => {
+                let .Some(ppi) = d.idx_of(parent_id) else {
+                    if ms_in == 1u8 { sp_pop_mask_scope(mut ps, mut mask_scopes, mut mask_bytes_used) }
+                    continue
+                }
+                let pn = d.nodes[ppi]
+                let clen = pn.children.len()
+                let rev = pn.layout.first_on_top && !(pn.layout.mode is .Free)
+                let om_skip = sp_node_opacity_mask_id(pn)
+                let step = step_in
+                let ms = ms_in
+                let mc = mc_in
+                let yielded = false
+                while step < clen {
+                    let idx = if rev { clen - 1u64 - step } else { step }
+                    let cid = pn.children[idx]
+                    step += 1u64
+                    if om_skip.is_some() && cid == om_skip { continue }
+                    let .Some(ci) = d.idx_of(cid) else { continue }
+                    let cn = d.nodes[ci]
+                    if cn.deleted { continue }
+                    if !cn.visible || !pr_node_printable(cn) || cn.kind is .Slice || cn.kind is .Page {
+                        // Skip consecutive `clipped_to_below` siblings attached to a hidden/non-printable base.
+                        if !cn.visible || !pr_node_printable(cn) {
+                            while step < clen {
+                                let nidx = if rev { clen - 1u64 - step } else { step }
+                                let nid = pn.children[nidx]
+                                if om_skip.is_some() && nid == om_skip { step += 1u64; continue }
+                                let .Some(nni) = d.idx_of(nid) else { step += 1u64; continue }
+                                if d.nodes[nni].deleted { step += 1u64; continue }
+                                if !d.nodes[nni].clipped_to_below || !(d.nodes[nni].mask is .None) { break }
+                                step += 1u64
+                            }
+                        }
+                        continue
+                    }
+                    // Sibling MaskKind run: replaces any prior sibling mask in this parent
+                    // and is not painted as ink itself (matches pkg/raster::render_children).
+                    if !(cn.mask is .None) {
+                        if ms == 1u8 { sp_pop_mask_scope(mut ps, mut mask_scopes, mut mask_bytes_used) }
+                        if !seen_ids.insert(cid) { ms = 2u8; mc = geom.Rect.empty(); continue }
+                        if depth > MAX_TREE_DEPTH {
+                            sp_mark_incomplete(mut inc, cid, "depth_limit")
+                            ms = 3u8; mc = clip
+                            continue
+                        }
+                        visited += 1u64
+                        if visited > lim.max_nodes {
+                            return .Err(pr_err(.LimitExceeded, "separation node count exceeds max_nodes", visited))
+                        }
+                        fuel.charge(1u64)?
+                        match sp_build_mask_tile(
+                            d, cid, cn.mask, world_rect, w2p, view_sc, ps, clip, 1.0,
+                            conv, store, images, inputs, lim, mask_bytes_used, mask_scopes.len(),
+                            mut inc, mut fuel,
+                        )? {
+                            .Active(sc) => {
+                                mc = clip.intersect(geom.Rect.new(sc.x.to_f64(), sc.y.to_f64(), sc.w.to_f64(), sc.h.to_f64()))
+                                mask_bytes_used += sc.bytes
+                                mask_scopes.push(move sc)
+                                ms = 1u8
+                            },
+                            .Empty => { ms = 2u8; mc = geom.Rect.empty() },
+                            .Unmeasurable => { ms = 3u8; mc = clip },
+                        }
+                        continue
+                    }
+
+                    // Look ahead for consecutive `clipped_to_below` siblings attached to `cid`.
+                    let clipped_ids: Vec<geom.NodeId> = Vec.new()
+                    while step < clen {
+                        let nidx = if rev { clen - 1u64 - step } else { step }
+                        let nid = pn.children[nidx]
+                        if om_skip.is_some() && nid == om_skip { step += 1u64; continue }
+                        let .Some(nni) = d.idx_of(nid) else { step += 1u64; continue }
+                        let nn = d.nodes[nni]
+                        if nn.deleted { step += 1u64; continue }
+                        if !nn.clipped_to_below || !(nn.mask is .None) { break }
+                        if nn.visible && pr_node_printable(nn) && !(nn.kind is .Slice) && !(nn.kind is .Page) {
+                            clipped_ids.push(nid)
+                        }
+                        step += 1u64
+                    }
+
+                    if ms == 2u8 { continue }
+                    let eff_clip = if ms == 1u8 { mc } else { clip }
+                    if eff_clip.is_empty() || eff_clip.w <= 0.0 || eff_clip.h <= 0.0 { continue }
+
+                    if clipped_ids.is_empty() {
+                        stack.push(.Children { parent_id, step, depth, opacity, clip, mask_state: ms, mask_clip: mc })
+                        stack.push(.Node { id: cid, depth, opacity, clip: eff_clip })
+                        yielded = true
+                        break
+                    }
+                    match sp_build_mask_tile(
+                        d, cid, .Alpha, world_rect, w2p, view_sc, ps, eff_clip, opacity,
+                        conv, store, images, inputs, lim, mask_bytes_used, mask_scopes.len(),
+                        mut inc, mut fuel,
+                    )? {
+                        .Empty => { continue },
+                        .Active(sc) => {
+                            let base_clip = eff_clip.intersect(geom.Rect.new(sc.x.to_f64(), sc.y.to_f64(), sc.w.to_f64(), sc.h.to_f64()))
+                            mask_bytes_used += sc.bytes
+                            mask_scopes.push(move sc)
+                            stack.push(.Children { parent_id, step, depth, opacity, clip, mask_state: ms, mask_clip: mc })
+                            stack.push(.PopMask)
+                            let ck = clipped_ids.len()
+                            while ck > 0u64 {
+                                ck -= 1u64
+                                stack.push(.Node { id: clipped_ids[ck], depth, opacity: 1.0, clip: base_clip })
+                            }
+                            stack.push(.SeedClipBase)
+                            stack.push(.Node { id: cid, depth, opacity: 1.0, clip: base_clip })
+                            yielded = true
+                            break
+                        },
+                        .Unmeasurable => {
+                            stack.push(.Children { parent_id, step, depth, opacity, clip, mask_state: ms, mask_clip: mc })
+                            let ck = clipped_ids.len()
+                            while ck > 0u64 {
+                                ck -= 1u64
+                                stack.push(.Node { id: clipped_ids[ck], depth, opacity, clip: eff_clip })
+                            }
+                            stack.push(.Node { id: cid, depth, opacity, clip: eff_clip })
+                            yielded = true
+                            break
+                        },
+                    }
+                }
+                if !yielded && ms == 1u8 {
+                    sp_pop_mask_scope(mut ps, mut mask_scopes, mut mask_bytes_used)
+                }
+                continue
+            },
+            .Node { id, depth, opacity, clip } => SepFrame { id, depth, opacity, clip },
+        }
+        if seen_ids.contains(fr.id) { continue }
+        if fr.depth > MAX_TREE_DEPTH {
+            sp_mark_incomplete(mut inc, fr.id, "depth_limit")
+            continue
+        }
+        let _ = seen_ids.insert(fr.id)
+        let .Some(ni) = d.idx_of(fr.id) else { continue }
+        let n = d.nodes[ni]
+        if n.deleted || !n.visible || !pr_node_printable(n) { continue }
+        if n.kind is .Slice || n.kind is .Page { continue }
+        visited += 1u64
+        if visited > lim.max_nodes {
+            return .Err(pr_err(.LimitExceeded, "separation node count exceeds max_nodes", visited))
+        }
+        fuel.charge(1u64)?
+
+        let eff_op = fr.opacity * pr_clamp01(n.opacity.to_f64())
+        if eff_op <= 0.0 { continue }
+        let fill_op = eff_op * pr_clamp01(n.fill_opacity.to_f64())
+        let xf = w2p.mul(n.world_xf)
+
+        if n.kind is .Adjustment {
+            let any_adj = false
+            for ai in 0u64..n.adjustments.len() {
+                if n.adjustments[ai].visible && n.adjustments[ai].opacity > 0.0f32 { any_adj = true; break }
+            }
+            if any_adj {
+                let ab = xf.transform_rect(geom.Rect.new(0.0, 0.0, geom.max_f64(0.0, n.w), geom.max_f64(0.0, n.h)))
+                if n.w <= 0.0 || n.h <= 0.0 || !fr.clip.intersect(ab).is_empty() {
+                    sp_mark_incomplete(mut inc, n.id, "unsupported_adjustment")
+                }
+            }
+            continue
+        }
+
+        let self_in_clip = sp_clip_tile(ps.w, ps.h, fr.clip, sp_node_raster_bounds(d, n, xf, view_sc)) is .Some(_)
+        if self_in_clip && n.ext is .Some(eb) && !eb.is_empty() {
+            let ne = eb.view()
+            if ne.live_op is .Some(lb) && !lb.is_empty() {
+                sp_mark_incomplete(mut inc, n.id, "unbaked_live_op")
+            }
+            if ne.filter_graph is .Some(fb) && !fb.is_empty() {
+                sp_mark_incomplete(mut inc, n.id, "unsupported_filter_graph")
+            }
+            if ne.paint_stack is .Some(pb) && !pb.is_empty() && (!pb.view().items.is_empty() || !pb.view().node_fx.is_empty()) {
+                sp_mark_incomplete(mut inc, n.id, "unsupported_paint_stack")
+            }
+        }
+
+        let has_vis_fill = false
+        let vis_fill_count = 0u64
+        let first_vis_fill = 0u64
+        let needs_raster_paint = false
+        let has_native_ink = false
+        let has_missing_img = false
+        for fi in 0u64..n.fills.len() {
+            let fp = n.fills[fi]
+            if !fp.visible || fp.opacity <= 0.0f32 { continue }
+            if !has_vis_fill { first_vis_fill = fi }
+            has_vis_fill = true
+            vis_fill_count += 1u64
+            if fp.kind is .Image && (fp.asset_hash.is_empty() || !images.contains(fp.asset_hash)) {
+                has_missing_img = true
+            }
+            if self_in_clip { sp_check_paint_assets(d, n.id, fp, images, mut inc) }
+            if sp_paint_has_native_ink(d, n.id, fp) { has_native_ink = true }
+            if !sp_paint_is_native_solid(fp) && !(sp_paint_is_gradient(fp) && (fp.blend is .Normal || fp.blend is .PassThrough)) {
+                needs_raster_paint = true
+            }
+        }
+        let has_vis_stroke = false
+        for si in 0u64..n.strokes.len() {
+            let st = n.strokes[si]
+            if !st.paint.visible || st.paint.opacity <= 0.0f32 || st.weight <= 0.0 { continue }
+            has_vis_stroke = true
+            if st.paint.kind is .Image && (st.paint.asset_hash.is_empty() || !images.contains(st.paint.asset_hash)) {
+                has_missing_img = true
+            }
+            if self_in_clip { sp_check_paint_assets(d, n.id, st.paint, images, mut inc) }
+            if sp_paint_has_native_ink(d, n.id, st.paint) { has_native_ink = true }
+            if st.ext is .Some(sb) && !sb.is_empty() && sb.view().overprint { has_native_ink = true }
+            if !sp_paint_is_native_solid(st.paint) && !(sp_paint_is_gradient(st.paint) && (st.paint.blend is .Normal || st.paint.blend is .PassThrough)) {
+                needs_raster_paint = true
+            }
+        }
+        let has_vis_fx = sp_node_has_vis_fx(n)
+        let has_mask_ext = sp_node_has_mask_ext(n)
+        let has_kids = !n.children.is_empty() && !(n.kind is .Boolean)
+
+        if !(n.blend is .Normal) && !(n.blend is .PassThrough) {
+            let nb = sp_node_raster_bounds(d, n, xf, view_sc)
+            if !fr.clip.intersect(nb).is_empty() && (has_vis_fill || has_vis_stroke || n.kind is .Pixel || n.kind is .Text || has_kids) {
+                sp_mark_incomplete(mut inc, n.id, "unsupported_blend")
+            }
+        }
+
+        // 1. Pixel layers (v1 & v2 surfaces, native CMYK8/CMYK16U, or host-supplied tile).
+        if n.kind is .Pixel {
+            if inputs.node_rasters.get_view(n.id) is .Some(nr) {
+                if nr.incomplete { sp_mark_incomplete(mut inc, n.id, "paged_surface") }
+                if nr.fmt == SEP_RASTER_CMYKA8 {
+                    sp_paint_cmyka_tile(mut ps, nr.x, nr.y, nr.w, nr.h, nr.data.view_of(), def_opm, fr.opacity, fr.clip, mut fuel)?
+                } else {
+                    sp_paint_rgba_tile(mut ps, nr.x, nr.y, nr.w, nr.h, nr.data.view_of(), conv, false, def_opm, fr.opacity, fr.clip, mut fuel)?
+                }
+            } else if n.pixel is .Some(pr) {
+                let dst = sp_node_raster_bounds(d, n, xf, view_sc)
+                if sp_clip_tile(ps.w, ps.h, fr.clip, dst) is .Some(_) {
+                    let s_v1: Option<u64> = if pr.surface_id != 0u64 { store.surface_idx(pr.surface_id) } else { .None }
+                    let s_v2: Option<u64> = if s_v1 is .None { sp_lookup_v2_live(store, pr.surface_id) } else { .None }
+                    if s_v2 is .Some(vi)
+                        && (store.surfaces_v2[vi].fmt is .Cmyk8 || store.surfaces_v2[vi].fmt is .Cmyk16U)
+                        && !has_vis_fill && !has_vis_stroke && !has_vis_fx
+                    {
+                        sp_paint_cmyk_v2_node(mut ps, d, n, pr, vi, world_rect, xf, fr.clip, fr.opacity, def_opm, store, images, mut inc, mut fuel)?
+                    } else if s_v1.is_some() || s_v2.is_some() || (!pr.source_asset.is_empty() && images.contains(pr.source_asset)) {
+                        if pr.surface_id != 0u64 && s_v1.is_none() && s_v2.is_none() {
+                            sp_mark_incomplete(mut inc, n.id, "missing_surface")
+                        }
+                        if s_v2 is .Some(vi) {
+                            let sv2 = store.surfaces_v2[vi]
+                            if sp_v2_has_unreadable_tile(store.arena, sv2) {
+                                sp_mark_incomplete(mut inc, n.id, "paged_surface")
+                            }
+                            if sv2.alpha_plane_id != 0u64 {
+                                if sp_lookup_v2_live(store, sv2.alpha_plane_id) is .Some(ai) {
+                                    if sp_v2_has_unreadable_tile(store.arena, store.surfaces_v2[ai]) {
+                                        sp_mark_incomplete(mut inc, n.id, "paged_surface")
+                                    }
+                                } else if store.mask_idx(sv2.alpha_plane_id) is .None {
+                                    sp_mark_incomplete(mut inc, n.id, "missing_mask")
+                                }
+                            }
+                        }
+                        if pr.mask_enabled && pr.mask_surface_id != 0u64 {
+                            if sp_lookup_v2_live(store, pr.mask_surface_id) is .Some(mi) {
+                                if sp_v2_has_unreadable_tile(store.arena, store.surfaces_v2[mi]) {
+                                    sp_mark_incomplete(mut inc, n.id, "paged_surface")
+                                }
+                            } else if store.mask_idx(pr.mask_surface_id) is .None {
+                                sp_mark_incomplete(mut inc, n.id, "missing_mask")
+                            }
+                        }
+                        sp_raster_node_into(mut ps, d, n, world_rect, xf, view_sc, fr.clip, fr.opacity, false, def_opm, store, images, conv, mut inc, mut fuel)?
+                    } else if pr.surface_id != 0u64 {
+                        sp_mark_incomplete(mut inc, n.id, "missing_surface")
+                    } else if !pr.source_asset.is_empty() {
+                        sp_mark_incomplete(mut inc, n.id, "missing_image")
+                    }
+                }
+            }
+            continue
+        }
+
+        // 2. Text nodes: rasterize glyph coverage via pkg/raster, keeping native
+        // CMYK / spot / overprint for single-color solid-fill text.
+        if n.kind is .Text {
+            if n.text is .Some(td) && !td.content.trim().is_empty() {
+                let dst = sp_node_raster_bounds(d, n, xf, view_sc)
+                if sp_clip_tile(ps.w, ps.h, fr.clip, dst) is .Some((tx, ty, tw, th)) {
+                    let has_span_col = false
+                    for si in 0u64..td.spans.len() {
+                        if td.spans[si].style.has_color || td.spans[si].style.color_var_id.is_some() {
+                            has_span_col = true; break
+                        }
+                    }
+                    let single_solid = vis_fill_count == 1u64 && !has_vis_stroke && !has_vis_fx && !has_span_col
+                        && sp_paint_is_native_solid(n.fills[first_vis_fill])
+                    match raster.render_node_rect_tile(d, n.id, world_rect, ps.w, ps.h, tx, ty, tw, th, 0u32, store, images, .None, true) {
+                        .Ok(ro) => {
+                            if single_solid {
+                                let fp = n.fills[first_vis_fill]
+                                let (ink, pa, op, opm) = sp_resolve_paint(d, n.id, fp, conv, opts.opm_override)
+                                if ink is .Spot { ink_id, .. } && !ps.has_spot(ink_id) {
+                                    sp_mark_incomplete(mut inc, n.id, "unknown_spot_ink")
+                                }
+                                let rgb_a = pr_clamp01(d.resolve_paint_color(fp, n.id).a.to_f64()) * pr_clamp01(fp.opacity.to_f64())
+                                if rgb_a > 1.0e-4 {
+                                    sp_paint_alpha_tile(mut ps, tx, ty, ro.w, ro.h, ro.rgba.view_of(), ink, op, opm, fr.opacity * (pa / rgb_a), fr.clip, mut fuel)?
+                                } else if pa > 1.0e-4 {
+                                    sp_mark_incomplete(mut inc, n.id, "raster_failed")
+                                }
+                            } else {
+                                let (op, opm) = if vis_fill_count == 1u64 {
+                                    let (_, _, fop, fopm) = sp_resolve_paint(d, n.id, n.fills[first_vis_fill], conv, opts.opm_override)
+                                    (fop, fopm)
+                                } else { (false, def_opm) }
+                                sp_paint_rgba_tile(mut ps, tx, ty, ro.w, ro.h, ro.rgba.view_of(), conv, op, opm, fr.opacity, fr.clip, mut fuel)?
+                            }
+                        },
+                        .Err(_) => sp_mark_incomplete(mut inc, n.id, "raster_failed"),
+                    }
+                }
+            }
+            continue
+        }
+
+        // 3. Containers with masks/effects/raster-only fills: flatten via pkg/raster
+        // when the whole subtree is RGB-only and printable.
+        if has_kids && (has_mask_ext || has_vis_fx || needs_raster_paint) {
+            if sp_subtree_can_raster_flat(d, n.id, store, images, inputs) {
+                let bb = d.bounds_of([n.id])
+                let dst = if bb.is_valid() && bb.w > 0.0 && bb.h > 0.0 {
+                    let r = w2p.transform_rect(bb)
+                    let halo = if has_vis_fx { raster.estimate_tile_halo_px(d, n.id, view_sc).to_f64() } else { 0.0 }
+                    geom.Rect.new(r.x - halo - 2.0, r.y - halo - 2.0, r.w + 2.0 * halo + 4.0, r.h + 2.0 * halo + 4.0)
+                } else { fr.clip }
+                if sp_clip_tile(ps.w, ps.h, fr.clip, dst) is .Some((tx, ty, tw, th)) {
+                    match raster.render_node_rect_tile(d, n.id, world_rect, ps.w, ps.h, tx, ty, tw, th, 0u32, store, images, .None, true) {
+                        .Ok(ro) => {
+                            if !ro.missing_luts.is_empty() { sp_mark_incomplete(mut inc, n.id, "missing_lut") }
+                            sp_paint_rgba_tile(mut ps, tx, ty, ro.w, ro.h, ro.rgba.view_of(), conv, false, def_opm, fr.opacity, fr.clip, mut fuel)?
+                        },
+                        .Err(_) => sp_mark_incomplete(mut inc, n.id, "raster_failed"),
+                    }
+                }
+                continue
+            } else if has_mask_ext {
+                sp_mark_incomplete(mut inc, n.id, "unsupported_mask")
+            } else if has_vis_fx {
+                sp_mark_incomplete(mut inc, n.id, "unsupported_effect")
+            }
+        }
+
+        // 4. Leaf nodes needing pkg/raster (images with fit/crop/rotation, noise,
+        // shader, code, mesh/freeform/pattern, unbaked booleans, masks, effects).
+        let unbaked_bool = (n.kind is .Boolean) && !(n.vector is .Some(bv) && !bv.verbs.is_empty())
+        let is_proc_node = n.kind is .Shader || n.kind is .Code
+        let single_img = vis_fill_count == 1u64 && !has_vis_stroke && (n.fills[first_vis_fill].kind is .Image)
+        // Skip pkg/raster when an image fill is absent so its gray missing-asset
+        // checkerboard placeholder is never measured as real ink (already marked incomplete).
+        if !has_kids && !(n.kind is .Group) && !has_missing_img && (is_proc_node || unbaked_bool || has_mask_ext || has_vis_fx || (needs_raster_paint && (!has_native_ink || single_img))) {
+            if has_native_ink && vis_fill_count == 1u64 && !has_vis_stroke && !has_vis_fx && sp_paint_is_native_solid(n.fills[first_vis_fill]) {
+                // Preserve native CMYK/spot/overprint through the rasterized mask/boolean alpha.
+                let dst = sp_node_raster_bounds(d, n, xf, view_sc)
+                if sp_clip_tile(ps.w, ps.h, fr.clip, dst) is .Some((tx, ty, tw, th)) {
+                    let fp = n.fills[first_vis_fill]
+                    let (ink, pa, op, opm) = sp_resolve_paint(d, n.id, fp, conv, opts.opm_override)
+                    if ink is .Spot { ink_id, .. } && !ps.has_spot(ink_id) {
+                        sp_mark_incomplete(mut inc, n.id, "unknown_spot_ink")
+                    }
+                    let rgb_a = pr_clamp01(d.resolve_paint_color(fp, n.id).a.to_f64()) * pr_clamp01(fp.opacity.to_f64())
+                    match raster.render_node_rect_tile(d, n.id, world_rect, ps.w, ps.h, tx, ty, tw, th, 0u32, store, images, .None, true) {
+                        .Ok(ro) => {
+                            if rgb_a > 1.0e-4 {
+                                sp_paint_alpha_tile(mut ps, tx, ty, ro.w, ro.h, ro.rgba.view_of(), ink, op, opm, fr.opacity * (pa / rgb_a), fr.clip, mut fuel)?
+                            } else if pa > 1.0e-4 {
+                                sp_mark_incomplete(mut inc, n.id, "raster_failed")
+                            }
+                        },
+                        .Err(_) => sp_mark_incomplete(mut inc, n.id, "raster_failed"),
+                    }
+                }
+            } else {
+                let (op, opm) = if vis_fill_count == 1u64 && !has_vis_stroke {
+                    let (_, _, fop, fopm) = sp_resolve_paint(d, n.id, n.fills[first_vis_fill], conv, opts.opm_override)
+                    (fop, fopm)
+                } else { (false, def_opm) }
+                sp_raster_node_into(mut ps, d, n, world_rect, xf, view_sc, fr.clip, fr.opacity, op, opm, store, images, conv, mut inc, mut fuel)?
+            }
+            continue
+        }
+
+        // 5. Native vector/shape/container plate painter (solid CMYK/spot/gray/RGB,
+        // spatial gradients, image fallback on mixed/container nodes, and strokes).
+        if (has_vis_fill || has_vis_stroke) && !(n.kind is .Group) {
+            let local_path = if n.vector is .Some(vd) && (n.kind is .Vector || n.kind is .Boolean) {
+                vd.clone()
+            } else {
+                vector.shape_to_path(n.kind, n.w, n.h, n.radii, n.shape)
+            }
+            let plate_path = vector.transform_path(local_path, xf)
+
+            if has_vis_fill && fill_op > 0.0 {
+                for fi in 0u64..n.fills.len() {
+                    let fp = n.fills[fi]
+                    if !fp.visible || fp.opacity <= 0.0f32 { continue }
+                    if fp.kind is .Image && !raster.paint_has_ext_fill(fp) {
+                        if !fp.asset_hash.is_empty() {
+                            if images.get_view(fp.asset_hash) is .Some(img) {
+                                let dst = xf.transform_rect(geom.Rect.new(0.0, 0.0, n.w, n.h))
+                                let (_, _, op, opm) = sp_resolve_paint(d, n.id, fp, conv, opts.opm_override)
+                                ps.paint_rgba_image(
+                                    img, dst, conv, op, opm,
+                                    fill_op * pr_clamp01(fp.opacity.to_f64()),
+                                    .Some(fr.clip), mut fuel,
+                                )?
+                            }
+                        }
+                        continue
+                    }
+                    if sp_paint_is_gradient(fp) {
+                        let (_, _, op, opm) = sp_resolve_paint(d, n.id, fp, conv, opts.opm_override)
+                        sp_paint_path_gradient(mut ps, d, n.id, plate_path, fp, xf, n.w, n.h, conv, op, opm, fill_op, fr.clip, mut fuel)?
+                        continue
+                    }
+                    if !sp_paint_is_native_solid(fp) {
+                        sp_mark_incomplete(mut inc, n.id, "unsupported_paint")
+                        continue
+                    }
+                    let (ink, pa, op, opm) = sp_resolve_paint(d, n.id, fp, conv, opts.opm_override)
+                    if ink is .Spot { ink_id, .. } && !ps.has_spot(ink_id) {
+                        sp_mark_incomplete(mut inc, n.id, "unknown_spot_ink")
+                    }
+                    ps.paint_path(plate_path, ink, op, opm, fill_op * pa, .Some(fr.clip), mut fuel)?
+                }
+            }
+
+            if has_vis_stroke {
+                for si in 0u64..n.strokes.len() {
+                    let st = n.strokes[si]
+                    if !st.paint.visible || st.paint.opacity <= 0.0f32 || st.weight <= 0.0 { continue }
+                    let (ink, pa, pop, popm) = sp_resolve_paint(d, n.id, st.paint, conv, opts.opm_override)
+                    let sop = pop
+                    let sopm = popm
+                    if st.ext is .Some(sb) && !sb.is_empty() {
+                        if sb.view().overprint {
+                            sop = true
+                            sopm = sp_eff_opm(sb.view().overprint_mode, opts.opm_override)
+                        }
+                    }
+                    let expanded = vector.expand_stroke(local_path, st.weight, st.cap_start, st.join, st.miter_limit)
+                    let st_plate = vector.transform_path(expanded, xf)
+                    if sp_paint_is_gradient(st.paint) {
+                        sp_paint_path_gradient(mut ps, d, n.id, st_plate, st.paint, xf, n.w, n.h, conv, sop, sopm, eff_op, fr.clip, mut fuel)?
+                    } else if sp_paint_is_native_solid(st.paint) {
+                        if ink is .Spot { ink_id, .. } && !ps.has_spot(ink_id) {
+                            sp_mark_incomplete(mut inc, n.id, "unknown_spot_ink")
+                        }
+                        ps.paint_path(st_plate, ink, sop, sopm, eff_op * pa, .Some(fr.clip), mut fuel)?
+                    } else {
+                        sp_mark_incomplete(mut inc, n.id, "unsupported_paint")
+                    }
+                }
+            }
+        }
+
+        // Push children in reverse order for back-to-front painter's traversal.
+        if has_kids {
+            let child_clip = if n.clip_content {
+                fr.clip.intersect(xf.transform_rect(geom.Rect.new(0.0, 0.0, n.w, n.h)))
+            } else {
+                fr.clip
+            }
+            if !child_clip.is_empty() && child_clip.w > 0.0 && child_clip.h > 0.0 {
+                stack.push(.Children {
+                    parent_id: n.id, step: 0u64, depth: fr.depth + 1u32, opacity: eff_op,
+                    clip: child_clip, mask_state: 0u8, mask_clip: child_clip,
+                })
+            }
+        }
+    }
+    while !mask_scopes.is_empty() {
+        sp_pop_mask_scope(mut ps, mut mask_scopes, mut mask_bytes_used)
+    }
+
+    sp_paint_spot_channels(mut ps, d, w2p, store, mut inc, mut fuel)?
+
+    let report = ps.analyze(opts.tac_limit_pct, opts.tac_include_spots, opts.rich_black)
+    let is_inc = inc.flag
+    report.incomplete = is_inc
+    report.incomplete_nodes = move inc.nodes
+    report.incomplete_reasons = move inc.reasons
+    if !opts.plates.is_empty() {
+        let filtered: Vec<PlateCoverage> = Vec.new()
+        for i in 0u64..report.plates.len() {
+            let sel = i < keep_plates.len() && keep_plates[i]
+            ps.set_plate_visible(i, sel)
+            if sel { filtered.push(report.plates[i].clone()) }
+        }
+        report.plates = move filtered
+    }
+    .Ok(SeparationResult {
+        plates: move ps,
+        report: move report,
+        used_cmyk_fallback: !conv.has_icc_encode,
+        incomplete: is_inc,
+        nodes_visited: visited,
+        fuel_used: fuel.used,
+    })
+}
+
+test "prepress.separations text, gradients, v1/v2 pixel surfaces, plates filter, opm, and incomplete" {
+    let conv = ColorConverter.default()
+    let lim = PrepressLimits.web()
+    let empty_imgs: Map<str, raster.DecodedImage> = Map.new()
+
+    // 1. Black text (RGB and native 100% K overprint).
+    let dt = doc.Doc.new("dt", "Text", 1u64)
+    let pt = dt.pages[0u64]
+    let tn = doc.Node.new(dt.alloc_id(), .Text, "T")
+    tn.x = 4.0; tn.y = 4.0; tn.w = 120.0; tn.h = 40.0
+    tn.text = .Some(doc.TextData { content: "BLEED", style: doc.TextStyle { font_size: 28.0 } })
+    tn.fills.push(doc.Paint.solid(geom.Color.black()))
+    let _ = dt.add_node(pt, move tn)
+    dt.recompute_all_transforms()
+    let .Ok(rt_res) = separate_doc_rect(dt, pt, geom.Rect.new(0.0, 0.0, 128.0, 48.0), 128u32, 48u32, SeparationOpts {}, conv, empty_imgs, lim) else { assert false; return }
+    let blk_cm = conv.srgb_to_cmyk([0.0, 0.0, 0.0])
+    assert !rt_res.incomplete && rt_res.report.tac.max_pct > 250.0
+    assert std.f64.abs(rt_res.report.plates[PLATE_K].max_pct - blk_cm[3u64] * 100.0) < 1.0
+
+    // Native 100% K text over cyan keeps C=255 with OPM 1 and knocks out C with OPM 0.
+    let dtk = doc.Doc.new("dtk", "TextK", 1u64)
+    let ptk = dtk.pages[0u64]
+    let cbg = doc.Node.new(dtk.alloc_id(), .Rect, "C")
+    cbg.w = 80.0; cbg.h = 32.0
+    cbg.fills.push(pt_cmyk_paint(1.0f32, 0.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let _ = dtk.add_node(ptk, move cbg)
+    let tkn = doc.Node.new(dtk.alloc_id(), .Text, "TK")
+    tkn.w = 80.0; tkn.h = 32.0
+    tkn.text = .Some(doc.TextData { content: "H", style: doc.TextStyle { font_size: 24.0 } })
+    tkn.fills.push(pt_cmyk_paint(0.0f32, 0.0f32, 0.0f32, 1.0f32, true, 1u8))
+    let _ = dtk.add_node(ptk, move tkn)
+    dtk.recompute_all_transforms()
+    let .Ok(rk1) = separate_doc_rect(dtk, ptk, geom.Rect.new(0.0, 0.0, 80.0, 32.0), 80u32, 32u32, SeparationOpts { opm_override: .Some(1u8) }, conv, empty_imgs, lim) else { assert false; return }
+    assert rk1.report.plates[PLATE_M].max_pct == 0.0 && rk1.report.plates[PLATE_K].max_pct > 90.0
+    assert rk1.report.tac.max_pct > 190.0
+    let .Ok(rk0) = separate_doc_rect(dtk, ptk, geom.Rect.new(0.0, 0.0, 80.0, 32.0), 80u32, 32u32, SeparationOpts { opm_override: .Some(0u8) }, conv, empty_imgs, lim) else { assert false; return }
+    assert rk0.report.tac.max_pct < 101.0
+
+    // 2. White-to-black linear gradient (not collapsed to stop 0) + native CMYK gradient.
+    let dg = doc.Doc.new("dg", "Grad", 1u64)
+    let pg = dg.pages[0u64]
+    let gn = doc.Node.new(dg.alloc_id(), .Rect, "G")
+    gn.w = 100.0; gn.h = 20.0
+    gn.fills.push(doc.Paint.linear(geom.Color.white(), geom.Color.black(), geom.Pt.new(0.0, 0.5), geom.Pt.new(1.0, 0.5)))
+    let _ = dg.add_node(pg, move gn)
+    dg.recompute_all_transforms()
+    let .Ok(rg) = separate_doc_rect(dg, pg, geom.Rect.new(0.0, 0.0, 100.0, 20.0), 100u32, 20u32, SeparationOpts { anti_alias: false }, conv, empty_imgs, lim) else { assert false; return }
+    assert !rg.incomplete && rg.plates.sample_u8(PLATE_K, 0u32, 10u32) < 5u8
+    assert rg.plates.sample_u8(PLATE_K, 99u32, 10u32) >= pr_to_u8(blk_cm[3u64]) - 5u8
+    assert rg.report.tac.max_pct > 250.0
+
+    // 3. v1 RGBA8 and v2 native CMYK8 pixel surfaces (no RGB round-trip on CMYK8).
+    let store = photo.PhotoStore.new()
+    let v1_rgba = Vec.filled(4u64 * 4u64 * 4u64, 255u8)
+    for i in 0u64..16u64 { v1_rgba[i * 4u64] = 0u8 } // cyan (0,255,255,255)
+    let sid1 = store.create_from_rgba(4u32, 4u32, v1_rgba.view_of())
+    let sc = photo.TileSurfaceV2.new(mut store.arena, 200u64, 4u32, 4u32, .Cmyk8, .Opaque)
+    let solid_k: [u8; 16] = [0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let _ = sc.put_solid_tile(mut store.arena, 0i32, 0i32, solid_k)
+    let sid2 = store.insert_surface_v2(move sc)
+
+    let dp = doc.Doc.new("dp", "Px", 1u64)
+    let pp = dp.pages[0u64]
+    let p1 = doc.Node.new(dp.alloc_id(), .Pixel, "V1")
+    p1.x = 0.0; p1.y = 0.0; p1.w = 8.0; p1.h = 8.0
+    p1.pixel = .Some(doc.PixelRef { surface_id: sid1, width: 4u32, height: 4u32 })
+    let _ = dp.add_node(pp, move p1)
+    let p2 = doc.Node.new(dp.alloc_id(), .Pixel, "V2Cmyk")
+    p2.x = 8.0; p2.y = 0.0; p2.w = 8.0; p2.h = 8.0
+    p2.pixel = .Some(doc.PixelRef { surface_id: sid2, width: 4u32, height: 4u32, format: .Cmyk8, alpha_mode: .Opaque })
+    let p2_id = dp.add_node(pp, move p2)
+    dp.recompute_all_transforms()
+
+    let .Ok(rp) = separate_doc_rect_with_store(dp, pp, geom.Rect.new(0.0, 0.0, 16.0, 8.0), 16u32, 8u32, SeparationOpts {}, conv, empty_imgs, store, lim) else { assert false; return }
+    assert !rp.incomplete && rp.report.tac_passed() && rp.report.tac_status() == "ok"
+    assert rp.plates.sample_u8(PLATE_C, 2u32, 2u32) > 200u8
+    assert rp.plates.sample_u8(PLATE_C, 12u32, 2u32) == 0u8
+    assert rp.plates.sample_u8(PLATE_M, 12u32, 2u32) == 0u8
+    assert rp.plates.sample_u8(PLATE_Y, 12u32, 2u32) == 0u8
+    assert rp.plates.sample_u8(PLATE_K, 12u32, 2u32) == 255u8
+
+    // Plate filter (name + initial + unknown error).
+    let .Ok(rpf) = separate_doc_rect_with_store(dp, pp, geom.Rect.new(0.0, 0.0, 16.0, 8.0), 16u32, 8u32, SeparationOpts { plates: ["Black", "k"] }, conv, empty_imgs, store, lim) else { assert false; return }
+    assert rpf.report.plates.len() == 1u64 && rpf.report.plates[0u64].name == "Black"
+    assert !rpf.plates.metas[PLATE_C].visible && rpf.plates.metas[PLATE_K].visible
+    let bad_pf = separate_doc_rect_with_store(dp, pp, geom.Rect.new(0.0, 0.0, 16.0, 8.0), 16u32, 8u32, SeparationOpts { plates: ["NoSuchInk"] }, conv, empty_imgs, store, lim)
+    assert bad_pf is .Err(e) && e.kind is .UnknownInk
+
+    // Missing surface & missing image mark incomplete and suppress clean TAC.
+    let .Ok(rinc) = separate_doc_rect(dp, pp, geom.Rect.new(0.0, 0.0, 16.0, 8.0), 16u32, 8u32, SeparationOpts {}, conv, empty_imgs, lim) else { assert false; return }
+    assert rinc.incomplete && !rinc.report.tac_passed() && rinc.report.tac_status() == "incomplete"
+    assert rinc.report.incomplete_nodes.contains(p2_id)
+    assert codec.is_valid_issue_code(ISS_SEP_INCOMPLETE)
+    let .Ok(pf_rep) = run_preflight(dp, PreflightOpts {}, [], .None, lim) else { assert false; return }
+    merge_separation_issues(mut pf_rep, rinc.report)
+    assert pt_has_issue(pf_rep.issues.view_of(), ISS_SEP_INCOMPLETE)
+
+    // 1 LSB (100/255 = 0.392%) TAC quantization tolerance: 766/255 passes 300%, 767/255 exceeds.
+    let .Ok(ps_q) = PlateSet.new(2u32, 1u32, [], SeparationOpts {}, conv, lim) else { assert false; return }
+    assert ps_q.paint_cmyk_u8([192u8, 192u8, 192u8, 190u8, 192u8, 192u8, 192u8, 191u8], false, 1u8, 1.0) is .Ok(_)
+    let rq = ps_q.analyze(300.0, false, RichBlackCfg {})
+    assert rq.tac.exceed_count == 1u64
+    let .Ok(hq) = ps_q.render_tac_heatmap(300.0, false) else { assert false; return }
+    assert hq.rgba[3u64] == 0u8 && hq.rgba[7u64] > 0u8
+    store.release_all()
+}
+
+test "prepress.separations bakes live ops/FX/brushes keeping CMYK, spot, overprint, SepInputs, and incomplete" {
+    let conv = ColorConverter.default()
+    let lim = PrepressLimits.web()
+    let empty_imgs: Map<str, raster.DecodedImage> = Map.new()
+    let none = geom.NodeId.none()
+
+    // 1. Live 1x2 grid repeat of native 100% K overprinting rect over 100% C bg,
+    //    plus live OffsetPath on a spot-ink rect, calligraphic spot brush with
+    //    StrokeExt.overprint, and a .Pixel node inside a paint-stack Frame fed via SepInputs.
+    let d = doc.Doc.new("dlive", "LiveSep", 1u64)
+    let pg = d.pages[0u64]
+    let bid = geom.NodeId.new(1u64, 900u64)
+    d.with_ext_mut({ e =>
+        e.spot_inks.push(doc.SpotInk {
+            id: 7u32, name: "Spot Gold",
+            alternate: .Cmyk { c: 0.0f32, m: 0.2f32, y: 0.9f32, k: 0.0f32, a: 1.0f32 },
+        })
+        e.brushes.push(doc.BrushPreset {
+            id: bid, name: "Nib", kind: .VectorCalligraphic, size: 6.0f32,
+            params_json: r#"{"diameter":6,"angle_deg":0,"roundness_pct":100}"#,
+        })
+    })
+
+    let bg = doc.Node.new(d.alloc_id(), .Rect, "CyanBG")
+    bg.w = 60.0; bg.h = 40.0
+    bg.fills.push(pt_cmyk_paint(1.0f32, 0.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let _ = d.add_node(pg, move bg)
+
+    // Repeat 10x10 at (0,0) -> copies at [0..10] and [20..30], y=[0..10].
+    let rep = doc.Node.new(d.alloc_id(), .Rect, "RepK")
+    rep.w = 10.0; rep.h = 10.0
+    rep.fills.push(pt_cmyk_paint(0.0f32, 0.0f32, 0.0f32, 1.0f32, true, 1u8))
+    let rspec = vector.RepeatSpec.Grid(vector.GridRepeatSpec { cols: 2u32, rows: 1u32, gap_x: 10.0, gap_y: 0.0 })
+    rep.with_ext_mut({ ne => ne.live_op = .Some(std.Box.new(rspec.to_live_op())) })
+    let rep_id = d.add_node(pg, move rep)
+
+    // Spot rect at (10,20,10,10) with live OffsetPath +4 -> [6..24, 16..34].
+    let sp_p = doc.Paint.solid(geom.Color.rgb_u32(0xcc9900u32))
+    sp_p.ext = .Some(std.Box.new(doc.PaintExt {
+        color_val: .Some(.Spot { ink_id: 7u32, tint: 0.5f32, a: 1.0f32 }),
+        overprint: true, overprint_mode: 1u8,
+    }))
+    let spn = doc.Node.new(d.alloc_id(), .Rect, "SpotOff")
+    spn.x = 10.0; spn.y = 20.0; spn.w = 10.0; spn.h = 10.0
+    spn.fills.push(move sp_p)
+    assert vector.paint_stack_add_node_fx(mut spn, vector.encode_live_fx(1u32, true, vector.LiveFxSpec.OffsetPath {
+        delta: 4.0, join: .Miter, miter_limit: 4.0, open_mode: .Closed,
+    }))
+    let spn_id = d.add_node(pg, move spn)
+
+    // Calligraphic brush stroke with native spot ink and StrokeExt.overprint = true.
+    let ln = doc.Node.new(d.alloc_id(), .Line, "SpotBrush")
+    ln.x = 32.0; ln.y = 25.0; ln.w = 16.0; ln.h = 0.0
+    let bst = doc.Stroke.solid(geom.Color.rgb_u32(0xcc9900u32), 2.0, .Center)
+    bst.paint.ext = .Some(std.Box.new(doc.PaintExt {
+        color_val: .Some(.Spot { ink_id: 7u32, tint: 1.0f32, a: 1.0f32 }),
+    }))
+    bst.ext = .Some(std.Box.new(doc.StrokeExt {
+        brush: .Some(doc.VectorBrushRef { brush_id: bid }),
+        overprint: true, overprint_mode: 1u8,
+    }))
+    ln.strokes = [move bst]
+    let _ = d.add_node(pg, move ln)
+
+    // Paint-stack Frame containing a .Pixel node backed by SepInputs.node_rasters.
+    let fr = doc.Node.new(d.alloc_id(), .Frame, "PxFrame")
+    fr.x = 40.0; fr.y = 0.0; fr.w = 10.0; fr.h = 10.0
+    let _ = vector.paint_stack_add_fill(mut fr, pt_cmyk_paint(0.0f32, 0.0f32, 1.0f32, 0.0f32, false, 1u8), .Some(0u64))
+    let fid = d.add_node(pg, move fr)
+    let px = doc.Node.new(d.alloc_id(), .Pixel, "Px")
+    px.x = 2.0; px.y = 2.0; px.w = 4.0; px.h = 4.0
+    px.pixel = .Some(doc.PixelRef { surface_id: 999u64, width: 4u32, height: 4u32, format: .Cmyk8 })
+    let px_id = d.add_node(fid, move px)
+
+    d.recompute_all_transforms()
+
+    // separation_bounds reflects baked geometry.
+    let rb = separation_bounds(d, pg, rep_id)
+    assert geom.approx_eq(rb.w, 30.0, 0.1) && geom.approx_eq(rb.h, 10.0, 0.1)
+    let sb = separation_bounds(d, pg, spn_id)
+    assert geom.approx_eq(sb.x, 6.0, 0.2) && geom.approx_eq(sb.w, 18.0, 0.2)
+
+    let inputs = SepInputs {}
+    let cmyka = Vec.filled(4u64 * 4u64 * 5u64, 0u8)
+    for i in 0u64..16u64 {
+        cmyka[i * 5u64 + 1u64] = 255u8 // 100% M
+        cmyka[i * 5u64 + 4u64] = 255u8 // opaque
+    }
+    inputs.node_rasters.insert(px_id, SepNodeRaster { fmt: SEP_RASTER_CMYKA8, x: 42u32, y: 2u32, w: 4u32, h: 4u32, data: move cmyka })
+
+    let wr = geom.Rect.new(0.0, 0.0, 60.0, 40.0)
+    let .Ok(r1) = separate_doc_rect_with_inputs(d, pg, wr, 60u32, 40u32, SeparationOpts { anti_alias: false, opm_override: .Some(1u8) }, conv, empty_imgs, inputs, lim) else { assert false; return }
+    assert !r1.incomplete && r1.report.tac_passed()
+    assert vector.doc_has_live_vector(d) // source untouched
+    // Both repeat copies have K=255 overprinting C=255 (no M/Y); gap (15,5) has K=0.
+    assert r1.plates.sample_u8(PLATE_K, 5u32, 5u32) == 255u8 && r1.plates.sample_u8(PLATE_C, 5u32, 5u32) == 255u8
+    assert r1.plates.sample_u8(PLATE_K, 25u32, 5u32) == 255u8 && r1.plates.sample_u8(PLATE_C, 25u32, 5u32) == 255u8
+    assert r1.plates.sample_u8(PLATE_M, 25u32, 5u32) == 0u8 && r1.plates.sample_u8(PLATE_K, 15u32, 5u32) == 0u8
+    // Offset spot ink at (7,25) (outside unbaked [10..20]) preserves C=255 and ~50% spot tint.
+    let .Some(spi) = r1.plates.spot_plate_index(7u32) else { assert false; return }
+    let sv = r1.plates.sample_u8(spi, 7u32, 25u32)
+    assert sv >= 125u8 && sv <= 130u8 && r1.plates.sample_u8(PLATE_C, 7u32, 25u32) == 255u8
+    // Calligraphic brush at (40,25) keeps 100% spot ink and StrokeExt overprint over C=255.
+    assert r1.plates.sample_u8(spi, 40u32, 25u32) == 255u8 && r1.plates.sample_u8(PLATE_C, 40u32, 25u32) == 255u8
+    // SepInputs .Pixel raster inside baked paint-stack frame painted M=255 at (43,3), frame fill Y=255 at (41,1).
+    assert r1.plates.sample_u8(PLATE_M, 43u32, 3u32) == 255u8 && r1.plates.sample_u8(PLATE_Y, 41u32, 1u32) == 255u8
+
+    // OPM 0 knocks out C under the repeated 100% K copy.
+    let .Ok(r0) = separate_doc_rect_with_inputs(d, pg, wr, 60u32, 40u32, SeparationOpts { anti_alias: false, opm_override: .Some(0u8) }, conv, empty_imgs, inputs, lim) else { assert false; return }
+    assert r0.plates.sample_u8(PLATE_K, 25u32, 5u32) == 255u8 && r0.plates.sample_u8(PLATE_C, 25u32, 5u32) == 0u8
+
+    // 2. Native CMYK live blend interpolates CMYK without RGB round-trip.
+    let dbl = doc.Doc.new("dbl", "BlendCmyk", 1u64)
+    let pbl = dbl.pages[0u64]
+    let bgp = doc.Node.new(dbl.alloc_id(), .Group, "B"); bgp.w = 50.0; bgp.h = 10.0
+    let bo = vector.BlendOptions { spacing: .Steps, value: 1.0 }
+    bgp.with_ext_mut({ ne => ne.live_op = .Some(std.Box.new(bo.to_live_op())) })
+    let bgp_id = dbl.add_node(pbl, move bgp)
+    let k0 = doc.Node.new(dbl.alloc_id(), .Rect, "K0"); k0.w = 10.0; k0.h = 10.0
+    k0.fills.push(pt_cmyk_paint(1.0f32, 0.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let k1 = doc.Node.new(dbl.alloc_id(), .Rect, "K1"); k1.x = 40.0; k1.w = 10.0; k1.h = 10.0
+    k1.fills.push(pt_cmyk_paint(0.0f32, 1.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let _ = dbl.add_node(bgp_id, move k0)
+    let _ = dbl.add_node(bgp_id, move k1)
+    dbl.recompute_all_transforms()
+    let .Ok(rbl) = separate_doc_rect(dbl, pbl, geom.Rect.new(0.0, 0.0, 50.0, 10.0), 50u32, 10u32, SeparationOpts { anti_alias: false }, conv, empty_imgs, lim) else { assert false; return }
+    assert !rbl.incomplete
+    assert rbl.plates.sample_u8(PLATE_C, 25u32, 5u32) >= 125u8 && rbl.plates.sample_u8(PLATE_C, 25u32, 5u32) <= 130u8
+    assert rbl.plates.sample_u8(PLATE_M, 25u32, 5u32) >= 125u8 && rbl.plates.sample_u8(PLATE_M, 25u32, 5u32) <= 130u8
+    assert rbl.plates.sample_u8(PLATE_Y, 25u32, 5u32) == 0u8 && rbl.plates.sample_u8(PLATE_K, 25u32, 5u32) == 0u8
+
+    // 3. Unbaked live ops/FX remain incomplete and report original (non-ephemeral) node IDs.
+    let du = doc.Doc.new("du", "Unbaked", 1u64)
+    let pu = du.pages[0u64]
+    let rpn = doc.Node.new(du.alloc_id(), .Rect, "RP"); rpn.w = 10.0; rpn.h = 10.0
+    rpn.with_ext_mut({ ne => ne.live_op = .Some(std.Box.new(doc.LiveOp.RegionPaint { gap_detect: false, gap_max: 0.0, faces: [], edges: [] })) })
+    let rp_id = du.add_node(pu, move rpn)
+    let trn = doc.Node.new(du.alloc_id(), .Text, "TR"); trn.w = 20.0; trn.h = 10.0
+    trn.text = .Some(doc.TextData { content: "A", style: doc.TextStyle { font_size: 8.0 } })
+    trn.with_ext_mut({ ne => ne.live_op = .Some(std.Box.new(rspec.to_live_op())) })
+    let tr_id = du.add_node(pu, move trn)
+    let gfx = doc.Node.new(du.alloc_id(), .Group, "GFX"); gfx.w = 10.0; gfx.h = 10.0
+    assert vector.paint_stack_add_node_fx(mut gfx, vector.encode_live_fx(2u32, true, vector.LiveFxSpec.OffsetPath {
+        delta: 2.0, join: .Miter, miter_limit: 4.0, open_mode: .Closed,
+    }))
+    let gfx_id = du.add_node(pu, move gfx)
+    let urep = doc.Node.new(du.alloc_id(), .Rect, "UnkSpotRep"); urep.w = 8.0; urep.h = 8.0
+    let usp = doc.Paint.solid(geom.Color.black())
+    usp.ext = .Some(std.Box.new(doc.PaintExt { color_val: .Some(.Spot { ink_id: 404u32, tint: 1.0f32, a: 1.0f32 }) }))
+    urep.fills.push(move usp)
+    urep.with_ext_mut({ ne => ne.live_op = .Some(std.Box.new(rspec.to_live_op())) })
+    let urep_id = du.add_node(pu, move urep)
+    du.recompute_all_transforms()
+    let .Ok(ru) = separate_doc_rect(du, pu, geom.Rect.new(0.0, 0.0, 40.0, 20.0), 40u32, 20u32, SeparationOpts {}, conv, empty_imgs, lim) else { assert false; return }
+    assert ru.incomplete && ru.report.tac_status() == "incomplete"
+    assert ru.report.incomplete_nodes.contains(rp_id)
+    assert ru.report.incomplete_nodes.contains(tr_id)
+    assert ru.report.incomplete_nodes.contains(gfx_id)
+    assert ru.report.incomplete_nodes.contains(urep_id)
+    for i in 0u64..ru.report.incomplete_nodes.len() {
+        assert du.contains(ru.report.incomplete_nodes[i])
+    }
+    assert ru.report.incomplete_reasons.contains("unbaked_live_op")
+    assert ru.report.incomplete_reasons.contains("unsupported_paint_stack")
+    assert ru.report.incomplete_reasons.contains("unknown_spot_ink")
+
+    // 4. run_preflight sees baked repeat geometry (2nd copy hits right trim edge without bleed)
+    //    and remaps the issue's node ID back to the original live repeat node.
+    let dpf = doc.Doc.new("dpf", "PfLive", 1u64)
+    let ppf = dpf.pages[0u64]
+    dpf.with_ext_mut({ e =>
+        e.setup.bleed = geom.Insets { top: 9.0, right: 9.0, bottom: 9.0, left: 9.0 }
+    })
+    let pfr = doc.Node.new(dpf.alloc_id(), .Frame, "Page"); pfr.w = 100.0; pfr.h = 100.0
+    let pfr_id = dpf.add_node(ppf, move pfr)
+    // Rect at x=20..40 (away from trim); 1x2 repeat with gap_x=40 puts copy 2 at x=80..100 (flush with right trim!).
+    let prc = doc.Node.new(dpf.alloc_id(), .Rect, "Tile"); prc.x = 20.0; prc.y = 20.0; prc.w = 20.0; prc.h = 20.0
+    prc.fills.push(pt_cmyk_paint(1.0f32, 0.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let rspec2 = vector.RepeatSpec.Grid(vector.GridRepeatSpec { cols: 2u32, rows: 1u32, gap_x: 40.0, gap_y: 0.0 })
+    prc.with_ext_mut({ ne => ne.live_op = .Some(std.Box.new(rspec2.to_live_op())) })
+    let prc_id = dpf.add_node(pfr_id, move prc)
+    dpf.recompute_all_transforms()
+    let .Ok(pfr_rep) = run_preflight(dpf, PreflightOpts { check_bleed: true, required_bleed_pt: 9.0 }, [], .None, lim) else { assert false; return }
+    let saw_bleed_on_host = false
+    for i in 0u64..pfr_rep.issues.len() {
+        let iss = pfr_rep.issues[i]
+        for j in 0u64..iss.nodes.len() { assert dpf.contains(iss.nodes[j]) }
+        if iss.code == ISS_BLEED_INSUFFICIENT && iss.nodes.contains(prc_id) { saw_bleed_on_host = true }
+    }
+    assert saw_bleed_on_host
+    let _ = none
+}
+
+test "prepress.separations sibling mask runs (vector, alpha, luminance, clipped_to_below) and preflight (R2A-C2)" {
+    let conv = ColorConverter.default()
+    let lim = PrepressLimits.web()
+    let empty_imgs: Map<str, raster.DecodedImage> = Map.new()
+
+    // 1. Unpainted EvenOdd MaskKind.Vector inside a 0x0 group (PDF-import shape)
+    //    clips a full-page white rect so black 100% K stays outside AND in the hole,
+    //    and a second sibling mask replaces the first.
+    let d1 = doc.Doc.new("sm1", "VecMask", 1u64)
+    let p1 = d1.pages[0u64]
+    let bg = doc.Node.new(d1.alloc_id(), .Rect, "BG"); bg.w = 20.0; bg.h = 20.0
+    bg.fills.push(pt_cmyk_paint(1.0f32, 0.0f32, 0.0f32, 1.0f32, false, 1u8))
+    let _ = d1.add_node(p1, move bg)
+    let grp = doc.Node.new(d1.alloc_id(), .Group, "Clip Group"); grp.w = 0.0; grp.h = 0.0
+    let gid = d1.add_node(p1, move grp)
+    let ring = vector.parse_svg_d("M0 0H12V12H0ZM4 4H8V8H4Z")
+    ring.fill_rule = .EvenOdd
+    let mk = doc.Node.new(d1.alloc_id(), .Vector, "Clip Path")
+    mk.x = 4.0; mk.y = 4.0; mk.w = 12.0; mk.h = 12.0; mk.mask = .Vector; mk.vector = .Some(move ring)
+    let _ = d1.add_node(gid, move mk)
+    let fg = doc.Node.new(d1.alloc_id(), .Rect, "White"); fg.w = 20.0; fg.h = 20.0
+    fg.fills.push(pt_cmyk_paint(0.0f32, 0.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let _ = d1.add_node(gid, move fg)
+    // Second mask in same group replaces ring (and its own magenta fill must not print).
+    let mk2 = doc.Node.new(d1.alloc_id(), .Rect, "Mask2")
+    mk2.x = 0.0; mk2.y = 0.0; mk2.w = 4.0; mk2.h = 4.0; mk2.mask = .Vector
+    mk2.fills.push(pt_cmyk_paint(0.0f32, 1.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let _ = d1.add_node(gid, move mk2)
+    let fg2 = doc.Node.new(d1.alloc_id(), .Rect, "YellowOP"); fg2.w = 20.0; fg2.h = 20.0
+    fg2.fills.push(pt_cmyk_paint(0.0f32, 0.0f32, 1.0f32, 0.0f32, true, 1u8))
+    let _ = d1.add_node(gid, move fg2)
+    d1.recompute_all_transforms()
+    let .Ok(r1) = separate_doc_rect(d1, p1, geom.Rect.new(0.0, 0.0, 20.0, 20.0), 20u32, 20u32, SeparationOpts { anti_alias: false, tac_limit_pct: 250.0 }, conv, empty_imgs, lim) else { assert false; return }
+    assert !r1.incomplete && !r1.report.tac_passed() && r1.report.tac_status() == "exceeded"
+    // (18,18) outside both masks: C=255, K=255, Y=0, M=0.
+    assert r1.plates.sample_u8(PLATE_K, 18u32, 18u32) == 255u8 && r1.plates.sample_u8(PLATE_Y, 18u32, 18u32) == 0u8
+    // (5,5) on ring: knocked out to white (and NOT covered by mk2).
+    assert r1.plates.sample_u8(PLATE_K, 5u32, 5u32) == 0u8 && r1.plates.sample_u8(PLATE_Y, 5u32, 5u32) == 0u8
+    // (10,10) inside EvenOdd hole: still C=255, K=255.
+    assert r1.plates.sample_u8(PLATE_K, 10u32, 10u32) == 255u8
+    // (1,1) inside mk2: yellow overprints C+K -> TAC 300%, and mk2's magenta fill did not print.
+    assert r1.plates.sample_u8(PLATE_C, 1u32, 1u32) == 255u8 && r1.plates.sample_u8(PLATE_Y, 1u32, 1u32) == 255u8
+    assert r1.plates.sample_u8(PLATE_K, 1u32, 1u32) == 255u8 && r1.plates.sample_u8(PLATE_M, 1u32, 1u32) == 0u8
+
+    // 2. Alpha (50%, two stacked siblings must not double-apply mask) & Luminance (black blocks, white passes).
+    let d2 = doc.Doc.new("sm2", "AlphaLum", 1u64)
+    let p2 = d2.pages[0u64]
+    let am = doc.Node.new(d2.alloc_id(), .Rect, "AM"); am.x = 0.0; am.y = 0.0; am.w = 8.0; am.h = 8.0
+    am.mask = .Alpha; am.opacity = 0.5f32; am.fills.push(doc.Paint.solid(geom.Color.white()))
+    let _ = d2.add_node(p2, move am)
+    let a1 = doc.Node.new(d2.alloc_id(), .Rect, "A1"); a1.w = 8.0; a1.h = 8.0
+    a1.fills.push(pt_cmyk_paint(0.0f32, 0.0f32, 0.0f32, 1.0f32, false, 1u8))
+    let _ = d2.add_node(p2, move a1)
+    let a2 = doc.Node.new(d2.alloc_id(), .Rect, "A2"); a2.w = 8.0; a2.h = 8.0
+    a2.fills.push(pt_cmyk_paint(0.0f32, 0.0f32, 0.0f32, 1.0f32, false, 1u8))
+    let _ = d2.add_node(p2, move a2)
+    let lmb = doc.Node.new(d2.alloc_id(), .Rect, "LMB"); lmb.x = 8.0; lmb.y = 0.0; lmb.w = 8.0; lmb.h = 8.0
+    lmb.mask = .Luminance; lmb.fills.push(doc.Paint.solid(geom.Color.black()))
+    let _ = d2.add_node(p2, move lmb)
+    let l1 = doc.Node.new(d2.alloc_id(), .Rect, "L1"); l1.x = 8.0; l1.y = 0.0; l1.w = 8.0; l1.h = 8.0
+    l1.fills.push(pt_cmyk_paint(1.0f32, 0.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let _ = d2.add_node(p2, move l1)
+    let lmw = doc.Node.new(d2.alloc_id(), .Rect, "LMW"); lmw.x = 16.0; lmw.y = 0.0; lmw.w = 8.0; lmw.h = 8.0
+    lmw.mask = .Luminance; lmw.fills.push(doc.Paint.solid(geom.Color.white()))
+    let _ = d2.add_node(p2, move lmw)
+    let l2 = doc.Node.new(d2.alloc_id(), .Rect, "L2"); l2.x = 16.0; l2.y = 0.0; l2.w = 8.0; l2.h = 8.0
+    l2.fills.push(pt_cmyk_paint(1.0f32, 0.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let _ = d2.add_node(p2, move l2)
+    d2.recompute_all_transforms()
+    let .Ok(r2) = separate_doc_rect(d2, p2, geom.Rect.new(0.0, 0.0, 24.0, 8.0), 24u32, 8u32, SeparationOpts { anti_alias: false }, conv, empty_imgs, lim) else { assert false; return }
+    let ak = r2.plates.sample_u8(PLATE_K, 4u32, 4u32)
+    assert !r2.incomplete && ak >= 125u8 && ak <= 130u8
+    assert r2.plates.sample_u8(PLATE_C, 12u32, 4u32) == 0u8
+    assert r2.plates.sample_u8(PLATE_C, 20u32, 4u32) == 255u8
+
+    // 3. clipped_to_below: opaque base, semi-transparent base (un-blended), and hidden base.
+    let d3 = doc.Doc.new("sm3", "ClipBelow", 1u64)
+    let p3 = d3.pages[0u64]
+    let b1 = doc.Node.new(d3.alloc_id(), .Rect, "Base"); b1.x = 2.0; b1.y = 2.0; b1.w = 6.0; b1.h = 6.0
+    b1.opacity = 0.5f32; b1.fills.push(pt_cmyk_paint(1.0f32, 0.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let _ = d3.add_node(p3, move b1)
+    let c1 = doc.Node.new(d3.alloc_id(), .Rect, "Clip"); c1.x = 0.0; c1.y = 0.0; c1.w = 5.0; c1.h = 10.0
+    c1.clipped_to_below = true; c1.fills.push(pt_cmyk_paint(0.0f32, 1.0f32, 0.0f32, 0.0f32, false, 1u8))
+    let _ = d3.add_node(p3, move c1)
+    let bh = doc.Node.new(d3.alloc_id(), .Rect, "HiddenBase"); bh.x = 10.0; bh.y = 0.0; bh.w = 6.0; bh.h = 10.0
+    bh.visible = false; bh.fills.push(pt_cmyk_paint(0.0f32, 0.0f32, 0.0f32, 1.0f32, false, 1u8))
+    let _ = d3.add_node(p3, move bh)
+    let ch = doc.Node.new(d3.alloc_id(), .Rect, "HiddenClip"); ch.x = 10.0; ch.y = 0.0; ch.w = 6.0; ch.h = 10.0
+    ch.clipped_to_below = true; ch.fills.push(pt_cmyk_paint(0.0f32, 0.0f32, 1.0f32, 0.0f32, false, 1u8))
+    let _ = d3.add_node(p3, move ch)
+    d3.recompute_all_transforms()
+    let .Ok(r3) = separate_doc_rect(d3, p3, geom.Rect.new(0.0, 0.0, 16.0, 10.0), 16u32, 10u32, SeparationOpts { anti_alias: false }, conv, empty_imgs, lim) else { assert false; return }
+    assert !r3.incomplete
+    assert r3.plates.sample_u8(PLATE_M, 0u32, 4u32) == 0u8 // outside base
+    let cm3 = r3.plates.sample_u8(PLATE_M, 3u32, 4u32)
+    assert cm3 >= 125u8 && cm3 <= 130u8 && r3.plates.sample_u8(PLATE_C, 3u32, 4u32) == 0u8 // replaced inside 50% base
+    let cc3 = r3.plates.sample_u8(PLATE_C, 6u32, 4u32)
+    assert cc3 >= 125u8 && cc3 <= 130u8 && r3.plates.sample_u8(PLATE_M, 6u32, 4u32) == 0u8 // uncovered base
+    assert r3.plates.sample_u8(PLATE_Y, 12u32, 4u32) == 0u8 // hidden base skips clipped sibling
+
+    // 4. Unmeasurable mask (missing image) marks result incomplete and suppresses clean TAC.
+    let d4 = doc.Doc.new("sm4", "BadMask", 1u64)
+    let p4 = d4.pages[0u64]
+    let bm = doc.Node.new(d4.alloc_id(), .Rect, "ImgMask"); bm.w = 10.0; bm.h = 10.0; bm.mask = .Alpha
+    bm.fills.push(doc.Paint.image("missing_hash", 10u32, 10u32, .Fill))
+    let bm_id = d4.add_node(p4, move bm)
+    let bf = doc.Node.new(d4.alloc_id(), .Rect, "FG"); bf.w = 10.0; bf.h = 10.0
+    bf.fills.push(pt_cmyk_paint(0.0f32, 0.0f32, 0.0f32, 0.5f32, false, 1u8))
+    let _ = d4.add_node(p4, move bf)
+    d4.recompute_all_transforms()
+    let .Ok(r4) = separate_doc_rect(d4, p4, geom.Rect.new(0.0, 0.0, 10.0, 10.0), 10u32, 10u32, SeparationOpts {}, conv, empty_imgs, lim) else { assert false; return }
+    assert r4.incomplete && !r4.report.tac_passed() && r4.report.tac_status() == "incomplete"
+    assert r4.report.incomplete_nodes.contains(bm_id)
+
+    // 5. Preflight flags opaque Luminance mask and clipped_to_below as transparency,
+    //    and does not flag a mask node's own RGB/400% fill as printed ink or TAC.
+    let d5 = doc.Doc.new("sm5", "PfMask", 1u64)
+    let p5 = d5.pages[0u64]
+    let fr5 = doc.Node.new(d5.alloc_id(), .Frame, "F"); fr5.w = 100.0; fr5.h = 100.0
+    let fr5_id = d5.add_node(p5, move fr5)
+    let lm5 = doc.Node.new(d5.alloc_id(), .Rect, "LM"); lm5.x = 20.0; lm5.y = 20.0; lm5.w = 20.0; lm5.h = 20.0
+    lm5.mask = .Luminance; lm5.fills.push(pt_cmyk_paint(1.0f32, 1.0f32, 1.0f32, 1.0f32, false, 1u8))
+    let _ = d5.add_node(fr5_id, move lm5)
+    let c5 = doc.Node.new(d5.alloc_id(), .Rect, "C"); c5.w = 100.0; c5.h = 100.0
+    c5.fills.push(pt_cmyk_paint(0.0f32, 0.0f32, 0.0f32, 0.5f32, false, 1u8))
+    let _ = d5.add_node(fr5_id, move c5)
+    d5.recompute_all_transforms()
+    let .Ok(pf5) = run_preflight(d5, PreflightOpts { standard: .PdfX1a, check_bleed: false, require_output_intent: false }, [], .None, lim) else { assert false; return }
+    assert pf5.has_transparency && pf5.needs_flatten
+    assert pf5.max_paint_tac_pct < 51.0
+    assert pt_has_issue(pf5.issues.view_of(), codec.EXP_PDF_X1A_FLATTEN)
+}

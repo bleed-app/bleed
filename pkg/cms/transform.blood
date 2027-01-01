@@ -1,0 +1,1704 @@
+/// Compiled ICC color transforms (`Transform`), soft-proofing, device-link
+/// execution, rel-col/no-BPC gamut warning, SIMD128 `f32x4` fast paths (using
+/// `a * b + c`, never `fma`), strided/alpha `eval_*`, and 2D-atlas `rgba16float`
+/// GPU LUT baking (`bake_gpu_lut`).
+namespace cms
+
+// ---------------------------------------------------------------------------
+// Compiled pipeline stages
+// ---------------------------------------------------------------------------
+
+priv struct CompiledLut {
+    kind: LutKind
+    is_v2_lab: bool
+    a_curves: Vec<CompiledCurve>
+    m_curves: Vec<CompiledCurve>
+    b_curves: Vec<CompiledCurve>
+    has_matrix: bool
+    matrix: [f64; 9]
+    bias: [f64; 3]
+    has_clut: bool
+    clut: CompiledClut
+}
+
+priv fn compile_lut_stage(p: IccProfile, idx: u32) -> CompiledLut {
+    let st = p.luts[idx.to_u64()]
+    let ac: Vec<CompiledCurve> = Vec.with_capacity(st.a_curves.len())
+    let i: u64 = 0u64
+    while i < st.a_curves.len() {
+        ac.push(compile_curve_fwd(p.curves[st.a_curves[i].to_u64()]))
+        i += 1u64
+    }
+    let mc: Vec<CompiledCurve> = Vec.with_capacity(st.m_curves.len())
+    i = 0u64
+    while i < st.m_curves.len() {
+        mc.push(compile_curve_fwd(p.curves[st.m_curves[i].to_u64()]))
+        i += 1u64
+    }
+    let bc: Vec<CompiledCurve> = Vec.with_capacity(st.b_curves.len())
+    i = 0u64
+    while i < st.b_curves.len() {
+        bc.push(compile_curve_fwd(p.curves[st.b_curves[i].to_u64()]))
+        i += 1u64
+    }
+    let cc: CompiledClut = if st.has_clut {
+        compile_clut(st.clut, st.grid, st.in_ch, st.out_ch)
+    } else {
+        .None
+    }
+    CompiledLut {
+        kind: st.kind,
+        is_v2_lab: st.is_v2_lab,
+        a_curves: move ac,
+        m_curves: move mc,
+        b_curves: move bc,
+        has_matrix: st.has_matrix,
+        matrix: st.matrix,
+        bias: st.bias,
+        has_clut: st.has_clut,
+        clut: move cc,
+    }
+}
+
+priv fn CompiledLut.eval(cl: CompiledLut, inp: [f64; 8], mode: Interp4d) -> [f64; 8] {
+    let v = inp
+    match cl.kind {
+        .Mft => {
+            if cl.has_matrix {
+                let m = mat3_vec(cl.matrix, [v[0], v[1], v[2]])
+                v[0] = clamp01_f64(m[0])
+                v[1] = clamp01_f64(m[1])
+                v[2] = clamp01_f64(m[2])
+            }
+            let i: u64 = 0u64
+            while i < cl.a_curves.len() {
+                v[i] = eval_compiled_curve(cl.a_curves[i], v[i], false)
+                i += 1u64
+            }
+            if cl.has_clut {
+                v = eval_compiled_clut(cl.clut, v, mode)
+            }
+            i = 0u64
+            while i < cl.b_curves.len() {
+                v[i] = eval_compiled_curve(cl.b_curves[i], v[i], false)
+                i += 1u64
+            }
+        }
+        .Mab => {
+            if cl.has_clut {
+                let i: u64 = 0u64
+                while i < cl.a_curves.len() {
+                    v[i] = eval_compiled_curve(cl.a_curves[i], v[i], false)
+                    i += 1u64
+                }
+                v = eval_compiled_clut(cl.clut, v, mode)
+            }
+            if cl.has_matrix {
+                let i: u64 = 0u64
+                while i < cl.m_curves.len() {
+                    v[i] = eval_compiled_curve(cl.m_curves[i], v[i], false)
+                    i += 1u64
+                }
+                let m = mat3_vec(cl.matrix, [v[0], v[1], v[2]])
+                v[0] = clamp01_f64(m[0] + cl.bias[0])
+                v[1] = clamp01_f64(m[1] + cl.bias[1])
+                v[2] = clamp01_f64(m[2] + cl.bias[2])
+            }
+            let i: u64 = 0u64
+            while i < cl.b_curves.len() {
+                v[i] = eval_compiled_curve(cl.b_curves[i], v[i], false)
+                i += 1u64
+            }
+        }
+        .Mba => {
+            let i: u64 = 0u64
+            while i < cl.b_curves.len() {
+                v[i] = eval_compiled_curve(cl.b_curves[i], v[i], false)
+                i += 1u64
+            }
+            if cl.has_matrix {
+                let m = mat3_vec(cl.matrix, [v[0], v[1], v[2]])
+                v[0] = clamp01_f64(m[0] + cl.bias[0])
+                v[1] = clamp01_f64(m[1] + cl.bias[1])
+                v[2] = clamp01_f64(m[2] + cl.bias[2])
+                i = 0u64
+                while i < cl.m_curves.len() {
+                    v[i] = eval_compiled_curve(cl.m_curves[i], v[i], false)
+                    i += 1u64
+                }
+            }
+            if cl.has_clut {
+                v = eval_compiled_clut(cl.clut, v, mode)
+                i = 0u64
+                while i < cl.a_curves.len() {
+                    v[i] = eval_compiled_curve(cl.a_curves[i], v[i], false)
+                    i += 1u64
+                }
+            }
+        }
+    }
+    v
+}
+
+/// One compiled `device -> PCS` half-transform.
+priv enum FwdLeg {
+    RgbMatrix { trc_r: CompiledCurve, trc_g: CompiledCurve, trc_b: CompiledCurve, mat: [f64; 9] }
+    RgbCicp { cicp: Cicp, mat: [f64; 9], sdr_white: f64, hlg_peak: f64 }
+    GrayTrc { trc: CompiledCurve, pcs_is_lab: bool }
+    Lut { data_space: IccSpace, pcs: IccSpace, lut: CompiledLut }
+}
+
+/// One compiled `PCS -> device` half-transform.
+priv enum InvLeg {
+    RgbMatrix { mat_inv: [f64; 9], trc_r: CompiledCurve, trc_g: CompiledCurve, trc_b: CompiledCurve }
+    RgbCicp { cicp: Cicp, mat_inv: [f64; 9], sdr_white: f64, hlg_peak: f64 }
+    GrayTrc { trc_inv: CompiledCurve, pcs_is_lab: bool }
+    Lut { pcs: IccSpace, data_space: IccSpace, lut: CompiledLut }
+}
+
+@inline
+priv fn FwdLeg.pcs_space(leg: FwdLeg) -> IccSpace {
+    match leg {
+        .RgbMatrix { .. } | .RgbCicp { .. } => .Xyz
+        .GrayTrc { pcs_is_lab, .. } => if pcs_is_lab { .Lab } else { .Xyz }
+        .Lut { pcs, .. } => pcs
+    }
+}
+
+@inline
+priv fn InvLeg.pcs_space(leg: InvLeg) -> IccSpace {
+    match leg {
+        .RgbMatrix { .. } | .RgbCicp { .. } => .Xyz
+        .GrayTrc { pcs_is_lab, .. } => if pcs_is_lab { .Lab } else { .Xyz }
+        .Lut { pcs, .. } => pcs
+    }
+}
+
+priv fn FwdLeg.eval(leg: FwdLeg, dev: [f64; 8], unclamped: bool, mode: Interp4d) -> [f64; 3] {
+    match leg {
+        .RgbMatrix { trc_r, trc_g, trc_b, mat } => {
+            let r = eval_compiled_curve(trc_r, dev[0], unclamped)
+            let g = eval_compiled_curve(trc_g, dev[1], unclamped)
+            let b = eval_compiled_curve(trc_b, dev[2], unclamped)
+            mat3_vec(mat, [r, g, b])
+        }
+        .RgbCicp { cicp, mat, sdr_white, hlg_peak } => {
+            let lin = cicp_decode_rgb(cicp, [dev[0], dev[1], dev[2]], sdr_white, hlg_peak)
+            mat3_vec(mat, lin)
+        }
+        .GrayTrc { trc, pcs_is_lab } => {
+            let y = eval_compiled_curve(trc, dev[0], unclamped)
+            if pcs_is_lab { [y * 100.0, 0.0, 0.0] }
+            else { [y * D50_ICC[0], y * D50_ICC[1], y * D50_ICC[2]] }
+        }
+        .Lut { data_space, pcs, lut } => {
+            let u_in = encode_space_to_lut(data_space, lut.is_v2_lab, dev)
+            let u_out = lut.eval(u_in, mode)
+            let p = decode_lut_to_space(pcs, lut.is_v2_lab, u_out)
+            [p[0], p[1], p[2]]
+        }
+    }
+}
+
+priv fn InvLeg.eval(leg: InvLeg, pcs_val: [f64; 3], unclamped: bool, mode: Interp4d) -> [f64; 8] {
+    match leg {
+        .RgbMatrix { mat_inv, trc_r, trc_g, trc_b } => {
+            let lin = mat3_vec(mat_inv, pcs_val)
+            [
+                eval_compiled_curve(trc_r, lin[0], unclamped),
+                eval_compiled_curve(trc_g, lin[1], unclamped),
+                eval_compiled_curve(trc_b, lin[2], unclamped),
+                0.0, 0.0, 0.0, 0.0, 0.0,
+            ]
+        }
+        .RgbCicp { cicp, mat_inv, sdr_white, hlg_peak } => {
+            let lin = mat3_vec(mat_inv, pcs_val)
+            let sig = cicp_encode_rgb(cicp, lin, sdr_white, hlg_peak)
+            if unclamped {
+                [sig[0], sig[1], sig[2], 0.0, 0.0, 0.0, 0.0, 0.0]
+            } else {
+                [clamp01_f64(sig[0]), clamp01_f64(sig[1]), clamp01_f64(sig[2]), 0.0, 0.0, 0.0, 0.0, 0.0]
+            }
+        }
+        .GrayTrc { trc_inv, pcs_is_lab } => {
+            let u = if pcs_is_lab { pcs_val[0] * 0.01 } else { pcs_val[1] }
+            [eval_compiled_curve(trc_inv, u, unclamped), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+        .Lut { pcs, data_space, lut } => {
+            let inp: [f64; 8] = [pcs_val[0], pcs_val[1], pcs_val[2], 0.0, 0.0, 0.0, 0.0, 0.0]
+            let u_in = encode_space_to_lut(pcs, lut.is_v2_lab, inp)
+            let u_out = lut.eval(u_in, mode)
+            decode_lut_to_space(data_space, lut.is_v2_lab, u_out)
+        }
+    }
+}
+
+priv fn compile_fwd_leg(p: IccProfile, intent: u8, opts: TransformOpts) -> Result<FwdLeg, IccError> {
+    if p.header.device_class == .DeviceLink || p.header.device_class == .NamedColor {
+        return .Err(cms_err(.IncompatibleSpace, 0u64, "profile class cannot be used as PCS source"))
+    }
+    // Bleed policy: recognized RGB cicp takes precedence over A2B/TRC when use_cicp is true.
+    if opts.use_cicp && p.header.data_space == .Rgb {
+        if p.cicp is .Some(cp) {
+            if cicp_is_supported_rgb(cp) {
+                let .Some(mat) = cicp_primaries_to_d50(cp.primaries) else {
+                    return .Err(cms_err(.BadCicp, 0u64, "unsupported cicp primaries"))
+                }
+                return .Ok(.RgbCicp {
+                    cicp: cp,
+                    mat,
+                    sdr_white: opts.sdr_white_nits.to_f64(),
+                    hlg_peak: opts.hlg_peak_nits.to_f64(),
+                })
+            }
+        }
+    }
+    if p.select_a2b(intent) is .Some(idx) {
+        return .Ok(.Lut {
+            data_space: p.header.data_space,
+            pcs: p.header.pcs,
+            lut: compile_lut_stage(p, idx),
+        })
+    }
+    if p.header.data_space == .Rgb && p.header.pcs == .Xyz {
+        if p.rgb_to_pcs is .Some(mat) {
+            return .Ok(.RgbMatrix {
+                trc_r: compile_curve_fwd(p.curves[p.trc[0].to_u64()]),
+                trc_g: compile_curve_fwd(p.curves[p.trc[1].to_u64()]),
+                trc_b: compile_curve_fwd(p.curves[p.trc[2].to_u64()]),
+                mat,
+            })
+        }
+    }
+    if p.header.data_space == .Gray {
+        if p.k_trc is .Some(ki) {
+            return .Ok(.GrayTrc {
+                trc: compile_curve_fwd(p.curves[ki.to_u64()]),
+                pcs_is_lab: p.header.pcs == .Lab,
+            })
+        }
+    }
+    .Err(cms_err(.MissingRequiredTag, 0u64, "source profile has no usable forward transform"))
+}
+
+priv fn compile_inv_leg(p: IccProfile, intent: u8, opts: TransformOpts) -> Result<InvLeg, IccError> {
+    if !p.can_encode || p.header.device_class == .DeviceLink || p.header.device_class == .NamedColor {
+        return .Err(cms_err(.CannotEncode, 0u64, "destination profile cannot encode (missing B2A/TRC)"))
+    }
+    if opts.use_cicp && p.header.data_space == .Rgb {
+        if p.cicp is .Some(cp) {
+            if cicp_is_supported_rgb(cp) {
+                let .Some(mat) = cicp_primaries_to_d50(cp.primaries) else {
+                    return .Err(cms_err(.BadCicp, 0u64, "unsupported cicp primaries"))
+                }
+                let .Some(mat_inv) = mat3_inv(mat) else {
+                    return .Err(cms_err(.SingularMatrix, 0u64, "singular cicp primaries matrix"))
+                }
+                return .Ok(.RgbCicp {
+                    cicp: cp,
+                    mat_inv,
+                    sdr_white: opts.sdr_white_nits.to_f64(),
+                    hlg_peak: opts.hlg_peak_nits.to_f64(),
+                })
+            }
+        }
+    }
+    if p.select_b2a(intent) is .Some(idx) {
+        return .Ok(.Lut {
+            pcs: p.header.pcs,
+            data_space: p.header.data_space,
+            lut: compile_lut_stage(p, idx),
+        })
+    }
+    if p.header.data_space == .Rgb && p.header.pcs == .Xyz {
+        if p.rgb_to_pcs is .Some(mat) {
+            let .Some(mat_inv) = mat3_inv(mat) else {
+                return .Err(cms_err(.SingularMatrix, 0u64, "singular destination RGB matrix"))
+            }
+            return .Ok(.RgbMatrix {
+                mat_inv,
+                trc_r: compile_curve_inv(p.curves[p.trc[0].to_u64()]),
+                trc_g: compile_curve_inv(p.curves[p.trc[1].to_u64()]),
+                trc_b: compile_curve_inv(p.curves[p.trc[2].to_u64()]),
+            })
+        }
+    }
+    if p.header.data_space == .Gray {
+        if p.k_trc is .Some(ki) {
+            return .Ok(.GrayTrc {
+                trc_inv: compile_curve_inv(p.curves[ki.to_u64()]),
+                pcs_is_lab: p.header.pcs == .Lab,
+            })
+        }
+    }
+    .Err(cms_err(.CannotEncode, 0u64, "destination profile has no usable inverse transform"))
+}
+
+/// PCS-space affine adjustment (either `AbsoluteColorimetric` white scaling or
+/// ISO 18619 BPC `scale * XYZ + offset`).
+@derive(Copy)
+priv struct PcsAdjust {
+    active: bool
+    scale: [f64; 3]
+    offset: [f64; 3]
+}
+
+priv fn build_pcs_adjust(
+    src: IccProfile,
+    dst: IccProfile,
+    intent: u8,
+    bpc: bool,
+    interp_4d: Interp4d,
+    mut cache: BpcCache,
+) -> PcsAdjust {
+    if intent == INTENT_ABSOLUTE {
+        let ws = src.abs_white_point()
+        let wd = dst.abs_white_point()
+        let sx = if wd[0] > 1.0e-6 { ws[0] / wd[0] } else { 1.0 }
+        let sy = if wd[1] > 1.0e-6 { ws[1] / wd[1] } else { 1.0 }
+        let sz = if wd[2] > 1.0e-6 { ws[2] / wd[2] } else { 1.0 }
+        let active = (sx - 1.0).abs() > 1.0e-9 || (sy - 1.0).abs() > 1.0e-9 || (sz - 1.0).abs() > 1.0e-9
+        return PcsAdjust { active, scale: [sx, sy, sz], offset: [0.0f64, 0.0, 0.0] }
+    }
+    let (active, sc, off) = compute_bpc_mapping(src, dst, intent, bpc, interp_4d, mut cache)
+    PcsAdjust { active, scale: [sc, sc, sc], offset: off }
+}
+
+@inline
+priv fn bridge_pcs(val: [f64; 3], from: IccSpace, to: IccSpace, adj: PcsAdjust) -> [f64; 3] {
+    if !adj.active {
+        if from == to { return val }
+        if from == .Xyz { return xyz_to_lab(val) }
+        return lab_to_xyz(val)
+    }
+    let xyz = if from == .Xyz { val } else { lab_to_xyz(val) }
+    let out: [f64; 3] = [
+        xyz[0] * adj.scale[0] + adj.offset[0],
+        xyz[1] * adj.scale[1] + adj.offset[1],
+        xyz[2] * adj.scale[2] + adj.offset[2],
+    ]
+    if to == .Xyz { out } else { xyz_to_lab(out) }
+}
+
+/// Optional pure-K LUT for CMYK->CMYK `preserve_black` (256 entries, `k_in -> k_out`).
+priv fn build_k_only_lut(
+    src: IccProfile,
+    dst: IccProfile,
+    intent: u8,
+    adj: PcsAdjust,
+    mode: Interp4d,
+) -> Vec<f32> {
+    let n: u64 = 256u64
+    let dst_l: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let k = i.to_f64() / 255.0
+        let lab = eval_dev_to_lab_raw(dst, [0.0f64, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0], intent, mode)
+        dst_l.push(lab[0])
+        i += 1u64
+    }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    // Expect L* decreasing as K increases; fall back to identity if degenerate.
+    if !(dst_l[0] > dst_l[n - 1u64] + 1.0) {
+        i = 0u64
+        while i < n {
+            out.push((i.to_f64() / 255.0).to_f32())
+            i += 1u64
+        }
+        return out
+    }
+    // Enforce monotonically non-increasing dst_l.
+    i = 1u64
+    while i < n {
+        if dst_l[i] > dst_l[i - 1u64] { dst_l[i] = dst_l[i - 1u64] }
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        if i == 0u64 { out.push(0.0f32) }
+        else if i == n - 1u64 { out.push(1.0f32) }
+        else {
+            let k = i.to_f64() / 255.0
+            let sl = eval_dev_to_lab_raw(src, [0.0f64, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0], intent, mode)
+            let tl = bridge_pcs(sl, .Lab, .Lab, adj)[0]
+            if tl >= dst_l[0] { out.push(0.0f32) }
+            else if tl <= dst_l[n - 1u64] { out.push(1.0f32) }
+            else {
+                let lo: u64 = 0u64
+                let hi: u64 = n - 1u64
+                while lo + 1u64 < hi {
+                    let mid = lo + (hi - lo) / 2u64
+                    if dst_l[mid] >= tl { lo = mid } else { hi = mid }
+                }
+                let a = dst_l[lo]; let b = dst_l[hi]
+                let frac = if a - b > 1.0e-9 { (a - tl) / (a - b) } else { 0.0 }
+                out.push(clamp01_f64((lo.to_f64() + frac) / 255.0).to_f32())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv struct PairPlan {
+    fwd: FwdLeg
+    adj: PcsAdjust
+    inv: InvLeg
+}
+
+@inline
+priv fn PairPlan.eval(pp: PairPlan, dev: [f64; 8], unclamped: bool, mode: Interp4d) -> [f64; 8] {
+    let p0 = pp.fwd.eval(dev, unclamped, mode)
+    let p1 = bridge_pcs(p0, pp.fwd.pcs_space(), pp.inv.pcs_space(), pp.adj)
+    pp.inv.eval(p1, unclamped, mode)
+}
+
+/// Gamut-warning evaluator: ALWAYS uses `RelativeColorimetric` with BPC **off**,
+/// independent of the soft-proof rendering intent.
+priv enum GamutPlan {
+    None
+    RoundTrip { src_fwd: FwdLeg, proof_inv: InvLeg, proof_fwd: FwdLeg }
+    GamtTag { src_fwd: FwdLeg, proof_pcs: IccSpace, gamt: CompiledLut }
+}
+
+priv fn GamutPlan.eval(gp: GamutPlan, dev: [f64; 8], mode: Interp4d) -> f64 {
+    match gp {
+        .None => 0.0
+        .GamtTag { src_fwd, proof_pcs, gamt } => {
+            let p0 = src_fwd.eval(dev, false, mode)
+            let p1 = bridge_pcs(p0, src_fwd.pcs_space(), proof_pcs, PcsAdjust { active: false, scale: [1.0f64, 1.0, 1.0], offset: [0.0f64; 3] })
+            let u_in = encode_space_to_lut(proof_pcs, gamt.is_v2_lab, [p1[0], p1[1], p1[2], 0.0, 0.0, 0.0, 0.0, 0.0])
+            let u_out = gamt.eval(u_in, mode)
+            if u_out[0] > 0.0 { u_out[0] * 10.0 } else { 0.0 }
+        }
+        .RoundTrip { src_fwd, proof_inv, proof_fwd } => {
+            let noop = PcsAdjust { active: false, scale: [1.0f64, 1.0, 1.0], offset: [0.0f64; 3] }
+            let s_pcs = src_fwd.eval(dev, false, mode)
+            let s_lab = if src_fwd.pcs_space() == .Lab { s_pcs } else { xyz_to_lab(s_pcs) }
+            let to_proof = bridge_pcs(s_pcs, src_fwd.pcs_space(), proof_inv.pcs_space(), noop)
+            let p_dev = proof_inv.eval(to_proof, false, mode)
+            let r_pcs = proof_fwd.eval(p_dev, false, mode)
+            let r_lab = if proof_fwd.pcs_space() == .Lab { r_pcs } else { xyz_to_lab(r_pcs) }
+            finite_f64(delta_e76(s_lab, r_lab))
+        }
+    }
+}
+
+priv struct MatrixTrcPlan {
+    src_r: CompiledCurve
+    src_g: CompiledCurve
+    src_b: CompiledCurve
+    mat: [f64; 9]
+    bias: [f64; 3]
+    dst_r: CompiledCurve
+    dst_g: CompiledCurve
+    dst_b: CompiledCurve
+}
+
+priv enum TransformPlan {
+    MatrixTrc(MatrixTrcPlan)
+    Pair { pair: PairPlan, k_only: Option<Vec<f32>> }
+    DeviceLink { in_space: IccSpace, out_space: IccSpace, lut: CompiledLut }
+    Proof {
+        first: Option<PairPlan> // None when preserve_numbers == true
+        second: PairPlan
+        gamut: GamutPlan
+    }
+}
+
+pub struct Transform {
+    pub in_space: IccSpace
+    pub out_space: IccSpace
+    pub in_ch: u8
+    pub out_ch: u8
+    pub bpc_scale: f64
+    priv opts: TransformOpts
+    priv plan: TransformPlan
+}
+
+priv fn is_pure_rgb_matrix(p: IccProfile, intent: u8, is_dst: bool, opts: TransformOpts) -> bool {
+    if p.header.data_space != .Rgb || p.header.pcs != .Xyz { return false }
+    if p.header.device_class == .DeviceLink || p.header.device_class == .NamedColor { return false }
+    if opts.use_cicp {
+        if p.cicp is .Some(cp) {
+            if cicp_is_supported_rgb(cp) { return false }
+        }
+    }
+    if is_dst {
+        if p.select_b2a(intent).is_some() { return false }
+    } else {
+        if p.select_a2b(intent).is_some() { return false }
+    }
+    p.rgb_to_pcs.is_some()
+}
+
+/// Compile a `src -> dst` transform using a caller-owned `BpcCache`.
+pub fn Transform.new_with_cache(
+    src: IccProfile,
+    dst: IccProfile,
+    opts: TransformOpts,
+    mut cache: BpcCache,
+) -> Result<Transform, IccError> {
+    if opts.intent > INTENT_ABSOLUTE {
+        return .Err(cms_err(.BadIntent, 0u64, "rendering intent must be 0..=3"))
+    }
+    if src.header.data_space.channels() > MAX_CLUT_CHANNELS || dst.header.data_space.channels() > MAX_CLUT_CHANNELS {
+        return .Err(cms_err(.IncompatibleSpace, 0u64, "channel count exceeds 8"))
+    }
+    let adj = build_pcs_adjust(src, dst, opts.intent, opts.bpc, opts.interp_4d, mut cache)
+    let bpc_scale = if opts.intent == INTENT_ABSOLUTE { 1.0 } else { adj.scale[1] }
+
+    // Fast fused Matrix/TRC path when both sides are pure RGB matrix/TRC.
+    if is_pure_rgb_matrix(src, opts.intent, false, opts)
+        && is_pure_rgb_matrix(dst, opts.intent, true, opts) {
+        let .Some(ms) = src.rgb_to_pcs else {
+            return .Err(cms_err(.MissingRequiredTag, 0u64, "missing source matrix"))
+        }
+        let .Some(md) = dst.rgb_to_pcs else {
+            return .Err(cms_err(.MissingRequiredTag, 0u64, "missing destination matrix"))
+        }
+        let .Some(md_inv) = mat3_inv(md) else {
+            return .Err(cms_err(.SingularMatrix, 0u64, "singular destination RGB matrix"))
+        }
+        let mid = if adj.active { mat3_mul(mat3_diag(adj.scale), ms) } else { ms }
+        let fused = mat3_mul(md_inv, mid)
+        let bias = if adj.active { mat3_vec(md_inv, adj.offset) } else { [0.0f64, 0.0, 0.0] }
+        let mp = MatrixTrcPlan {
+            src_r: compile_curve_fwd(src.curves[src.trc[0].to_u64()]),
+            src_g: compile_curve_fwd(src.curves[src.trc[1].to_u64()]),
+            src_b: compile_curve_fwd(src.curves[src.trc[2].to_u64()]),
+            mat: fused,
+            bias,
+            dst_r: compile_curve_inv(dst.curves[dst.trc[0].to_u64()]),
+            dst_g: compile_curve_inv(dst.curves[dst.trc[1].to_u64()]),
+            dst_b: compile_curve_inv(dst.curves[dst.trc[2].to_u64()]),
+        }
+        return .Ok(Transform {
+            in_space: .Rgb,
+            out_space: .Rgb,
+            in_ch: 3u8,
+            out_ch: 3u8,
+            bpc_scale,
+            opts,
+            plan: .MatrixTrc(move mp),
+        })
+    }
+
+    let fr = compile_fwd_leg(src, opts.intent, opts)
+    let fwd = match move fr { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    let ir = compile_inv_leg(dst, opts.intent, opts)
+    let inv = match move ir { .Ok(v) => v, .Err(e) => return .Err(move e) }
+    let k_only: Option<Vec<f32>> = if opts.preserve_black
+        && src.header.data_space == .Cmyk
+        && dst.header.data_space == .Cmyk {
+        .Some(build_k_only_lut(src, dst, opts.intent, adj, opts.interp_4d))
+    } else {
+        .None
+    }
+    .Ok(Transform {
+        in_space: src.header.data_space,
+        out_space: dst.header.data_space,
+        in_ch: src.header.data_space.channels(),
+        out_ch: dst.header.data_space.channels(),
+        bpc_scale,
+        opts,
+        plan: .Pair { pair: PairPlan { fwd: move fwd, adj, inv: move inv }, k_only: move k_only },
+    })
+}
+
+/// Compile a `src -> dst` ICC color transform.
+pub fn Transform.new(src: IccProfile, dst: IccProfile, opts: TransformOpts) -> Result<Transform, IccError> {
+    let cache = BpcCache.new()
+    Transform.new_with_cache(src, dst, opts, mut cache)
+}
+
+/// Compile a `DeviceLink` (`link`) ICC profile transform (`data_space -> pcs`).
+/// BPC is never applied to device-link profiles.
+pub fn Transform.new_device_link(link: IccProfile, opts: TransformOpts) -> Result<Transform, IccError> {
+    if link.header.device_class != .DeviceLink {
+        return .Err(cms_err(.IncompatibleSpace, 0u64, "profile is not a DeviceLink ('link') profile"))
+    }
+    let .Some(idx) = link.a2b[0] else {
+        return .Err(cms_err(.MissingRequiredTag, 0u64, "DeviceLink profile missing A2B0"))
+    }
+    let ic = link.header.data_space.channels()
+    let oc = link.header.pcs.channels()
+    if ic > MAX_CLUT_CHANNELS || oc > MAX_CLUT_CHANNELS {
+        return .Err(cms_err(.IncompatibleSpace, 0u64, "DeviceLink channel count exceeds 8"))
+    }
+    .Ok(Transform {
+        in_space: link.header.data_space,
+        out_space: link.header.pcs,
+        in_ch: ic,
+        out_ch: oc,
+        bpc_scale: 1.0,
+        opts,
+        plan: .DeviceLink {
+            in_space: link.header.data_space,
+            out_space: link.header.pcs,
+            lut: compile_lut_stage(link, idx),
+        },
+    })
+}
+
+/// Compile a soft-proofing transform `src -> proof -> dst`.
+/// - `preserve_numbers`: skips `src -> proof` (requires matching `data_space`).
+/// - `simulate_paper`: `proof -> dst` uses `AbsoluteColorimetric`, BPC off.
+/// - `simulate_black_ink`: `proof -> dst` uses `RelativeColorimetric`, BPC off.
+/// - Neither: `proof -> dst` uses `RelativeColorimetric`, BPC on.
+/// - Gamut warning (`compute_gamut`): ALWAYS uses `RelativeColorimetric`, BPC off.
+pub fn Transform.new_proof(
+    src: IccProfile,
+    proof: IccProfile,
+    dst: IccProfile,
+    opts: TransformOpts,
+    popts: ProofOpts,
+) -> Result<Transform, IccError> {
+    if popts.proof_intent > INTENT_ABSOLUTE {
+        return .Err(cms_err(.BadIntent, 0u64, "proof rendering intent must be 0..=3"))
+    }
+    let cache = BpcCache.new()
+    let preserve = popts.preserve_numbers && src.header.data_space == proof.header.data_space
+    let first: Option<PairPlan> = .None
+    let bpc_scale = 1.0
+    if !preserve {
+        let f1 = match compile_fwd_leg(src, popts.proof_intent, opts) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let i1 = match compile_inv_leg(proof, popts.proof_intent, opts) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let a1 = build_pcs_adjust(src, proof, popts.proof_intent, popts.proof_bpc, opts.interp_4d, mut cache)
+        bpc_scale = if popts.proof_intent == INTENT_ABSOLUTE { 1.0 } else { a1.scale[1] }
+        first = .Some(PairPlan { fwd: move f1, adj: a1, inv: move i1 })
+    }
+
+    let disp_intent = if popts.simulate_paper { INTENT_ABSOLUTE } else { INTENT_RELATIVE }
+    let disp_bpc = !popts.simulate_paper && !popts.simulate_black_ink
+    let f2 = match compile_fwd_leg(proof, disp_intent, opts) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    let i2 = match compile_inv_leg(dst, disp_intent, opts) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    let a2 = build_pcs_adjust(proof, dst, disp_intent, disp_bpc, opts.interp_4d, mut cache)
+    let second = PairPlan { fwd: move f2, adj: a2, inv: move i2 }
+
+    // Gamut metric: strictly RelativeColorimetric with BPC off!
+    let gamut: GamutPlan = if !popts.compute_gamut || preserve {
+        .None
+    } else if popts.prefer_gamt_tag && proof.gamt.is_some() {
+        let .Some(gi) = proof.gamt else { return .Err(cms_err(.BadLut, 0u64, "missing gamt")) }
+        let sf = match compile_fwd_leg(src, INTENT_RELATIVE, opts) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        .GamtTag { src_fwd: move sf, proof_pcs: proof.header.pcs, gamt: compile_lut_stage(proof, gi) }
+    } else if proof.can_encode {
+        let sf = match compile_fwd_leg(src, INTENT_RELATIVE, opts) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let pi = match compile_inv_leg(proof, INTENT_RELATIVE, opts) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let pf = match compile_fwd_leg(proof, INTENT_RELATIVE, opts) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        .RoundTrip { src_fwd: move sf, proof_inv: move pi, proof_fwd: move pf }
+    } else {
+        .None
+    }
+
+    .Ok(Transform {
+        in_space: src.header.data_space,
+        out_space: dst.header.data_space,
+        in_ch: src.header.data_space.channels(),
+        out_ch: dst.header.data_space.channels(),
+        bpc_scale,
+        opts,
+        plan: .Proof { first: move first, second: move second, gamut: move gamut },
+    })
+}
+
+/// True when `t` is a single fused RGB matrix/TRC transform (eligible for the
+/// `PK_DISPLAY` analytical GPU bypass).
+@inline
+pub fn Transform.is_matrix_trc(t: Transform) -> bool {
+    match t.plan {
+        .MatrixTrc(_) => true
+        _ => false
+    }
+}
+
+/// Return the fused `(matrix_3x3, bias_3)` for a `MatrixTrc` transform.
+pub fn Transform.matrix_trc_params(t: Transform) -> Option<([f64; 9], [f64; 3])> {
+    match t.plan {
+        .MatrixTrc(mp) => .Some((mp.mat, mp.bias))
+        _ => .None
+    }
+}
+
+/// Evaluate a single sample in `f64`.
+/// Convention: `Rgb/Gray/Cmyk/Cmy/NClr` in `[0, 1]` (unclamped if `unclamped_hdr`),
+/// `Lab` in `L* [0, 100], a*/b* [-128, 127]`, `Xyz` in natural CIE XYZ (`Y=1` white).
+pub fn Transform.eval_one(t: Transform, inp: [f64; 8]) -> [f64; 8] {
+    let unc = t.opts.unclamped_hdr
+    let mode = t.opts.interp_4d
+    match t.plan {
+        .MatrixTrc(mp) => {
+            let r = eval_compiled_curve(mp.src_r, inp[0], unc)
+            let g = eval_compiled_curve(mp.src_g, inp[1], unc)
+            let b = eval_compiled_curve(mp.src_b, inp[2], unc)
+            let o = mat3_vec(mp.mat, [r, g, b])
+            [
+                eval_compiled_curve(mp.dst_r, o[0] + mp.bias[0], unc),
+                eval_compiled_curve(mp.dst_g, o[1] + mp.bias[1], unc),
+                eval_compiled_curve(mp.dst_b, o[2] + mp.bias[2], unc),
+                0.0, 0.0, 0.0, 0.0, 0.0,
+            ]
+        }
+        .Pair { pair, k_only } => {
+            if k_only is .Some(klut) {
+                if inp[0] == 0.0 && inp[1] == 0.0 && inp[2] == 0.0 {
+                    let ko = eval_f32_table(klut.view_of(), clamp01_f64(inp[3]))
+                    return [0.0f64, 0.0, 0.0, ko, 0.0, 0.0, 0.0, 0.0]
+                }
+            }
+            pair.eval(inp, unc, mode)
+        }
+        .DeviceLink { in_space, out_space, lut } => {
+            let u_in = encode_space_to_lut(in_space, lut.is_v2_lab, inp)
+            let u_out = lut.eval(u_in, mode)
+            decode_lut_to_space(out_space, lut.is_v2_lab, u_out)
+        }
+        .Proof { first, second, .. } => {
+            let mid = match first {
+                .Some(p1) => p1.eval(inp, false, mode)
+                .None => inp
+            }
+            second.eval(mid, unc, mode)
+        }
+    }
+}
+
+/// Evaluate the out-of-gamut `Delta E*ab` for a proof `Transform` (always
+/// `RelativeColorimetric`, BPC off). Returns `0.0` for non-proof transforms.
+pub fn Transform.gamut_delta_e(t: Transform, inp: [f64; 8]) -> f64 {
+    match t.plan {
+        .Proof { gamut, .. } => gamut.eval(inp, t.opts.interp_4d)
+        _ => 0.0
+    }
+}
+
+/// Standalone out-of-gamut `Delta E*ab` of `sample` (in `src`) against `proof`,
+/// always computed with `RelativeColorimetric` and BPC **off**.
+pub fn gamut_delta_e(src: IccProfile, proof: IccProfile, sample: [f64; 8]) -> Result<f64, IccError> {
+    if !proof.can_encode {
+        return .Err(cms_err(.CannotEncode, 0u64, "proof profile cannot encode for gamut round-trip"))
+    }
+    let s_lab = eval_dev_to_lab_raw(src, sample, INTENT_RELATIVE, .KuhnSimplex)
+    let p_dev = eval_lab_to_dev_raw(proof, s_lab, INTENT_RELATIVE, .KuhnSimplex)
+    let r_lab = eval_dev_to_lab_raw(proof, p_dev, INTENT_RELATIVE, .KuhnSimplex)
+    .Ok(finite_f64(delta_e76(s_lab, r_lab)))
+}
+
+// ---------------------------------------------------------------------------
+// Stride & alpha validation + batch eval_f32 / eval_u8 / eval_u16
+// ---------------------------------------------------------------------------
+
+priv fn resolve_strides(
+    in_ch: u64,
+    out_ch: u64,
+    src_len: u64,
+    dst_len: u64,
+    pixels: u64,
+    layout: StrideOpts,
+) -> Result<(u64, u64), IccError> {
+    let min_s = in_ch + (if layout.src_has_alpha { 1u64 } else { 0u64 })
+    let min_d = out_ch + (if layout.dst_has_alpha { 1u64 } else { 0u64 })
+    let ss = if layout.src_stride == 0u64 { min_s } else { layout.src_stride }
+    let ds = if layout.dst_stride == 0u64 { min_d } else { layout.dst_stride }
+    if ss < min_s || ds < min_d {
+        return .Err(cms_err(.BadLayout, 0u64, "pixel stride smaller than channel count"))
+    }
+    if pixels == 0u64 { return .Ok((ss, ds)) }
+    let .Some(s_last) = mul_u64_ok(pixels - 1u64, ss) else {
+        return .Err(cms_err(.BadLayout, 0u64, "source stride overflow"))
+    }
+    let .Some(d_last) = mul_u64_ok(pixels - 1u64, ds) else {
+        return .Err(cms_err(.BadLayout, 0u64, "destination stride overflow"))
+    }
+    if !range_ok(s_last, min_s, src_len) || !range_ok(d_last, min_d, dst_len) {
+        return .Err(cms_err(.BadLayout, 0u64, "pixel buffer shorter than requested pixels * stride"))
+    }
+    .Ok((ss, ds))
+}
+
+/// 4-pixel-wide SoA `std.simd.f32x4` matrix/TRC batch evaluation (`a * b + c`, no `fma`).
+priv fn eval_matrix_trc_f32_simd(
+    mp: MatrixTrcPlan,
+    unc: bool,
+    src: [f32],
+    mut dst: [f32],
+    pixels: u64,
+    ss: u64,
+    ds: u64,
+    layout: StrideOpts,
+) {
+    let m00 = std.simd.f32x4.splat(mp.mat[0].to_f32())
+    let m01 = std.simd.f32x4.splat(mp.mat[1].to_f32())
+    let m02 = std.simd.f32x4.splat(mp.mat[2].to_f32())
+    let m10 = std.simd.f32x4.splat(mp.mat[3].to_f32())
+    let m11 = std.simd.f32x4.splat(mp.mat[4].to_f32())
+    let m12 = std.simd.f32x4.splat(mp.mat[5].to_f32())
+    let m20 = std.simd.f32x4.splat(mp.mat[6].to_f32())
+    let m21 = std.simd.f32x4.splat(mp.mat[7].to_f32())
+    let m22 = std.simd.f32x4.splat(mp.mat[8].to_f32())
+    let b0 = std.simd.f32x4.splat(mp.bias[0].to_f32())
+    let b1 = std.simd.f32x4.splat(mp.bias[1].to_f32())
+    let b2 = std.simd.f32x4.splat(mp.bias[2].to_f32())
+
+    let premul = layout.alpha == .Premultiplied && layout.src_has_alpha
+    let p: u64 = 0u64
+    while p + 4u64 <= pixels {
+        let ra: [f32; 4] = [0.0f32; 4]
+        let ga: [f32; 4] = [0.0f32; 4]
+        let ba: [f32; 4] = [0.0f32; 4]
+        let aa: [f32; 4] = [1.0f32; 4]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let so = (p + k) * ss
+            let sr = src[so].to_f64()
+            let sg = src[so + 1u64].to_f64()
+            let sb = src[so + 2u64].to_f64()
+            let a = if layout.src_has_alpha { clamp01_f32(src[so + 3u64]) } else { 1.0f32 }
+            aa[k] = a
+            if premul {
+                if a > 1.0e-6f32 {
+                    let inv_a = 1.0 / a.to_f64()
+                    sr *= inv_a; sg *= inv_a; sb *= inv_a
+                } else {
+                    sr = 0.0; sg = 0.0; sb = 0.0
+                }
+            }
+            ra[k] = eval_compiled_curve(mp.src_r, sr, unc).to_f32()
+            ga[k] = eval_compiled_curve(mp.src_g, sg, unc).to_f32()
+            ba[k] = eval_compiled_curve(mp.src_b, sb, unc).to_f32()
+            k += 1u64
+        }
+        let vr = std.simd.f32x4.from_array(ra)
+        let vg = std.simd.f32x4.from_array(ga)
+        let vb = std.simd.f32x4.from_array(ba)
+        let or_v = std.simd.f32x4.to_array(m00 * vr + m01 * vg + m02 * vb + b0)
+        let og_v = std.simd.f32x4.to_array(m10 * vr + m11 * vg + m12 * vb + b1)
+        let ob_v = std.simd.f32x4.to_array(m20 * vr + m21 * vg + m22 * vb + b2)
+        k = 0u64
+        while k < 4u64 {
+            let doff = (p + k) * ds
+            let dr = eval_compiled_curve(mp.dst_r, or_v[k].to_f64(), unc)
+            let dg = eval_compiled_curve(mp.dst_g, og_v[k].to_f64(), unc)
+            let db = eval_compiled_curve(mp.dst_b, ob_v[k].to_f64(), unc)
+            let a = aa[k]
+            if premul {
+                let af = a.to_f64()
+                dr *= af; dg *= af; db *= af
+            }
+            dst[doff] = dr.to_f32()
+            dst[doff + 1u64] = dg.to_f32()
+            dst[doff + 2u64] = db.to_f32()
+            if layout.dst_has_alpha {
+                match layout.alpha {
+                    .Copy | .Premultiplied => { dst[doff + 3u64] = a }
+                    .Opaque => { dst[doff + 3u64] = 1.0f32 }
+                    .None => {}
+                }
+            }
+            k += 1u64
+        }
+        p += 4u64
+    }
+    while p < pixels {
+        let so = p * ss
+        let doff = p * ds
+        let sr = src[so].to_f64()
+        let sg = src[so + 1u64].to_f64()
+        let sb = src[so + 2u64].to_f64()
+        let a = if layout.src_has_alpha { clamp01_f32(src[so + 3u64]) } else { 1.0f32 }
+        if premul {
+            if a > 1.0e-6f32 {
+                let inv_a = 1.0 / a.to_f64()
+                sr *= inv_a; sg *= inv_a; sb *= inv_a
+            } else {
+                sr = 0.0; sg = 0.0; sb = 0.0
+            }
+        }
+        let o = mat3_vec(mp.mat, [eval_compiled_curve(mp.src_r, sr, unc), eval_compiled_curve(mp.src_g, sg, unc), eval_compiled_curve(mp.src_b, sb, unc)])
+        let dr = eval_compiled_curve(mp.dst_r, o[0] + mp.bias[0], unc)
+        let dg = eval_compiled_curve(mp.dst_g, o[1] + mp.bias[1], unc)
+        let db = eval_compiled_curve(mp.dst_b, o[2] + mp.bias[2], unc)
+        if premul {
+            let af = a.to_f64()
+            dr *= af; dg *= af; db *= af
+        }
+        dst[doff] = dr.to_f32()
+        dst[doff + 1u64] = dg.to_f32()
+        dst[doff + 2u64] = db.to_f32()
+        if layout.dst_has_alpha {
+            match layout.alpha {
+                .Copy | .Premultiplied => { dst[doff + 3u64] = a }
+                .Opaque => { dst[doff + 3u64] = 1.0f32 }
+                .None => {}
+            }
+        }
+        p += 1u64
+    }
+}
+
+/// Evaluate `pixels` `f32` samples with explicit stride and alpha handling.
+pub fn Transform.eval_f32_strided(
+    t: Transform,
+    src: [f32],
+    mut dst: [f32],
+    pixels: u64,
+    layout: StrideOpts,
+) -> Result<(), IccError> {
+    let ic = t.in_ch.to_u64()
+    let oc = t.out_ch.to_u64()
+    let (ss, ds) = match resolve_strides(ic, oc, src.len(), dst.len(), pixels, layout) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    if t.plan is .MatrixTrc(mp) {
+        eval_matrix_trc_f32_simd(mp, t.opts.unclamped_hdr, src, mut dst, pixels, ss, ds, layout)
+        return .Ok(())
+    }
+    let premul = layout.alpha == .Premultiplied && layout.src_has_alpha
+    let p: u64 = 0u64
+    while p < pixels {
+        let so = p * ss
+        let doff = p * ds
+        let a = if layout.src_has_alpha { clamp01_f32(src[so + ic]) } else { 1.0f32 }
+        let inp: [f64; 8] = [0.0f64; 8]
+        let c: u64 = 0u64
+        while c < ic {
+            let v = src[so + c].to_f64()
+            if premul && t.in_space != .Lab {
+                v = if a > 1.0e-6f32 { v / a.to_f64() } else { 0.0 }
+            }
+            inp[c] = v
+            c += 1u64
+        }
+        let out = t.eval_one(inp)
+        c = 0u64
+        while c < oc {
+            let v = out[c]
+            if premul && t.out_space != .Lab { v *= a.to_f64() }
+            dst[doff + c] = finite_f64(v).to_f32()
+            c += 1u64
+        }
+        if layout.dst_has_alpha {
+            match layout.alpha {
+                .Copy | .Premultiplied => { dst[doff + oc] = a }
+                .Opaque => { dst[doff + oc] = 1.0f32 }
+                .None => {}
+            }
+        }
+        p += 1u64
+    }
+    .Ok(())
+}
+
+/// Evaluate tightly packed `f32` samples (clamps `pixels` to buffer capacity; never traps).
+pub fn Transform.eval_f32(t: Transform, src: [f32], mut dst: [f32], pixels: u64) {
+    let ic = t.in_ch.to_u64()
+    let oc = t.out_ch.to_u64()
+    if ic == 0u64 || oc == 0u64 { return }
+    let max_p = if src.len() / ic < dst.len() / oc { src.len() / ic } else { dst.len() / oc }
+    let n = if pixels < max_p { pixels } else { max_p }
+    let _ = t.eval_f32_strided(src, mut dst, n, StrideOpts {})
+}
+
+@inline
+priv fn decode_u8_sample(space: IccSpace, src: [u8], off: u64, ic: u64) -> [f64; 8] {
+    let out: [f64; 8] = [0.0f64; 8]
+    if space == .Lab {
+        let l = u8_to_lab([src[off], src[off + 1u64], src[off + 2u64]])
+        out[0] = l[0]; out[1] = l[1]; out[2] = l[2]
+    } else if space == .Xyz {
+        let s = PCS_XYZ_MAX / 255.0
+        out[0] = src[off].to_f64() * s
+        out[1] = src[off + 1u64].to_f64() * s
+        out[2] = src[off + 2u64].to_f64() * s
+    } else {
+        let s = 1.0 / 255.0
+        let c: u64 = 0u64
+        while c < ic { out[c] = src[off + c].to_f64() * s; c += 1u64 }
+    }
+    out
+}
+
+@inline
+priv fn encode_u8_chan(v01: f64, dither: bool, px: u32, ch: u32, seed: u32) -> u8 {
+    let scaled = clamp01_f64(v01) * 255.0
+    let d = if dither { tpdf_dither(px, ch, seed) } else { 0.0 }
+    clamp_f64(std.f64.round(scaled + d), 0.0, 255.0).to_u8()
+}
+
+/// Evaluate `pixels` `u8` samples with explicit stride, alpha, and optional TPDF dither.
+pub fn Transform.eval_u8_strided(
+    t: Transform,
+    src: [u8],
+    mut dst: [u8],
+    pixels: u64,
+    seed: u32,
+    layout: StrideOpts,
+) -> Result<(), IccError> {
+    let ic = t.in_ch.to_u64()
+    let oc = t.out_ch.to_u64()
+    let (ss, ds) = match resolve_strides(ic, oc, src.len(), dst.len(), pixels, layout) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    let premul = layout.alpha == .Premultiplied && layout.src_has_alpha
+    let dither = t.opts.dither
+    let p: u64 = 0u64
+    while p < pixels {
+        let so = p * ss
+        let doff = p * ds
+        let a_u8 = if layout.src_has_alpha { src[so + ic] } else { 255u8 }
+        let af = a_u8.to_f64() * (1.0 / 255.0)
+        let inp = decode_u8_sample(t.in_space, src, so, ic)
+        if premul && t.in_space != .Lab {
+            let c: u64 = 0u64
+            while c < ic {
+                inp[c] = if a_u8 > 0u8 { inp[c] / af } else { 0.0 }
+                c += 1u64
+            }
+        }
+        let out = t.eval_one(inp)
+        let px32 = (p & 0xFFFF_FFFFu64).to_u32()
+        if t.out_space == .Lab {
+            let n = lab_to_norm_v4([out[0], out[1], out[2]])
+            dst[doff] = encode_u8_chan(n[0], dither, px32, 0u32, seed)
+            dst[doff + 1u64] = encode_u8_chan(n[1], dither, px32, 1u32, seed)
+            dst[doff + 2u64] = encode_u8_chan(n[2], dither, px32, 2u32, seed)
+        } else if t.out_space == .Xyz {
+            let n = xyz_to_pcs_norm([out[0], out[1], out[2]])
+            dst[doff] = encode_u8_chan(n[0], dither, px32, 0u32, seed)
+            dst[doff + 1u64] = encode_u8_chan(n[1], dither, px32, 1u32, seed)
+            dst[doff + 2u64] = encode_u8_chan(n[2], dither, px32, 2u32, seed)
+        } else {
+            let c: u64 = 0u64
+            while c < oc {
+                let v = if premul { out[c] * af } else { out[c] }
+                dst[doff + c] = encode_u8_chan(v, dither, px32, c.to_u32(), seed)
+                c += 1u64
+            }
+        }
+        if layout.dst_has_alpha {
+            match layout.alpha {
+                .Copy | .Premultiplied => { dst[doff + oc] = a_u8 }
+                .Opaque => { dst[doff + oc] = 255u8 }
+                .None => {}
+            }
+        }
+        p += 1u64
+    }
+    .Ok(())
+}
+
+/// Evaluate tightly packed `u8` samples (clamps `pixels` to buffer capacity; never traps).
+pub fn Transform.eval_u8(t: Transform, src: [u8], mut dst: [u8], pixels: u64, seed: u32) {
+    let ic = t.in_ch.to_u64()
+    let oc = t.out_ch.to_u64()
+    if ic == 0u64 || oc == 0u64 { return }
+    let max_p = if src.len() / ic < dst.len() / oc { src.len() / ic } else { dst.len() / oc }
+    let n = if pixels < max_p { pixels } else { max_p }
+    let _ = t.eval_u8_strided(src, mut dst, n, seed, StrideOpts {})
+}
+
+/// Evaluate `pixels` `u16` samples with explicit stride and alpha handling.
+/// `Lab` uses ICC.1 v4 16-bit encoding (`0.0 -> 0x8080`, `L*=100 -> 0xFFFF`);
+/// `Xyz` uses `u1Fixed15` (`1.0 -> 0x8000`).
+pub fn Transform.eval_u16_strided(
+    t: Transform,
+    src: [u16],
+    mut dst: [u16],
+    pixels: u64,
+    layout: StrideOpts,
+) -> Result<(), IccError> {
+    let ic = t.in_ch.to_u64()
+    let oc = t.out_ch.to_u64()
+    let (ss, ds) = match resolve_strides(ic, oc, src.len(), dst.len(), pixels, layout) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    let premul = layout.alpha == .Premultiplied && layout.src_has_alpha
+    let p: u64 = 0u64
+    while p < pixels {
+        let so = p * ss
+        let doff = p * ds
+        let a_u16 = if layout.src_has_alpha { src[so + ic] } else { 65535u16 }
+        let af = a_u16.to_f64() * (1.0 / 65535.0)
+        let inp: [f64; 8] = [0.0f64; 8]
+        if t.in_space == .Lab {
+            let l = v4_u16_to_lab([src[so], src[so + 1u64], src[so + 2u64]])
+            inp[0] = l[0]; inp[1] = l[1]; inp[2] = l[2]
+        } else if t.in_space == .Xyz {
+            let x = pcs_u16_to_xyz([src[so], src[so + 1u64], src[so + 2u64]])
+            inp[0] = x[0]; inp[1] = x[1]; inp[2] = x[2]
+        } else {
+            let s = 1.0 / 65535.0
+            let c: u64 = 0u64
+            while c < ic {
+                let v = src[so + c].to_f64() * s
+                inp[c] = if premul { if a_u16 > 0u16 { v / af } else { 0.0 } } else { v }
+                c += 1u64
+            }
+        }
+        let out = t.eval_one(inp)
+        if t.out_space == .Lab {
+            let e = lab_to_v4_u16([out[0], out[1], out[2]])
+            dst[doff] = e[0]; dst[doff + 1u64] = e[1]; dst[doff + 2u64] = e[2]
+        } else if t.out_space == .Xyz {
+            let e = xyz_to_pcs_u16([out[0], out[1], out[2]])
+            dst[doff] = e[0]; dst[doff + 1u64] = e[1]; dst[doff + 2u64] = e[2]
+        } else {
+            let c: u64 = 0u64
+            while c < oc {
+                let v = if premul { out[c] * af } else { out[c] }
+                dst[doff + c] = clamp_f64(std.f64.round(clamp01_f64(v) * 65535.0), 0.0, 65535.0).to_u16()
+                c += 1u64
+            }
+        }
+        if layout.dst_has_alpha {
+            match layout.alpha {
+                .Copy | .Premultiplied => { dst[doff + oc] = a_u16 }
+                .Opaque => { dst[doff + oc] = 65535u16 }
+                .None => {}
+            }
+        }
+        p += 1u64
+    }
+    .Ok(())
+}
+
+/// Evaluate tightly packed `u16` samples (clamps `pixels` to buffer capacity; never traps).
+pub fn Transform.eval_u16(t: Transform, src: [u16], mut dst: [u16], pixels: u64) {
+    let ic = t.in_ch.to_u64()
+    let oc = t.out_ch.to_u64()
+    if ic == 0u64 || oc == 0u64 { return }
+    let max_p = if src.len() / ic < dst.len() / oc { src.len() / ic } else { dst.len() / oc }
+    let n = if pixels < max_p { pixels } else { max_p }
+    let _ = t.eval_u16_strided(src, mut dst, n, StrideOpts {})
+}
+
+// ---------------------------------------------------------------------------
+// 2D-atlas rgba16float GPU LUT baking & shapers
+// ---------------------------------------------------------------------------
+
+/// Encode a linear/device sample `x` into normalized `[0, 1]` LUT index space.
+@inline
+pub fn shaper_encode(shaper: u8, x: f64) -> f64 {
+    if shaper == SHAPER_SRGB {
+        clamp01_f64(color.Transfer.Srgb.encode(x))
+    } else if shaper == SHAPER_LOG2_HDR {
+        if !std.f64.is_finite(x) || x <= 0.0 { return 0.0 }
+        let ev = std.f64.log2(x)
+        clamp01_f64((ev - HDR_SHAPER_MIN_EV) / (HDR_SHAPER_MAX_EV - HDR_SHAPER_MIN_EV))
+    } else {
+        clamp01_f64(x)
+    }
+}
+
+/// Decode a normalized `[0, 1]` LUT coordinate `u` back to linear/device space.
+/// For `SHAPER_LOG2_HDR`, `u == 0` maps to exact `0.0` and `u == 1` to `2^10 = 1024`.
+@inline
+pub fn shaper_decode(shaper: u8, u: f64) -> f64 {
+    let c = clamp01_f64(u)
+    if shaper == SHAPER_SRGB {
+        color.Transfer.Srgb.decode(c)
+    } else if shaper == SHAPER_LOG2_HDR {
+        if c <= 0.0 { 0.0 }
+        else { std.f64.exp2(HDR_SHAPER_MIN_EV + c * (HDR_SHAPER_MAX_EV - HDR_SHAPER_MIN_EV)) }
+    } else {
+        c
+    }
+}
+
+/// Whitelisted 2D atlas layout `(width, height, tiles_x, tiles_y)` (all `<= 2048` px).
+/// - 3D: `17` (`289x17`), `33` (`1089x33`), `49` (`343x343`, `7x7`), `65` (`585x520`, `9x8`).
+/// - 4D: `9` (`81x81`), `17` (`289x289`), `25` (`625x625`).
+pub fn lut_atlas_layout(dims: u8, grid: u32) -> Result<(u32, u32, u32, u32), IccError> {
+    if dims == 3u8 {
+        if grid == 17u32 { return .Ok((289u32, 17u32, 17u32, 1u32)) }
+        if grid == 33u32 { return .Ok((1089u32, 33u32, 33u32, 1u32)) }
+        if grid == 49u32 { return .Ok((343u32, 343u32, 7u32, 7u32)) }
+        if grid == 65u32 { return .Ok((585u32, 520u32, 9u32, 8u32)) }
+        return .Err(cms_err(.BadClutGrid, 0u64, "3D GPU LUT grid must be one of 17, 33, 49, 65"))
+    }
+    if dims == 4u8 {
+        if grid == 9u32 { return .Ok((81u32, 81u32, 9u32, 9u32)) }
+        if grid == 17u32 { return .Ok((289u32, 289u32, 17u32, 17u32)) }
+        if grid == 25u32 { return .Ok((625u32, 625u32, 25u32, 25u32)) }
+        return .Err(cms_err(.BadClutGrid, 0u64, "4D GPU LUT grid must be one of 9, 17, 25"))
+    }
+    .Err(cms_err(.IncompatibleSpace, 0u64, "GPU LUT baking requires a 3- or 4-channel input transform"))
+}
+
+@inline
+priv fn write_rgba16f_texel(mut buf: Vec<u8>, texel_idx: u64, r: f32, g: f32, b: f32, a: f32) {
+    let off = texel_idx * 8u64
+    let hr = f32_to_f16_bits(r)
+    let hg = f32_to_f16_bits(g)
+    let hb = f32_to_f16_bits(b)
+    let ha = f32_to_f16_bits(a)
+    buf[off] = (hr & 0xFFu16).to_u8(); buf[off + 1u64] = (hr >> 8u16).to_u8()
+    buf[off + 2u64] = (hg & 0xFFu16).to_u8(); buf[off + 3u64] = (hg >> 8u16).to_u8()
+    buf[off + 4u64] = (hb & 0xFFu16).to_u8(); buf[off + 5u64] = (hb >> 8u16).to_u8()
+    buf[off + 6u64] = (ha & 0xFFu16).to_u8(); buf[off + 7u64] = (ha >> 8u16).to_u8()
+}
+
+/// Bake a 3D or 4D `Transform` (outputting 1 or 3 display channels) into a
+/// whitelisted 2D `rgba16float` atlas with out-of-gamut `Delta E*ab` in `.a`.
+pub fn Transform.bake_gpu_lut(t: Transform, grid: u32, shaper: u8) -> Result<BakedLut, IccError> {
+    if shaper > SHAPER_LOG2_HDR {
+        return .Err(cms_err(.BadLayout, 0u64, "unknown GPU LUT shaper (expected 0, 1, or 2)"))
+    }
+    if t.out_ch != 3u8 && t.out_ch != 1u8 {
+        return .Err(cms_err(.IncompatibleSpace, 0u64, "GPU LUT baking requires 1- or 3-channel output"))
+    }
+    let (w, h, tx, ty) = match lut_atlas_layout(t.in_ch, grid) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    let g64 = grid.to_u64()
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let tx64 = tx.to_u64()
+    let buf = Vec.zeroed_u8(w64 * h64 * 8u64)
+    let inv_gm1 = 1.0 / (g64 - 1u64).to_f64()
+    let is_gray_out = t.out_ch == 1u8
+
+    if t.in_ch == 3u8 {
+        let ib: u64 = 0u64
+        while ib < g64 {
+            let ub = ib.to_f64() * inv_gm1
+            let bx = (ib % tx64) * g64
+            let by = (ib / tx64) * g64
+            let ig: u64 = 0u64
+            while ig < g64 {
+                let ug = ig.to_f64() * inv_gm1
+                let py = by + ig
+                let ir: u64 = 0u64
+                while ir < g64 {
+                    let ur = ir.to_f64() * inv_gm1
+                    let inp: [f64; 8] = if t.in_space == .Lab {
+                        let l = norm_v4_to_lab([ur, ug, ub])
+                        [l[0], l[1], l[2], 0.0, 0.0, 0.0, 0.0, 0.0]
+                    } else if t.in_space == .Xyz {
+                        let x = pcs_norm_to_xyz([ur, ug, ub])
+                        [x[0], x[1], x[2], 0.0, 0.0, 0.0, 0.0, 0.0]
+                    } else {
+                        [shaper_decode(shaper, ur), shaper_decode(shaper, ug), shaper_decode(shaper, ub), 0.0, 0.0, 0.0, 0.0, 0.0]
+                    }
+                    let out = t.eval_one(inp)
+                    let oog = t.gamut_delta_e(inp).to_f32()
+                    let r = out[0].to_f32()
+                    let g = if is_gray_out { r } else { out[1].to_f32() }
+                    let b = if is_gray_out { r } else { out[2].to_f32() }
+                    write_rgba16f_texel(mut buf, py * w64 + (bx + ir), r, g, b, oog)
+                    ir += 1u64
+                }
+                ig += 1u64
+            }
+            ib += 1u64
+        }
+    } else {
+        // 4D CMYK atlas: (x, y) = (c + grid * y_ch, m + grid * k)
+        let ik: u64 = 0u64
+        while ik < g64 {
+            let uk = ik.to_f64() * inv_gm1
+            let ky = ik * g64
+            let iy: u64 = 0u64
+            while iy < g64 {
+                let uy = iy.to_f64() * inv_gm1
+                let yx = iy * g64
+                let im: u64 = 0u64
+                while im < g64 {
+                    let um = im.to_f64() * inv_gm1
+                    let py = ky + im
+                    let ic: u64 = 0u64
+                    while ic < g64 {
+                        let uc = ic.to_f64() * inv_gm1
+                        let inp: [f64; 8] = [uc, um, uy, uk, 0.0, 0.0, 0.0, 0.0]
+                        let out = t.eval_one(inp)
+                        let oog = t.gamut_delta_e(inp).to_f32()
+                        let r = out[0].to_f32()
+                        let g = if is_gray_out { r } else { out[1].to_f32() }
+                        let b = if is_gray_out { r } else { out[2].to_f32() }
+                        write_rgba16f_texel(mut buf, py * w64 + (yx + ic), r, g, b, oog)
+                        ic += 1u64
+                    }
+                    im += 1u64
+                }
+                iy += 1u64
+            }
+            ik += 1u64
+        }
+    }
+
+    .Ok(BakedLut {
+        dims: t.in_ch,
+        grid,
+        width: w,
+        height: h,
+        tiles_x: tx,
+        tiles_y: ty,
+        shaper,
+        rgba16f: move buf,
+    })
+}
+
+/// Default grid size for the shared 4D CMYK-to-sRGB `u16` display/raster LUT.
+pub const CMYK_SRGB_LUT_GRID: u32 = 17u32
+
+/// Bakes a `grid^4` CMYK-to-sRGB `u16` LUT (relative colorimetric with black point
+/// compensation, C fastest, K slowest, 3 channels per entry) for `src`.
+@inline(never)
+pub fn bake_cmyk_to_srgb_lut(src: IccProfile, grid: u32) -> Option<Vec<u16>> {
+    if grid < 2u32 || grid > 33u32 || !(src.header.data_space is .Cmyk) { return .None }
+    let .Some(dst) = builtin_profile("srgb") else { return .None }
+    let .Ok(xf) = Transform.new(src, dst, TransformOpts { intent: 1u8, bpc: true }) else { return .None }
+    let g = grid.to_u64()
+    let inv = 1.0 / (g - 1u64).to_f64()
+    let lut: Vec<u16> = Vec.with_capacity(g * g * g * g * 3u64)
+    for ik in 0u64..g {
+        let uk = ik.to_f64() * inv
+        for iy in 0u64..g {
+            let uy = iy.to_f64() * inv
+            for im in 0u64..g {
+                let um = im.to_f64() * inv
+                for ic in 0u64..g {
+                    let uc = ic.to_f64() * inv
+                    let o = xf.eval_one([uc, um, uy, uk, 0.0, 0.0, 0.0, 0.0])
+                    lut.push((geom.clamp_f64(o[0], 0.0, 1.0) * 65535.0 + 0.5).to_u32().to_u16())
+                    lut.push((geom.clamp_f64(o[1], 0.0, 1.0) * 65535.0 + 0.5).to_u32().to_u16())
+                    lut.push((geom.clamp_f64(o[2], 0.0, 1.0) * 65535.0 + 0.5).to_u32().to_u16())
+                }
+            }
+        }
+    }
+    .Some(move lut)
+}
+
+@inline @overflow(wrap)
+priv fn fnv_mix_bytes(h0: u64, data: [u8]) -> u64 {
+    let h = h0
+    let i: u64 = 0u64
+    while i < data.len() {
+        h = (h ^ data[i].to_u64()) * std.hash.FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+/// Deterministic 64-bit FNV-1a cache key for a baked GPU LUT.
+@overflow(wrap)
+pub fn lut_cache_key(
+    src_sha: [u8; 32],
+    proof_sha: Option<[u8; 32]>,
+    dst_sha: [u8; 32],
+    intent: u8,
+    proof_intent: u8,
+    bpc: bool,
+    sim_paper: bool,
+    sim_black: bool,
+    grid: u32,
+    shaper: u8,
+) -> u64 {
+    let h = std.hash.FNV_BASIS
+    h = fnv_mix_bytes(h, src_sha)
+    if proof_sha is .Some(ps) {
+        h = (h ^ 1u64) * std.hash.FNV_PRIME
+        h = fnv_mix_bytes(h, ps)
+    } else {
+        h = (h ^ 0u64) * std.hash.FNV_PRIME
+    }
+    h = fnv_mix_bytes(h, dst_sha)
+    let flags: u8 = (if bpc { 1u8 } else { 0u8 })
+        | (if sim_paper { 2u8 } else { 0u8 })
+        | (if sim_black { 4u8 } else { 0u8 })
+    let tail: [u8; 8] = [
+        intent, proof_intent, flags, shaper,
+        (grid & 0xFFu32).to_u8(), ((grid >> 8u32) & 0xFFu32).to_u8(),
+        ((grid >> 16u32) & 0xFFu32).to_u8(), ((grid >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    fnv_mix_bytes(h, tail)
+}
+
+/// Helper to build a synthetic v2 CMYK `prtr` profile (for inline tests of
+/// `mft2` v2 Lab, ISO 18619 BPC, `preserve_black`, absolute paper-white, and 4D LUT baking).
+priv fn make_test_cmyk_prtr(paper_wtpt: [f64; 3], black_l: f64, is_v4: bool, with_b2a: bool) -> Vec<u8> {
+    // Simple 2^4 mft2 A2B0/A2B1: L* = black_l + (100 - black_l) * (1 - avg_ink)
+    let a2b: Vec<u8> = Vec.new()
+    push_u32_be(mut a2b, TYPE_MFT2)
+    push_u32_be(mut a2b, 0u32)
+    a2b.push(4u8); a2b.push(3u8); a2b.push(2u8); a2b.push(0u8)
+    let mi: u64 = 0u64
+    while mi < 9u64 { push_i32_be(mut a2b, f64_to_s15f16(MAT3_IDENTITY[mi])); mi += 1u64 }
+    push_u16_be(mut a2b, 2u16); push_u16_be(mut a2b, 2u16)
+    let c: u64 = 0u64
+    while c < 4u64 { push_u16_be(mut a2b, 0u16); push_u16_be(mut a2b, 65535u16); c += 1u64 }
+    let idx: u64 = 0u64
+    while idx < 16u64 {
+        let ic = ((idx >> 3u64) & 1u64).to_f64()
+        let im = ((idx >> 2u64) & 1u64).to_f64()
+        let iy = ((idx >> 1u64) & 1u64).to_f64()
+        let ik = (idx & 1u64).to_f64()
+        let refl = (1.0 - 0.3 * ic - 0.3 * im - 0.2 * iy) * (1.0 - ik)
+        let l = black_l + (100.0 - black_l) * clamp01_f64(refl)
+        let a = (im - ic) * 40.0 * (1.0 - ik)
+        let b = (iy - 0.5 * (ic + im)) * 40.0 * (1.0 - ik)
+        let enc = lab_to_v2_u16([l, a, b])
+        push_u16_be(mut a2b, enc[0]); push_u16_be(mut a2b, enc[1]); push_u16_be(mut a2b, enc[2])
+        idx += 1u64
+    }
+    c = 0u64
+    while c < 3u64 { push_u16_be(mut a2b, 0u16); push_u16_be(mut a2b, 65535u16); c += 1u64 }
+
+    let tags: Vec<RawTag> = Vec.new()
+    if is_v4 {
+        tags.push(RawTag { sig: TAG_DESC, data: encode_mluc_en_us("Test CMYK") })
+        tags.push(RawTag { sig: TAG_CPRT, data: encode_mluc_en_us("CC0") })
+    } else {
+        tags.push(RawTag { sig: TAG_DESC, data: encode_v2_desc("Test CMYK") })
+        tags.push(RawTag { sig: TAG_CPRT, data: encode_v2_text("CC0") })
+    }
+    tags.push(RawTag { sig: TAG_WTPT, data: encode_xyz_s15(f64_to_s15f16(paper_wtpt[0]), f64_to_s15f16(paper_wtpt[1]), f64_to_s15f16(paper_wtpt[2])) })
+    tags.push(RawTag { sig: TAG_A2B0, data: a2b.clone() })
+    tags.push(RawTag { sig: TAG_A2B1, data: move a2b })
+
+    if with_b2a {
+        // 2^3 mft2 B2A: maps L* -> K = 1 - L*/100 (neutral), C=M=Y=0 for B2A1;
+        // B2A0 shifts L* strongly (simulating aggressive perceptual compression) to verify
+        // that gamut warning uses B2A1 (RelativeColorimetric, no BPC), NOT B2A0!
+        let b2a0: Vec<u8> = Vec.new()
+        let b2a1: Vec<u8> = Vec.new()
+        let which: u64 = 0u64
+        while which < 2u64 {
+            let tbuf: Vec<u8> = Vec.new()
+            push_u32_be(mut tbuf, TYPE_MFT2); push_u32_be(mut tbuf, 0u32)
+            tbuf.push(3u8); tbuf.push(4u8); tbuf.push(2u8); tbuf.push(0u8)
+            mi = 0u64
+            while mi < 9u64 { push_i32_be(mut tbuf, f64_to_s15f16(MAT3_IDENTITY[mi])); mi += 1u64 }
+            push_u16_be(mut tbuf, 2u16); push_u16_be(mut tbuf, 2u16)
+            c = 0u64
+            while c < 3u64 { push_u16_be(mut tbuf, 0u16); push_u16_be(mut tbuf, 65535u16); c += 1u64 }
+            let li: u64 = 0u64
+            while li < 8u64 {
+                let l_bit = (li >> 2u64) & 1u64
+                // B2A1: L=0 -> K=1, L=100 -> K=0; B2A0: L=100 -> K=0.5 (huge shift!)
+                let k_val = if l_bit == 0u64 { 65535u16 } else if which == 0u64 { 32768u16 } else { 0u16 }
+                push_u16_be(mut tbuf, 0u16); push_u16_be(mut tbuf, 0u16); push_u16_be(mut tbuf, 0u16); push_u16_be(mut tbuf, k_val)
+                li += 1u64
+            }
+            c = 0u64
+            while c < 4u64 { push_u16_be(mut tbuf, 0u16); push_u16_be(mut tbuf, 65535u16); c += 1u64 }
+            if which == 0u64 { b2a0 = move tbuf } else { b2a1 = move tbuf }
+            which += 1u64
+        }
+        tags.push(RawTag { sig: TAG_B2A0, data: move b2a0 })
+        tags.push(RawTag { sig: TAG_B2A1, data: move b2a1 })
+    }
+    assemble_icc(.Output, .Cmyk, .Lab, !is_v4, INTENT_RELATIVE, tags)
+}
+
+test "transforms: RGB round-trip, SIMD, stride/alpha, intents, device-link, proof, GPU LUT" {
+    let .Some(srgb) = builtin_profile("srgb") else { assert false; return }
+    let .Some(p3) = builtin_profile("display-p3") else { assert false; return }
+    let .Some(op) = builtin_profile("oprgb") else { assert false; return }
+    let .Some(romm) = builtin_profile("romm-rgb") else { assert false; return }
+    let .Some(r20) = builtin_profile("rec2020") else { assert false; return }
+    let .Some(aces) = builtin_profile("acescg") else { assert false; return }
+    let .Some(lab) = builtin_profile("lab-d50") else { assert false; return }
+    let .Some(lin_srgb) = builtin_profile("linear-srgb") else { assert false; return }
+
+    // 1. Exact RGB round-trips (sRGB -> wide -> sRGB) in f64 & SIMD f32
+    let sample: [f64; 8] = [0.72, 0.31, 0.54, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let .Ok(t_sp) = Transform.new(srgb, p3, TransformOpts {}) else { assert false; return }
+    let .Ok(t_ps) = Transform.new(p3, srgb, TransformOpts {}) else { assert false; return }
+    assert t_sp.is_matrix_trc()
+    let rt = t_ps.eval_one(t_sp.eval_one(sample))
+    assert (rt[0] - sample[0]).abs() < 1.0e-12
+    assert (rt[1] - sample[1]).abs() < 1.0e-12
+    assert (rt[2] - sample[2]).abs() < 1.0e-12
+
+    let .Ok(t_sr) = Transform.new(srgb, romm, TransformOpts {}) else { assert false; return }
+    let .Ok(t_rs) = Transform.new(romm, srgb, TransformOpts {}) else { assert false; return }
+    let rtr = t_rs.eval_one(t_sr.eval_one(sample))
+    assert (rtr[0] - sample[0]).abs() < 1.0e-12 && (rtr[2] - sample[2]).abs() < 1.0e-12
+
+    let .Ok(t_so) = Transform.new(srgb, op, TransformOpts {}) else { assert false; return }
+    let .Ok(t_os) = Transform.new(op, srgb, TransformOpts {}) else { assert false; return }
+    assert (t_os.eval_one(t_so.eval_one(sample))[1] - sample[1]).abs() < 1.0e-12
+
+    let .Ok(t_s20) = Transform.new(srgb, r20, TransformOpts {}) else { assert false; return }
+    let .Ok(t_20s) = Transform.new(r20, srgb, TransformOpts {}) else { assert false; return }
+    assert (t_20s.eval_one(t_s20.eval_one(sample))[0] - sample[0]).abs() < 1.0e-12
+
+    let .Ok(t_sa) = Transform.new(srgb, aces, TransformOpts {}) else { assert false; return }
+    let .Ok(t_as) = Transform.new(aces, srgb, TransformOpts {}) else { assert false; return }
+    assert (t_as.eval_one(t_sa.eval_one(sample))[0] - sample[0]).abs() < 1.0e-12
+
+    // 2. Strided RGBA f32 (6 pixels: 4 SIMD + 2 tail) with Copy & Premultiplied alpha
+    let src_rgba: Vec<f32> = Vec.with_capacity(24u64)
+    let i: u64 = 0u64
+    while i < 6u64 {
+        src_rgba.push(0.5f32); src_rgba.push(0.25f32); src_rgba.push(0.75f32); src_rgba.push(0.5f32)
+        i += 1u64
+    }
+    let dst_rgba = Vec.filled(24u64, 0.0f32)
+    let lay = StrideOpts { src_stride: 4u64, dst_stride: 4u64, src_has_alpha: true, dst_has_alpha: true, alpha: .Copy }
+    { let sl = dst_rgba.slice_mut(0u64, 24u64); assert t_sp.eval_f32_strided(src_rgba.view_of(), mut sl, 6u64, lay).is_ok() }
+    let ref_px = t_sp.eval_one([0.5f64, 0.25, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert (dst_rgba[0].to_f64() - ref_px[0]).abs() < 1.0e-6
+    assert (dst_rgba[20].to_f64() - ref_px[0]).abs() < 1.0e-6 // tail matches SIMD
+    assert dst_rgba[3] == 0.5f32 && dst_rgba[23] == 0.5f32
+
+    // Premultiplied: (0.25, 0.25, 0.25, 0.5) -> unpremul (0.5, 0.5, 0.5) -> neutral -> (0.25, 0.25, 0.25, 0.5)
+    let pm_in: [f32; 4] = [0.25f32, 0.25f32, 0.25f32, 0.5f32]
+    let pm_out = Vec.filled(4u64, 0.0f32)
+    let pm_lay = StrideOpts { src_has_alpha: true, dst_has_alpha: true, alpha: .Premultiplied }
+    { let sl = pm_out.slice_mut(0u64, 4u64); assert t_sp.eval_f32_strided(pm_in, mut sl, 1u64, pm_lay).is_ok() }
+    assert (pm_out[0] - 0.25f32).abs() < 1.0e-5f32 && pm_out[3] == 0.5f32
+
+    // Short buffer rejected cleanly
+    { let sl = pm_out.slice_mut(0u64, 4u64); assert t_sp.eval_f32_strided(pm_in, mut sl, 2u64, pm_lay).is_err() }
+
+    // 3. sRGB <-> Lab u16 uses ICC v4 0x8080 neutral
+    let .Ok(t_sl) = Transform.new(srgb, lab, TransformOpts {}) else { assert false; return }
+    let w_u16: [u16; 3] = [65535u16, 65535u16, 65535u16]
+    let l_u16 = Vec.filled(3u64, 0u16)
+    { let sl = l_u16.slice_mut(0u64, 3u64); t_sl.eval_u16(w_u16, mut sl, 1u64) }
+    assert l_u16[0] == 0xFFFFu16 && l_u16[1] == 0x8080u16 && l_u16[2] == 0x8080u16
+
+    // 4. mntr absolute intent treats wtpt as D50 even if a legacy v2 mntr carries D65 wtpt!
+    let srgb_d65 = srgb.wtpt // copy check
+    assert srgb_d65[1] == 1.0
+    let .Some(legacy_mntr) = builtin_profile("srgb") else { assert false; return }
+    legacy_mntr.wtpt = D65_XYZ
+    let .Ok(t_abs_m) = Transform.new(legacy_mntr, srgb, TransformOpts { intent: INTENT_ABSOLUTE }) else { assert false; return }
+    let wm = t_abs_m.eval_one([1.0f64, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert (wm[0] - 1.0).abs() < 1.0e-12 && (wm[1] - 1.0).abs() < 1.0e-12 && (wm[2] - 1.0).abs() < 1.0e-12
+
+    // 5. v2 CMYK prtr: mft2 v2 Lab, BPC, A2B0-only CannotEncode, paper-white abs, rel-col gamut warning
+    let warm_paper: [f64; 3] = [0.85 * D50_ICC[0], 0.85, 0.78 * D50_ICC[2]]
+    let cmyk_bytes = make_test_cmyk_prtr(warm_paper, 12.0, false, true)
+    let .Ok(cmyk) = parse_icc(cmyk_bytes.view_of(), ParseOpts { strict: true }) else { assert false; return }
+    assert cmyk.can_encode
+    let ys = detect_black_point(cmyk, INTENT_RELATIVE, false)
+    assert (ys - lab_l_to_y(12.0)).abs() < 1.0e-4
+
+    let cmyk_ro_bytes = make_test_cmyk_prtr(D50_ICC, 12.0, false, false)
+    let .Ok(cmyk_ro) = parse_icc(cmyk_ro_bytes.view_of(), ParseOpts {}) else { assert false; return }
+    let .Err(ce) = Transform.new(srgb, cmyk_ro, TransformOpts {}) else { assert false; return }
+    assert ce.kind == .CannotEncode
+
+    // Paper-white simulation dims white and shifts blue slightly down (warm paper)
+    let .Ok(t_proof) = Transform.new_proof(srgb, cmyk, srgb, TransformOpts {}, ProofOpts {
+        proof_intent: INTENT_PERCEPTUAL,
+        proof_bpc: true,
+        simulate_paper: true,
+        compute_gamut: true,
+    }) else { assert false; return }
+    // Gamut warning on pure white MUST be ~0 (uses B2A1 rel-col, NOT B2A0 which mapped white->K=0.5!)
+    let de_white = t_proof.gamut_delta_e([1.0f64, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert de_white < 1.0
+    // Saturated red is strongly out-of-gamut for our neutral-only B2A1!
+    let de_red = t_proof.gamut_delta_e([1.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert de_red > 50.0
+
+    // Direct CMYK -> sRGB absolute shows warm paper < 1.0 and B < R
+    let .Ok(t_ca) = Transform.new(cmyk, srgb, TransformOpts { intent: INTENT_ABSOLUTE }) else { assert false; return }
+    let pw = t_ca.eval_one([0.0f64; 8])
+    assert pw[1] < 0.96 && pw[2] < pw[0]
+
+    // v4 perceptual LUT forces BPC even when opts.bpc == false
+    let cmyk_v4_b = make_test_cmyk_prtr(D50_ICC, 10.0, true, true)
+    let .Ok(cmyk_v4) = parse_icc(cmyk_v4_b.view_of(), ParseOpts { strict: true, strict_id: true }) else { assert false; return }
+    let .Ok(t_v4p) = Transform.new(srgb, cmyk_v4, TransformOpts { intent: INTENT_PERCEPTUAL, bpc: false }) else { assert false; return }
+    assert (t_v4p.bpc_scale - (1.0 - Y_PRM)).abs() < 1.0e-12
+
+    // preserve_black keeps pure K on K plate only
+    let cmyk2_b = make_test_cmyk_prtr(D50_ICC, 8.0, false, true)
+    let .Ok(cmyk2) = parse_icc(cmyk2_b.view_of(), ParseOpts {}) else { assert false; return }
+    let .Ok(t_pk) = Transform.new(cmyk, cmyk2, TransformOpts { preserve_black: true }) else { assert false; return }
+    let ko = t_pk.eval_one([0.0f64, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    assert ko[0] == 0.0 && ko[1] == 0.0 && ko[2] == 0.0 && ko[3] == 1.0
+
+    // 6. DeviceLink transform (RGB -> RGB identity mAB)
+    let dl_tags: Vec<RawTag> = Vec.new()
+    dl_tags.push(RawTag { sig: TAG_DESC, data: encode_mluc_en_us("Test Link") })
+    dl_tags.push(RawTag { sig: TAG_CPRT, data: encode_mluc_en_us("CC0") })
+    dl_tags.push(RawTag { sig: TAG_A2B0, data: encode_identity_mab(false) })
+    let dl_b = assemble_icc(.DeviceLink, .Rgb, .Rgb, false, INTENT_RELATIVE, dl_tags)
+    let .Ok(dl_p) = parse_icc(dl_b.view_of(), ParseOpts { strict: true, strict_id: true }) else { assert false; return }
+    let .Ok(t_dl) = Transform.new_device_link(dl_p, TransformOpts {}) else { assert false; return }
+    let dlo = t_dl.eval_one([0.2f64, 0.4, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert (dlo[0] - 0.2).abs() < 1.0e-12 && (dlo[2] - 0.6).abs() < 1.0e-12
+    assert Transform.new_device_link(srgb, TransformOpts {}).is_err()
+
+    // 7. bake_gpu_lut: whitelist, 2D atlas dims, +10 EV shaper, OOG in .a
+    assert t_sp.bake_gpu_lut(16u32, SHAPER_NONE).is_err()
+    assert t_sp.bake_gpu_lut(129u32, SHAPER_NONE).is_err()
+    assert lut_atlas_layout(3u8, 33u32) == .Ok((1089u32, 33u32, 33u32, 1u32))
+    assert lut_atlas_layout(3u8, 49u32) == .Ok((343u32, 343u32, 7u32, 7u32))
+    assert lut_atlas_layout(3u8, 65u32) == .Ok((585u32, 520u32, 9u32, 8u32))
+    assert lut_atlas_layout(4u8, 17u32) == .Ok((289u32, 289u32, 17u32, 17u32))
+    assert lut_atlas_layout(4u8, 25u32) == .Ok((625u32, 625u32, 25u32, 25u32))
+
+    let .Ok(t_hdr) = Transform.new(lin_srgb, lin_srgb, TransformOpts { unclamped_hdr: true }) else { assert false; return }
+    let .Ok(lut3) = t_hdr.bake_gpu_lut(17u32, SHAPER_LOG2_HDR) else { assert false; return }
+    assert lut3.width == 289u32 && lut3.height == 17u32 && lut3.rgba16f.len() == 289u64 * 17u64 * 8u64
+    // Corner (16, 16, 16) -> (x = 16 + 17*16 = 288, y = 16) -> 2^10 = 1024.0!
+    let last_off = (16u64 * 289u64 + 288u64) * 8u64
+    let r_top = f16_bits_to_f32(std.bytes.load_u16_le(lut3.rgba16f.view_of(), last_off))
+    assert (r_top - 1024.0f32).abs() < 0.01f32
+    assert (shaper_decode(SHAPER_LOG2_HDR, shaper_encode(SHAPER_LOG2_HDR, 49.26)) - 49.26).abs() < 1.0e-10
+
+    // Proof LUT stores OOG delta_e in .a at red corner (r=16, g=0, b=0) -> (16, 0)
+    let .Ok(plut) = t_proof.bake_gpu_lut(17u32, SHAPER_NONE) else { assert false; return }
+    let red_a = f16_bits_to_f32(std.bytes.load_u16_le(plut.rgba16f.view_of(), 16u64 * 8u64 + 6u64))
+    assert red_a > 50.0f32
+
+    // 4D CMYK LUT (grid 9 -> 81x81)
+    let .Ok(t_cs) = Transform.new(cmyk, srgb, TransformOpts {}) else { assert false; return }
+    assert t_cs.bake_gpu_lut(16u32, SHAPER_NONE).is_err()
+    let .Ok(lut4) = t_cs.bake_gpu_lut(9u32, SHAPER_NONE) else { assert false; return }
+    assert lut4.dims == 4u8 && lut4.width == 81u32 && lut4.height == 81u32
+
+    // 8. CICP PQ precedence (Bleed policy)
+    let .Some(pq_p) = builtin_profile("rec2020-pq") else { assert false; return }
+    let .Some(lr20) = builtin_profile("linear-rec2020") else { assert false; return }
+    let .Ok(t_pq) = Transform.new(pq_p, lr20, TransformOpts { unclamped_hdr: true, sdr_white_nits: 203.0f32, use_cicp: true }) else { assert false; return }
+    let pq_out = t_pq.eval_one([1.0f64, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert (pq_out[1] - 10000.0 / 203.0).abs() < 1.0e-6
+
+    // 9. TPDF dither determinism & u8 stride/alpha
+    let .Ok(t_d) = Transform.new(srgb, p3, TransformOpts { dither: true }) else { assert false; return }
+    let u8_in: [u8; 8] = [128u8, 64u8, 200u8, 177u8, 128u8, 64u8, 200u8, 99u8]
+    let d1 = Vec.zeroed_u8(8u64)
+    let d2 = Vec.zeroed_u8(8u64)
+    { let sl1 = d1.slice_mut(0u64, 8u64); assert t_d.eval_u8_strided(u8_in, mut sl1, 2u64, 42u32, lay).is_ok() }
+    { let sl2 = d2.slice_mut(0u64, 8u64); assert t_d.eval_u8_strided(u8_in, mut sl2, 2u64, 42u32, lay).is_ok() }
+    assert std.slice.eq(d1.view_of(), d2.view_of())
+    assert d1[3] == 177u8 && d1[7] == 99u8
+}

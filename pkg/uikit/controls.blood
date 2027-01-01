@@ -1,0 +1,1233 @@
+/// Inspector controls: sections, the 88/88/24 rows, fields, paints, toggles, sliders, tabs, and the
+/// histogram and curve plots for Photo mode. See `docs/specs/design-system.md` §8.3, §8.4 and §10.
+///
+/// Values arrive formatted; `geom.fmt_num(x, 2)` is the house format. Text events carry the field's
+/// text, sliders carry the number, and pointer and key events carry blood-web's payload.
+namespace uikit
+
+// ── Sections and rows ────────────────────────────────────────────────────────
+
+/// An inspector section: 40px title row, body, 12px foot, hairline. `actions` adds 24px icon
+/// buttons at the right of the title; pass `{ _ => {} }` for none.
+pub fn section<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    title: str,
+    actions: (mut web.View<Msg>) -> (),
+    body: (mut web.View<Msg>) -> (),
+) {
+    v.section { v =>
+        v.class("bd-section")
+        section_head(mut v, title, .None, false, actions)
+        body(mut v)
+    }
+}
+
+/// A section whose title opens and closes it. A closed one is only its title row.
+pub fn section_fold<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    title: str,
+    open: bool,
+    on_toggle: Msg,
+    actions: (mut web.View<Msg>) -> (),
+    body: (mut web.View<Msg>) -> (),
+) {
+    v.section { v =>
+        v.class("bd-section")
+        if !open { v.data("collapsed", "true") }
+        section_head(mut v, title, .Some(on_toggle.clone()), open, actions)
+        if open { body(mut v) }
+    }
+}
+
+/// A section that applies but holds nothing yet: 41px, quiet title, one plus button.
+pub fn section_empty<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, title: str, add_label: str, on_add: Msg) {
+    v.section { v =>
+        v.class("bd-section")
+        v.data("empty", "true")
+        section_head(mut v, title, .None, false) { v => icon_btn(mut v, "plus", add_label, on_add) }
+    }
+}
+
+priv fn section_head<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    title: str,
+    on_toggle: Option<Msg>,
+    open: bool,
+    actions: (mut web.View<Msg>) -> (),
+) {
+    let _ = v.open("header")
+    v.class("bd-section-head")
+    let folds = on_toggle.is_some()
+    let _ = v.open(if folds { "button" } else { "h2" })
+    if folds { v.type_attr("button") }
+    v.class("bd-section-title")
+    if folds { v.aria("expanded", tf(open)) }
+    bind_opt(mut v, web.EVENT_CLICK, on_toggle)
+    v.text(title)
+    v.close()
+    let _ = v.open("div")
+    v.class("bd-section-actions")
+    actions(mut v)
+    v.close()
+    v.close()
+}
+
+/// Column layouts on the 240px grid (16 left, 8 right). `Fields` is 88, 88, 24.
+@derive(Copy, Eq, Show)
+pub enum Cols { Fields, One, Full, Four, Paint, Export, Align, Pair, Slide }
+
+@derive(Copy)
+pub struct RowOptions {
+    /// The row has 11px labels over its fields, which makes it 48px high.
+    pub labeled: bool = false
+}
+
+/// One inspector row. Children fill the columns in order.
+pub fn row<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    cols: Cols,
+    labeled: bool,
+    body: (mut web.View<Msg>) -> (),
+) {
+    v.div { v =>
+        v.class("bd-row")
+        match cols {
+            .Fields => {}
+            .One => v.data("cols", "1"),
+            .Full => v.data("cols", "full"),
+            .Four => v.data("cols", "4"),
+            .Paint => v.data("cols", "paint"),
+            .Export => v.data("cols", "export"),
+            .Align => v.data("cols", "align"),
+            .Pair => v.data("cols", "pair"),
+            .Slide => v.data("cols", "slider"),
+        }
+        if labeled { v.data("labeled", "true") }
+        body(mut v)
+    }
+}
+
+/// Two 88px fields; the 24px icon column stays empty.
+pub fn row_2<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, o: RowOptions = RowOptions {}, body: (mut web.View<Msg>) -> ()) {
+    row(mut v, .Fields, o.labeled, body)
+}
+
+/// Two 88px fields and one 24px icon button.
+pub fn row_2_1<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, o: RowOptions = RowOptions {}, body: (mut web.View<Msg>) -> ()) {
+    row(mut v, .Fields, o.labeled, body)
+}
+
+/// One control across the full width, 16px on both sides.
+pub fn row_full<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, o: RowOptions = RowOptions {}, body: (mut web.View<Msg>) -> ()) {
+    row(mut v, .Full, o.labeled, body)
+}
+
+/// The 11px label over a field in a labelled row.
+pub fn sublabel<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, text: str) {
+    v.span { v =>
+        v.class("bd-label")
+        v.text(text)
+    }
+}
+
+/// One column of a labelled row. An empty `label` adds nothing: fields align to the row's foot.
+pub fn cell<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, label: str, body: (mut web.View<Msg>) -> ()) {
+    v.div { v =>
+        v.class("bd-cell")
+        if !label.is_empty() { sublabel(mut v, label) }
+        body(mut v)
+    }
+}
+
+// ── Fields ───────────────────────────────────────────────────────────────────
+
+pub struct FieldOptions<Msg> {
+    /// One or two letters in the 24px label slot, such as "X".
+    pub label: str = ""
+    /// Or an icon in that slot.
+    pub icon: str = ""
+    /// Written right after the number, inside the input: "0°", "100%". Only for a unit that means
+    /// the same thing when it is typed back.
+    pub unit: str = ""
+    /// Shown at the far end instead, for a unit that typing would read differently, such as "x".
+    pub suffix: str = ""
+    /// The selection holds different values: shows "Mixed".
+    pub mixed: bool = false
+    pub scrubbing: bool = false
+    pub disabled: bool = false
+    pub invalid: bool = false
+    pub align_right: bool = false
+    pub large: bool = false
+    /// Takes the focus as it appears, such as the first field of a dialog.
+    pub autofocus: bool = false
+    pub placeholder: str = ""
+    /// Hug, Fill or Fixed at the end of W and H, with `on_mode` to open its menu.
+    pub mode: str = ""
+    pub on_mode: Option<Msg> = .None
+    /// Pointer down on the label. Capture the pointer and scrub from here.
+    pub on_scrub: Option<Msg> = .None
+    pub on_input: Option<Msg> = .None
+    pub on_change: Option<Msg> = .None
+    pub on_keydown: Option<Msg> = .None
+    pub on_focus: Option<Msg> = .None
+    pub on_blur: Option<Msg> = .None
+}
+
+pub fn field_options<Msg>() -> FieldOptions<Msg> { FieldOptions { label: "" } }
+
+priv fn bind_opt<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, kind: u8, m: Option<Msg>) {
+    if m is .Some(msg) { v.on(kind, msg.clone()) }
+}
+
+priv fn field_input<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    kind: str,
+    value: str,
+    aria_label: str,
+    o: FieldOptions<Msg>,
+) {
+    v.input { v =>
+        v.class("bd-input")
+        if kind == "decimal" { v.attr("inputmode", "decimal") } else { v.type_attr(kind) }
+        v.attr("autocomplete", "off")
+        v.attr("spellcheck", "false")
+        v.aria_label(aria_label)
+        attr_if(mut v, "placeholder", o.placeholder)
+        if o.invalid { v.aria("invalid", "true") }
+        if o.autofocus { v.bool_attr("autofocus", true) }
+        v.disabled(o.disabled)
+        v.value_prop(if o.mixed { "Mixed" } else if o.unit.is_empty() || value.is_empty() { value } else { "$value${o.unit}" })
+        bind_opt(mut v, web.EVENT_INPUT, o.on_input)
+        bind_opt(mut v, web.EVENT_CHANGE, o.on_change)
+        bind_opt(mut v, web.EVENT_KEYDOWN, o.on_keydown)
+        bind_opt(mut v, web.EVENT_FOCUS, o.on_focus)
+        bind_opt(mut v, web.EVENT_BLUR, o.on_blur)
+    }
+}
+
+priv fn field_shell<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, id: str, o: FieldOptions<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.div { v =>
+        v.class("bd-field")
+        attr_if(mut v, "data-field", id)
+        if o.mixed { v.data("mixed", "true") }
+        if o.scrubbing { v.data("scrubbing", "true") }
+        if o.align_right { v.data("align", "right") }
+        if o.large { v.data("size", "lg") }
+        body(mut v)
+    }
+}
+
+priv fn field_label<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, o: FieldOptions<Msg>) {
+    if o.label.is_empty() && o.icon.is_empty() { return }
+    v.span { v =>
+        v.class("bd-field-label")
+        v.aria_hidden()
+        if o.on_scrub.is_none() || o.disabled { v.data("scrub", "false") }
+        else { bind_opt(mut v, web.EVENT_POINTER_DOWN, o.on_scrub) }
+        if o.icon.is_empty() { v.text(o.label) } else { icon(mut v, o.icon, icon_native_size(o.icon)) }
+    }
+}
+
+/// The 24px number field. `id` is the stable `data-field` name; reach the input with
+/// `[data-field="x"] .bd-input`.
+pub fn num_field<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    id: str,
+    value: str,
+    aria_label: str,
+    o: FieldOptions<Msg> = field_options(),
+) {
+    field_shell(mut v, id, o) { v =>
+        field_label(mut v, o)
+        field_input(mut v, "decimal", value, aria_label, o)
+        if !o.suffix.is_empty() && !o.mixed {
+            v.span { v =>
+                v.class("bd-field-suffix")
+                v.aria_hidden()
+                v.text(o.suffix)
+            }
+        }
+        if !o.mode.is_empty() {
+            v.button { v =>
+                v.type_attr("button")
+                v.class("bd-field-mode")
+                v.aria_label("$aria_label sizing, ${o.mode}")
+                v.aria("haspopup", "menu")
+                bind_opt(mut v, web.EVENT_CLICK, o.on_mode)
+                v.text(o.mode)
+            }
+        }
+    }
+}
+
+pub fn text_field<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    id: str,
+    value: str,
+    aria_label: str,
+    o: FieldOptions<Msg> = field_options(),
+) {
+    field_shell(mut v, id, o) { v =>
+        field_label(mut v, o)
+        field_input(mut v, "text", value, aria_label, o)
+    }
+}
+
+/// Search with a clear button once there is something to clear.
+pub fn search_field<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    id: str,
+    value: str,
+    placeholder: str,
+    on_input: Msg,
+    on_clear: Msg,
+    o_in: FieldOptions<Msg> = field_options(),
+) {
+    let o: FieldOptions<Msg> = FieldOptions { placeholder: placeholder.clone(), on_input: .Some(on_input.clone()), on_keydown: o_in.on_keydown }
+    field_shell(mut v, id, o) { v =>
+        v.span { v =>
+            v.class("bd-field-label")
+            v.data("scrub", "false")
+            v.aria_hidden()
+            icon24(mut v, "search")
+        }
+        field_input(mut v, "search", value, placeholder, o)
+        if !value.is_empty() { icon_btn(mut v, "close", "Clear", on_clear, muted: true) }
+    }
+}
+
+pub fn textarea_field<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    id: str,
+    value: str,
+    aria_label: str,
+    o: FieldOptions<Msg> = field_options(),
+) {
+    v.textarea { v =>
+        v.class("bd-textarea")
+        attr_if(mut v, "data-field", id)
+        v.aria_label(aria_label)
+        attr_if(mut v, "placeholder", o.placeholder)
+        v.disabled(o.disabled)
+        v.value_prop(value)
+        bind_opt(mut v, web.EVENT_INPUT, o.on_input)
+        bind_opt(mut v, web.EVENT_CHANGE, o.on_change)
+        bind_opt(mut v, web.EVENT_KEYDOWN, o.on_keydown)
+        bind_opt(mut v, web.EVENT_BLUR, o.on_blur)
+        // Server-rendered text lives in the element, not in a value attribute.
+        v.text(value)
+    }
+}
+
+// ── Colour ───────────────────────────────────────────────────────────────────
+
+pub struct ColorOptions<Msg> {
+    pub id: str = ""
+    /// A gradient, image or shader: its name replaces the hex field.
+    pub paint_name: str = ""
+    /// A CSS image for the swatch in place of `color`: a gradient or a `url(...)`.
+    pub swatch_css: str = ""
+    /// The bound variable's name, shown as a pill.
+    pub variable: str = ""
+    pub hidden: bool = false
+    pub mixed: bool = false
+    pub draggable: bool = false
+    pub on_swatch: Option<Msg> = .None
+    pub on_hex: Option<Msg> = .None
+    pub on_alpha: Option<Msg> = .None
+    pub on_alpha_scrub: Option<Msg> = .None
+    pub on_variable: Option<Msg> = .None
+    pub on_eye: Option<Msg> = .None
+    pub on_remove: Option<Msg> = .None
+}
+
+pub fn color_options<Msg>() -> ColorOptions<Msg> { ColorOptions { id: "" } }
+
+/// Swatch, hex and opacity in one 24px field. `color_row` puts it in a row with eye and minus.
+pub fn color_field<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    color: geom.Color,
+    o: ColorOptions<Msg> = color_options(),
+) {
+    v.div { v =>
+        v.class("bd-paint")
+        attr_if(mut v, "data-field", o.id)
+        if o.hidden { v.data("off", "true") }
+        if o.mixed { v.data("mixed", "true") }
+        v.button { v =>
+            v.type_attr("button")
+            v.class("bd-paint-swatch")
+            v.aria_label("Edit color")
+            bind_opt(mut v, web.EVENT_CLICK, o.on_swatch)
+            if o.swatch_css.is_empty() { swatch(mut v, color.to_css()) } else { swatch_image(mut v, o.swatch_css) }
+        }
+        if !o.variable.is_empty() {
+            v.div { v =>
+                v.class("bd-paint-value")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("bd-var")
+                    v.title_attr(o.variable)
+                    bind_opt(mut v, web.EVENT_CLICK, o.on_variable)
+                    v.text(o.variable)
+                }
+            }
+        } else if !o.paint_name.is_empty() {
+            v.button { v =>
+                v.type_attr("button")
+                v.class("bd-paint-value")
+                bind_opt(mut v, web.EVENT_CLICK, o.on_swatch)
+                v.text(o.paint_name)
+            }
+        } else {
+            v.input { v =>
+                v.class("bd-paint-value")
+                v.attr("autocomplete", "off")
+                v.attr("spellcheck", "false")
+                v.aria_label("Hex")
+                v.value_prop(if o.mixed { "Mixed" } else { color.to_hex6() })
+                bind_opt(mut v, web.EVENT_CHANGE, o.on_hex)
+            }
+        }
+        v.div { v =>
+            v.class("bd-paint-alpha")
+            v.input { v =>
+                v.attr("inputmode", "decimal")
+                v.attr("autocomplete", "off")
+                v.aria_label("Opacity")
+                let shown = geom.fmt_num(color.a.to_f64() * 100.0, 0u32)
+                v.value_prop(if o.on_alpha_scrub.is_none() { "$shown%" } else { shown })
+                bind_opt(mut v, web.EVENT_CHANGE, o.on_alpha)
+            }
+            if o.on_alpha_scrub.is_some() {
+                v.span { v =>
+                    v.aria_hidden()
+                    bind_opt(mut v, web.EVENT_POINTER_DOWN, o.on_alpha_scrub)
+                    v.text("%")
+                }
+            }
+        }
+    }
+}
+
+/// A fill, stroke or effect colour: `color_field`, eye, minus.
+pub fn color_row<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    color: geom.Color,
+    o: ColorOptions<Msg> = color_options(),
+) {
+    v.div { v =>
+        v.class("bd-row")
+        v.data("cols", "paint")
+        if o.draggable { v.data("draggable", "true") }
+        color_field(mut v, color, o)
+        if o.on_eye is .Some(m) {
+            icon_btn(mut v, if o.hidden { "eye-off" } else { "eye" }, if o.hidden { "Show" } else { "Hide" }, m.clone())
+        }
+        if o.on_remove is .Some(m) { icon_btn(mut v, "minus", "Remove", m.clone()) }
+    }
+}
+
+// ── Choices ──────────────────────────────────────────────────────────────────
+
+/// One option. With an `icon`, `label` becomes its accessible name and tooltip.
+pub struct Item {
+    pub label: str
+    pub icon: str = ""
+    pub disabled: bool = false
+}
+
+/// Where an arrow key moves in a set laid out in `columns`. Pass a keydown payload from blood-web;
+/// `.None` means the key is not ours. Home and End jump to the ends, and edges stop.
+pub fn arrow_step(payload: str, active: u32, count: u32, columns: u32) -> Option<u32> {
+    if count == 0u32 { return .None }
+    let last = count - 1u32
+    let cols = if columns == 0u32 { 1u32 } else { columns }
+    let at = if active > last { 0u32 } else { active }
+    if payload.starts_with("ArrowRight\t") { return .Some(if at < last { at + 1u32 } else { last }) }
+    if payload.starts_with("ArrowLeft\t") { return .Some(if at > 0u32 { at - 1u32 } else { 0u32 }) }
+    if payload.starts_with("ArrowDown\t") { return .Some(if at + cols <= last { at + cols } else { at }) }
+    if payload.starts_with("ArrowUp\t") { return .Some(if at >= cols { at - cols } else { at }) }
+    if payload.starts_with("Home\t") { return .Some(0u32) }
+    if payload.starts_with("End\t") { return .Some(last) }
+    .None
+}
+
+/// Pass as `active` when nothing is chosen, as with a mixed selection.
+pub const NONE: u32 = 4294967295u32
+
+/// Recessed track with one sliding thumb. `on` builds the message for an option's index.
+pub fn seg_control<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    aria_label: str,
+    items: [Item],
+    active: u32,
+    on: (u32) -> Msg,
+) {
+    let n = items.len().to_u32()
+    let none = active >= n
+    v.div { v =>
+        v.class("bd-seg")
+        v.role("radiogroup")
+        v.aria_label(aria_label)
+        if none { v.data("none", "true") }
+        v.style_attr("--n:$n;--i:${if none { 0u32 } else { active }}")
+        v.span { v => v.class("bd-seg-thumb") }
+        for i in 0..items.len() {
+            let msg = on(i.to_u32())
+            let checked = i.to_u32() == active
+            v.button { v =>
+                v.type_attr("button")
+                v.class("bd-seg-item")
+                v.role("radio")
+                v.aria("checked", tf(checked))
+                v.disabled(items[i].disabled)
+                v.on_click(msg.clone())
+                item_face(mut v, items[i])
+            }
+        }
+    }
+}
+
+priv fn item_face<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, it: Item) {
+    if it.icon.is_empty() {
+        v.text(it.label)
+    } else {
+        v.aria_label(it.label)
+        v.data("tip", it.label)
+        icon24(mut v, it.icon)
+    }
+}
+
+/// Joined icon buttons. With `pressed` as `.None` they are actions, such as align and flip. With
+/// `.Some(bits)` they are toggles, bit `i` for button `i`, such as bold and italic.
+pub fn btn_group<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    aria_label: str,
+    items: [Item],
+    pressed: Option<u32>,
+    on: (u32) -> Msg,
+) {
+    v.div { v =>
+        v.class("bd-btngroup")
+        v.role("group")
+        v.aria_label(aria_label)
+        for i in 0..items.len() {
+            let msg = on(i.to_u32())
+            v.button { v =>
+                v.type_attr("button")
+                if pressed is .Some(bits) { v.aria("pressed", tf(((bits >> i.to_u32()) & 1u32) == 1u32)) }
+                v.disabled(items[i].disabled)
+                v.on_click(msg.clone())
+                item_face(mut v, items[i])
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Checked { Off, On, Mixed }
+
+pub fn checked(on: bool) -> Checked { if on { .On } else { .Off } }
+
+@derive(Copy)
+pub struct ToggleOptions {
+    pub disabled: bool = false
+}
+
+pub fn check<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    label: str,
+    state: Checked,
+    msg: Msg,
+    o: ToggleOptions = ToggleOptions {},
+) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-check")
+        v.role("checkbox")
+        v.aria("checked", match state { .Off => "false", .On => "true", .Mixed => "mixed" })
+        v.disabled(o.disabled)
+        if !o.disabled { v.on_click(msg.clone()) }
+        v.span { v => v.class("bd-check-box") }
+        v.text(label)
+    }
+}
+
+/// `check` for a setting kept as a number: its change event carries "1" or "0".
+pub fn value_check<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, label: str, on: bool, on_change: Msg) {
+    v.label { v =>
+        v.class("bd-check")
+        v.input { v =>
+            v.type_attr("checkbox")
+            v.checked_prop(on)
+            v.on_change(on_change.clone())
+        }
+        v.span { v => v.class("bd-check-box") }
+        v.text(label)
+    }
+}
+
+/// `seg_control` for messages that read their value from the event: each option sends its own.
+/// `name` groups the options, so arrow keys move between them.
+pub fn value_seg<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    name: str,
+    aria_label: str,
+    items: [Item],
+    values: [str],
+    active: u32,
+    on_change: Msg,
+) {
+    let n = items.len().to_u32()
+    let none = active >= n
+    v.div { v =>
+        v.class("bd-seg")
+        v.role("radiogroup")
+        v.aria_label(aria_label)
+        if none { v.data("none", "true") }
+        v.style_attr("--n:$n;--i:${if none { 0u32 } else { active }}")
+        v.span { v => v.class("bd-seg-thumb") }
+        for i in 0..items.len() {
+            v.label { v =>
+                v.class("bd-seg-item")
+                if !items[i].icon.is_empty() { v.data("tip", items[i].label) }
+                v.input { v =>
+                    v.type_attr("radio")
+                    v.name_attr(name)
+                    v.attr("value", values[i])
+                    v.aria_label(items[i].label)
+                    v.checked_prop(i.to_u32() == active)
+                    v.on_change(on_change.clone())
+                }
+                if items[i].icon.is_empty() { v.text(items[i].label) } else { icon24(mut v, items[i].icon) }
+            }
+        }
+    }
+}
+
+pub fn switch_ctl<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    aria_label: str,
+    on: bool,
+    msg: Msg,
+    o: ToggleOptions = ToggleOptions {},
+) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-switch")
+        v.role("switch")
+        v.aria("checked", tf(on))
+        v.aria_label(aria_label)
+        v.disabled(o.disabled)
+        if !o.disabled { v.on_click(msg.clone()) }
+    }
+}
+
+// ── Sliders ──────────────────────────────────────────────────────────────────
+
+pub struct SliderOptions<Msg> {
+    pub step: f64 = 1.0
+    /// Where the fill starts. By default zero if the range crosses it, else the low end.
+    pub origin: Option<f64> = .None
+    /// CSS image for a colour track: hue, alpha, a channel ramp. Removes the fill.
+    pub track: str = ""
+    /// Knob colour on a colour track.
+    pub knob: str = ""
+    pub disabled: bool = false
+    pub on_input: Option<Msg> = .None
+    pub on_change: Option<Msg> = .None
+}
+
+pub fn slider_options<Msg>() -> SliderOptions<Msg> { SliderOptions { step: 1.0 } }
+
+/// `value` as 0 to 1 of the range.
+priv fn unit(value: f64, min: f64, max: f64) -> f64 {
+    if max <= min { return 0.0 }
+    geom.clamp_f64((value - min) / (max - min), 0.0, 1.0)
+}
+
+/// The track, fill and knob are drawn; a native range input on top handles pointer, keys and
+/// assistive tech.
+pub fn slider<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    aria_label: str,
+    value: f64,
+    min: f64,
+    max: f64,
+    o: SliderOptions<Msg> = slider_options(),
+) {
+    let from = o.origin ?? (if min < 0.0 && max > 0.0 { 0.0 } else { min })
+    v.div { v =>
+        v.class("bd-slider")
+        let vars = "--p:${css_num(unit(value, min, max))};--o:${css_num(unit(from, min, max))}"
+        if !o.track.is_empty() {
+            v.data("kind", "color")
+            vars.push(";--track:${o.track}")
+        }
+        if !o.knob.is_empty() { vars.push(";--c:${o.knob}") }
+        v.style_attr(vars)
+        v.span { v => v.class("bd-slider-track") }
+        v.span { v => v.class("bd-slider-knob") }
+        v.input { v =>
+            v.type_attr("range")
+            v.attr("min", css_num(min))
+            v.attr("max", css_num(max))
+            v.attr("step", css_num(o.step))
+            v.aria_label(aria_label)
+            v.disabled(o.disabled)
+            v.value_prop(css_num(value))
+            bind_opt(mut v, web.EVENT_INPUT, o.on_input)
+            bind_opt(mut v, web.EVENT_CHANGE, o.on_change)
+        }
+    }
+}
+
+/// A Photo or axis row: 72px label, slider, 44px number. The number reports through `on_change`.
+/// Bind `on_reset` to double-click on the label.
+pub fn slider_row<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    label: str,
+    value: f64,
+    min: f64,
+    max: f64,
+    on_reset: Option<Msg>,
+    o: SliderOptions<Msg> = slider_options(),
+) {
+    row(mut v, .Slide, false) { v =>
+        v.span { v =>
+            v.class("bd-row-label")
+            bind_opt(mut v, web.EVENT_DBLCLICK, on_reset)
+            v.text(label)
+        }
+        slider(mut v, label, value, min, max, o)
+        num_field(mut v, "", geom.fmt_num(value, 2u32), "$label value", align_right: true, disabled: o.disabled, on_change: o.on_change.clone())
+    }
+}
+
+// ── Selects ──────────────────────────────────────────────────────────────────
+
+pub struct SelectOptions {
+    /// Leading icon.
+    pub icon: str = ""
+    pub expanded: bool = false
+    pub mixed: bool = false
+    pub disabled: bool = false
+    pub large: bool = false
+    /// CSS family for the value, for the font control.
+    pub family: str = ""
+    pub id: str = ""
+}
+
+/// Accept family names and the editor's CSS variable fallback, never a second declaration.
+priv fn select_css_family(raw: str) -> str {
+    let s = raw.trim()
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 || b == ';' || b == '{' || b == '}' || b == '\\'
+            || b == '<' || b == '>' || b == ':' { return "inherit" }
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '(' {
+            if i < 3u64 || s.byte(i - 3u64) != 'v' || s.byte(i - 2u64) != 'a' || s.byte(i - 1u64) != 'r'
+                || i + 3u64 >= s.len() || s.byte(i + 1u64) != '-' || s.byte(i + 2u64) != '-' { return "inherit" }
+            i += 3u64
+            let start = i
+            while i < s.len() && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '-' || s.byte(i) == '_') { i += 1u64 }
+            if i == start || i >= s.len() || s.byte(i) != ')' { return "inherit" }
+        } else if b < 128u8 && !std.text.is_ascii_alnum(b) && b != ' ' && b != '-' && b != '_' && b != ',' {
+            return "inherit"
+        }
+        i += 1u64
+    }
+    if quote != 0u8 || s.is_empty() { return "inherit" }
+    s.clone()
+}
+
+/// A 24px trigger that opens your own menu or popover.
+pub fn select_btn<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    value: str,
+    aria_label: str,
+    msg: Msg,
+    o: SelectOptions = SelectOptions {},
+) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-select")
+        attr_if(mut v, "data-field", o.id)
+        if o.large { v.data("size", "lg") }
+        v.aria_label("$aria_label, ${if o.mixed { "Mixed" } else { value }}")
+        v.aria("haspopup", "listbox")
+        v.aria("expanded", tf(o.expanded))
+        v.disabled(o.disabled)
+        if !o.disabled { v.on_click(msg.clone()) }
+        if !o.icon.is_empty() { icon24(mut v, o.icon) }
+        v.span { v =>
+            if !o.family.is_empty() { v.style_attr("font-family:${select_css_family(o.family)}") }
+            v.text(if o.mixed { "Mixed" } else { value })
+        }
+        icon_cls(mut v, "chevron-down", 24u32, "bd-select-caret")
+    }
+}
+
+/// The browser's own select, dressed the same. For short lists with no search or preview.
+pub fn native_select<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    aria_label: str,
+    options: [str],
+    active: u32,
+    on_change: Msg,
+    o: ToggleOptions = ToggleOptions {},
+) {
+    v.div { v =>
+        v.class("bd-select")
+        v.select { v =>
+            v.aria_label(aria_label)
+            v.disabled(o.disabled)
+            v.on_change(on_change.clone())
+            for i in 0..options.len() {
+                v.option { v =>
+                    v.attr("value", "$i")
+                    v.prop_bool("selected", i.to_u32() == active)
+                    v.text(options[i])
+                }
+            }
+        }
+        icon_cls(mut v, "chevron-down", 24u32, "bd-select-caret")
+    }
+}
+
+/// The direction children flow in, which turns the bars in `align9`.
+@derive(Copy, Eq, Show)
+pub enum Flow { Vertical, Horizontal }
+
+/// The 3 by 3 autolayout alignment box, numbered by row from the top left. The active cell shows
+/// three bars the way the children will line up.
+pub fn align9<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, active: u32, flow: Flow, on: (u32) -> Msg) {
+    let rows = ["Top", "Middle", "Bottom"]
+    let cols = ["left", "center", "right"]
+    v.div { v =>
+        v.class("bd-align9")
+        v.role("radiogroup")
+        v.aria_label("Align children")
+        for i in 0u64..9u64 {
+            let cell_at = i.to_u32()
+            let msg = on(cell_at)
+            let bars = align_bars(flow, cell_at % 3u32, cell_at / 3u32)
+            v.button { v =>
+                v.type_attr("button")
+                v.role("radio")
+                v.aria("checked", tf(cell_at == active))
+                v.aria_label("${rows[i / 3u64]} ${cols[i % 3u64]}")
+                v.on_click(msg.clone())
+                if cell_at == active {
+                    v.svg("0 0 16 16") { v =>
+                        v.class("bd-icon")
+                        v.data("size", "16")
+                        v.width_attr("16")
+                        v.height_attr("16")
+                        v.aria_hidden()
+                        v.svg_path_with(bars) { _ => {} }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Three 2px bars of 6, 10 and 4px on whole pixels, lined up on `col` or `row` (0, 1 or 2).
+priv fn align_bars(flow: Flow, col: u32, row_at: u32) -> str {
+    let lens = [6u32, 10u32, 4u32]
+    let edge = if flow is .Vertical { col } else { row_at }
+    let d: str = ""
+    for i in 0u64..3u64 {
+        let len = lens[i]
+        let along = 3u32 + i.to_u32() * 4u32
+        let start = match edge { 0u32 => 3u32, 1u32 => 8u32 - len / 2u32, _ => 13u32 - len }
+        d.push(if flow is .Vertical { "M$start ${along}h${len}v2h-${len}z" } else { "M$along ${start}v${len}h2v-${len}z" })
+    }
+    d
+}
+
+// ── Tabs ─────────────────────────────────────────────────────────────────────
+
+/// The 33px tab row. Fill it with `tab`, then anything for its right side.
+pub fn tab_bar<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, aria_label: str, body: (mut web.View<Msg>) -> ()) {
+    v.div { v =>
+        v.class("bd-tabrow")
+        v.role("tablist")
+        v.aria_label(aria_label)
+        body(mut v)
+    }
+}
+
+/// `data-label` reserves the bold width, so selecting a tab moves nothing.
+pub fn tab<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, label: str, selected: bool, msg: Msg) {
+    v.button { v =>
+        // Keyed, so another set of tabs never slides this one along the row.
+        v.key("tab-$label")
+        v.type_attr("button")
+        v.class("bd-tab")
+        v.role("tab")
+        v.aria("selected", tf(selected))
+        v.data("label", label)
+        v.on_click(msg.clone())
+        v.span { v => v.text(label) }
+    }
+}
+
+// ── Photo plots ──────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum Channel { Rgb, Luma, Red, Green, Blue }
+
+priv fn channel_key(c: Channel) -> str {
+    match c { .Rgb => "", .Luma => "", .Red => "r", .Green => "g", .Blue => "b" }
+}
+
+/// The tallest bin, leaving out pure black and pure white so clipping does not flatten the rest.
+priv fn hist_peak(bins: [u32]) -> u32 {
+    let peak: u32 = 1u32
+    for i in 0..bins.len() {
+        if bins.len() > 2u64 && (i == 0u64 || i + 1u64 == bins.len()) { continue }
+        if bins[i] > peak { peak = bins[i] }
+    }
+    peak
+}
+
+/// A filled outline of `bins` in a 256 by 100 box, at most 128 points wide.
+priv fn hist_path(bins: [u32], peak: u32) -> str {
+    let n = bins.len()
+    if n < 2u64 { return "" }
+    let step = (n + 127u64) / 128u64
+    let scale = 96.0 / peak.to_f64()
+    let d: str = "M0 100"
+    let i: u64 = 0u64
+    while i < n {
+        let most: u32 = 0u32
+        for j in i..std.num.min(i + step, n) {
+            if bins[j] > most { most = bins[j] }
+        }
+        let x = i.to_f64() * 256.0 / (n - 1u64).to_f64()
+        let y = 100.0 - geom.min_f64(most.to_f64() * scale, 100.0)
+        d.push("L${geom.fmt_num(x, 1u32)} ${geom.fmt_num(y, 1u32)}")
+        i += step
+    }
+    d.push("L256 100Z")
+    d
+}
+
+priv fn hist_layer<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, key: str, bins: [u32], peak: u32) {
+    v.svg_path_with(hist_path(bins, peak)) { v => attr_if(mut v, "data-ch", key) }
+}
+
+@derive(Copy)
+pub struct HistOptions<Msg> {
+    pub clip_low: bool = false
+    pub clip_high: bool = false
+    /// Toggles that show clipped shadows and highlights on the canvas.
+    pub on_clip_low: Option<Msg> = .None
+    pub on_clip_high: Option<Msg> = .None
+}
+
+pub fn hist_options<Msg>() -> HistOptions<Msg> { HistOptions { clip_low: false } }
+
+/// The histogram, from per-channel bins (256 each from `pkg/photo`). `show` picks what is drawn.
+pub fn histogram_svg<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    show: Channel,
+    red: [u32],
+    green: [u32],
+    blue: [u32],
+    luma: [u32],
+    o: HistOptions<Msg> = hist_options(),
+) {
+    v.div { v =>
+        v.class("bd-histogram")
+        v.svg("0 0 256 100") { v =>
+            v.attr("preserveAspectRatio", "none")
+            v.role("img")
+            v.aria_label("Histogram")
+            match show {
+                .Rgb => {
+                    let peak = std.num.max(hist_peak(red), std.num.max(hist_peak(green), hist_peak(blue)))
+                    hist_layer(mut v, "r", red, peak)
+                    hist_layer(mut v, "g", green, peak)
+                    hist_layer(mut v, "b", blue, peak)
+                }
+                .Luma => hist_layer(mut v, "", luma, hist_peak(luma)),
+                .Red => hist_layer(mut v, "r", red, hist_peak(red)),
+                .Green => hist_layer(mut v, "g", green, hist_peak(green)),
+                .Blue => hist_layer(mut v, "b", blue, hist_peak(blue)),
+            }
+        }
+        if o.on_clip_low is .Some(m) { hist_clip(mut v, "shadow", "Show clipped shadows", o.clip_low, m.clone()) }
+        if o.on_clip_high is .Some(m) { hist_clip(mut v, "highlight", "Show clipped highlights", o.clip_high, m.clone()) }
+    }
+}
+
+priv fn hist_clip<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, at: str, label: str, on: bool, msg: Msg) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-histogram-clip")
+        v.data("at", at)
+        v.aria("pressed", tf(on))
+        v.aria_label(label)
+        v.data("tip", label)
+        v.on_click(msg.clone())
+    }
+}
+
+/// One curve: its channel and its points, 0 to 1 with y up, sorted by x.
+pub struct Curve {
+    pub channel: Channel
+    pub pts: Vec<geom.Pt>
+}
+
+priv fn curve_end_slope(h: f64, next_h: f64, d: f64, next_d: f64) -> f64 {
+    let m = ((2.0 * h + next_h) * d - h * next_d) / (h + next_h)
+    if m * d <= 0.0 { 0.0 } else if geom.abs_f64(m) > 3.0 * geom.abs_f64(d) { 3.0 * d } else { m }
+}
+
+/// Fritsch-Butland tangents, the same as `color.Curve`, which the photo engine renders with.
+priv fn curve_slopes(pts: [geom.Pt]) -> Vec<f64> {
+    let n = pts.len()
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    if n < 2u64 { return out }
+    let hs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let ds: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 1u64..n {
+        let h = geom.max_f64(pts[i].x - pts[i - 1u64].x, 0.0001)
+        hs.push(h)
+        ds.push((pts[i].y - pts[i - 1u64].y) / h)
+    }
+    if n == 2u64 {
+        out.push(ds[0u64])
+        out.push(ds[0u64])
+        return out
+    }
+    out.push(curve_end_slope(hs[0u64], hs[1u64], ds[0u64], ds[1u64]))
+    for i in 1u64..n - 1u64 {
+        let d0 = ds[i - 1u64]
+        let d1 = ds[i]
+        if d0 * d1 <= 0.0 {
+            out.push(0.0)
+        } else {
+            let a = 2.0 * hs[i] + hs[i - 1u64]
+            let b = hs[i] + 2.0 * hs[i - 1u64]
+            out.push((a + b) / (a / d0 + b / d1))
+        }
+    }
+    out.push(curve_end_slope(hs[n - 2u64], hs[n - 3u64], ds[n - 2u64], ds[n - 3u64]))
+    out
+}
+
+priv fn plot_xy(x: f64, y: f64) -> str {
+    "${geom.fmt_num(x * 255.0, 2u32)} ${geom.fmt_num(255.0 - y * 255.0, 2u32)}"
+}
+
+/// The curve as exact cubic Béziers in a 255 by 255 box, y down. It runs flat beyond its first and
+/// last points (flat-endpoint clamping). No points is the identity, one is a flat line.
+priv fn curve_path(pts: [geom.Pt]) -> str {
+    let n = pts.len()
+    if n == 0u64 { return "M0 255L255 0" }
+    let first = pts[0u64]
+    let last = pts[n - 1u64]
+    let d = "M${plot_xy(0.0, first.y)}"
+    if first.x > 0.0 { d.push("L${plot_xy(first.x, first.y)}") }
+    let m = curve_slopes(pts)
+    for i in 1u64..n {
+        let a = pts[i - 1u64]
+        let b = pts[i]
+        let third = (b.x - a.x) / 3.0
+        let c1 = plot_xy(a.x + third, a.y + m[i - 1u64] * third)
+        let c2 = plot_xy(b.x - third, b.y - m[i] * third)
+        d.push("C$c1 $c2 ${plot_xy(b.x, b.y)}")
+    }
+    if last.x < 1.0 { d.push("L${plot_xy(1.0, last.y)}") }
+    d
+}
+
+/// The Curves plot. `lines[active]` is drawn last, at full strength, with its points as buttons;
+/// the others show at half strength. `hist` is an optional luma histogram behind it.
+/// `on_plot` is a pointer press on the plot (add a point), `on_point` one on a point (drag it).
+pub fn curves_svg<Msg: std.Copy + std.Storable>(
+    mut v: web.View<Msg>,
+    lines: [Curve],
+    active: u32,
+    selected: u32,
+    hist: [u32],
+    on_plot: Msg,
+    on_point: (u32) -> Msg,
+) {
+    v.div { v =>
+        v.class("bd-curves")
+        v.role("group")
+        v.aria_label("Curve")
+        v.on_pointer_down(on_plot.clone())
+        v.svg("0 0 255 255") { v =>
+            v.attr("preserveAspectRatio", "none")
+            v.aria_hidden()
+            if hist.len() > 1u64 {
+                v.svg_g { v =>
+                    v.attr("transform", "scale(0.99609 2.55)")
+                    v.svg_path_with(hist_path(hist, hist_peak(hist))) { v => v.data("part", "hist") }
+                }
+            }
+            v.svg_path_with("M63.75 0V255M127.5 0V255M191.25 0V255M0 63.75H255M0 127.5H255M0 191.25H255") { v => v.data("part", "grid") }
+            v.svg_path_with("M0 255L255 0") { v => v.data("part", "base") }
+            for i in 0..lines.len() {
+                if i.to_u32() != active { curve_line(mut v, lines[i], true) }
+            }
+            if active.to_u64() < lines.len() { curve_line(mut v, lines[active.to_u64()], false) }
+        }
+        if active.to_u64() < lines.len() {
+            let at = active.to_u64()
+            for i in 0..lines[at].pts.len() {
+                let p = lines[at].pts[i]
+                let msg = on_point(i.to_u32())
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("bd-curve-point")
+                    v.aria("selected", tf(i.to_u32() == selected))
+                    v.aria_label("Point ${i + 1u64}, input ${geom.fmt_num(p.x * 255.0, 0u32)}, output ${geom.fmt_num(p.y * 255.0, 0u32)}")
+                    v.style_attr("--px:${css_num(p.x)};--py:${css_num(p.y)}")
+                    v.on_pointer_down(msg.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn curve_line<Msg: std.Copy + std.Storable>(mut v: web.View<Msg>, c: Curve, idle: bool) {
+    v.svg_path_with(curve_path(c.pts)) { v =>
+        v.data("part", "line")
+        attr_if(mut v, "data-ch", channel_key(c.channel))
+        if idle { v.data("idle", "true") }
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+test "number fields: labels, scrub, mixed and events" {
+    let v = web.View.new<KitMsg>()
+    num_field(mut v, "x", "120", "X position", label: "X", on_scrub: .Some(.Hit), on_change: .Some(.Pick(1u32)))
+    assert v.bindings.len() == 2u64
+    assert v.bindings[0u64].kind == web.EVENT_POINTER_DOWN && v.bindings[1u64].kind == web.EVENT_CHANGE
+    let html = v.render_html(.Static)
+    assert html.starts_with("<div class=\"bd-field\" data-field=\"x\"><span class=\"bd-field-label\" aria-hidden=\"true\">X</span><input class=\"bd-input\" inputmode=\"decimal\"")
+    assert html.contains("aria-label=\"X position\"") && html.contains("value=\"120\"")
+    let mixed = kit_html { v => num_field(mut v, "r", "45", "Rotation", icon: "angle", suffix: "°", mixed: true) }
+    let turned = kit_html { v => num_field(mut v, "r", "45", "Rotation", icon: "angle", unit: "°") }
+    assert turned.contains("value=\"45°\"") && !turned.contains("bd-field-suffix")
+    assert mixed.contains("data-mixed=\"true\"") && mixed.contains("value=\"Mixed\"") && !mixed.contains("bd-field-suffix")
+    assert mixed.contains("data-scrub=\"false\"")
+    let off = kit_html { v => num_field(mut v, "w", "10", "Width", label: "W", scrubbing: true, disabled: true, mode: "Hug") }
+    assert off.contains("data-scrubbing=\"true\"") && off.contains(" disabled") && off.contains(">Hug</button>")
+}
+
+test "sections: static, folded and empty" {
+    let open = kit_html { v =>
+        section(mut v, "Layout", { v => icon_btn(mut v, "fit", "Resize to fit", .Hit) }) { v =>
+            row_2_1(mut v, labeled: true) { v => cell(mut v, "Size") { v => v.text("a") } }
+            row_2(mut v) { v => v.text("b") }
+        }
+    }
+    assert open.starts_with("<section class=\"bd-section\"><header class=\"bd-section-head\"><h2 class=\"bd-section-title\">Layout</h2>")
+    assert open.contains("<div class=\"bd-row\" data-labeled=\"true\"><div class=\"bd-cell\"><span class=\"bd-label\">Size</span>a</div></div><div class=\"bd-row\">b</div>")
+    let shut = kit_html { v => section_fold(mut v, "Levels", false, .Hit, { _ => {} }) { v => v.text("body") } }
+    assert shut.contains("data-collapsed=\"true\"") && shut.contains("aria-expanded=\"false\"") && !shut.contains("body")
+    let empty = kit_html { v => section_empty(mut v, "Stroke", "Add stroke", .Hit) }
+    assert empty.contains("data-empty=\"true\"") && empty.contains("aria-label=\"Add stroke\"")
+}
+
+test "colour rows: hex, alpha, variable and named paints" {
+    let c = geom.Color.rgb_u32(0xe12631u32).with_alpha(0.5)
+    let html = kit_html { v => color_row(mut v, c, on_eye: .Some(.Hit), on_remove: .Some(.Hit), hidden: true) }
+    assert html.contains("data-cols=\"paint\"") && html.contains("value=\"E12631\"") && html.contains("value=\"50%\"")
+    assert html.contains("--c:rgba(225, 38, 49, 0.5") && html.contains("#i-eye-off") && html.contains("data-off=\"true\"")
+    let bound = kit_html { v => color_row(mut v, c, variable: "brand/red") }
+    assert bound.contains("class=\"bd-var\"") && !bound.contains("aria-label=\"Hex\"")
+    let named = kit_html { v => color_field(mut v, c, paint_name: "Linear", swatch_css: "linear-gradient(red, blue)") }
+    assert named.contains(">Linear</button>") && named.contains("--img:linear-gradient(red, blue)")
+}
+
+test "segments, groups and alignment send their index" {
+    let v = web.View.new<KitMsg>()
+    let items = [Item { label: "Free", icon: "flow-free" }, Item { label: "Vertical", icon: "flow-v" }]
+    seg_control(mut v, "Flow", items, 1u32, { i => .Pick(i) })
+    assert v.bindings.len() == 2u64 && v.bindings[1u64].msg == KitMsg.Pick(1u32)
+    let html = v.render_html(.Static)
+    assert html.contains("style=\"--n:2;--i:1\"") && html.contains("role=\"radio\" aria-checked=\"true\" aria-label=\"Vertical\"")
+    let none = kit_html { v => seg_control(mut v, "Flow", items, NONE, { i => .Pick(i) }) }
+    assert none.contains("data-none=\"true\"") && none.contains("--i:0") && !none.contains("aria-checked=\"true\"")
+    let bold = kit_html { v => btn_group(mut v, "Style", items, .Some(2u32), { i => .Pick(i) }) }
+    assert bold.contains("aria-pressed=\"false\" aria-label=\"Free\"") && bold.contains("aria-pressed=\"true\" aria-label=\"Vertical\"")
+    let nine = web.View.new<KitMsg>()
+    align9(mut nine, 4u32, .Vertical, { i => .Pick(i) })
+    assert nine.bindings.len() == 9u64
+    let box = nine.render_html(.Static)
+    assert box.contains("aria-checked=\"true\" aria-label=\"Middle center\"") && box.contains("M5 3h6v2h-6zM3 7h10v2h-10zM6 11h4v2h-4z")
+}
+
+test "arrow keys step through a set" {
+    assert arrow_step("ArrowRight\tArrowRight\t0\t0", 0u32, 3u32, 3u32) == Option<u32>.Some(1u32)
+    assert arrow_step("ArrowDown\tArrowDown\t0\t0", 4u32, 9u32, 3u32) == Option<u32>.Some(7u32)
+    assert arrow_step("ArrowUp\tArrowUp\t0\t0", 1u32, 9u32, 3u32) == Option<u32>.Some(1u32)
+    assert arrow_step("End\tEnd\t0\t0", NONE, 4u32, 1u32) == Option<u32>.Some(3u32)
+    assert arrow_step("a\tKeyA\t0\t0", 0u32, 4u32, 1u32) is .None
+}
+
+test "sliders fill from zero when the range crosses it" {
+    let two_way = kit_html { v => slider(mut v, "Contrast", 20.0, -100.0, 100.0) }
+    assert two_way.contains("style=\"--p:0.6;--o:0.5\"") && two_way.contains("min=\"-100\" max=\"100\" step=\"1\"")
+    let one_way = kit_html { v => slider(mut v, "Opacity", 25.0, 0.0, 100.0) }
+    assert one_way.contains("--p:0.25;--o:0\"")
+    let hue = kit_html { v => slider(mut v, "Hue", 400.0, 0.0, 360.0, track: "red", knob: "blue") }
+    assert hue.contains("data-kind=\"color\"") && hue.contains("--p:1;--o:0;--track:red;--c:blue")
+    let r = kit_html { v => slider_row(mut v, "Exposure", -0.5, -2.0, 2.0, .None, step: 0.01) }
+    assert r.contains("data-cols=\"slider\"") && r.contains("value=\"-0.5\"") && r.contains("aria-label=\"Exposure value\"")
+}
+
+test "checks, switches, selects and tabs" {
+    assert kit_html({ v => check(mut v, "Clip content", .Mixed, .Hit) }).contains("aria-checked=\"mixed\"")
+    assert kit_html({ v => switch_ctl(mut v, "Snap", true, .Hit) }).contains("role=\"switch\" aria-checked=\"true\" aria-label=\"Snap\"")
+    let sel = kit_html { v => select_btn(mut v, "Regular", "Weight", .Hit, expanded: true) }
+    assert sel.contains("aria-expanded=\"true\"") && sel.contains("<span>Regular</span>") && sel.contains("bd-icon bd-select-caret")
+    let safe = kit_html { v => select_btn(mut v, "Sample", "Font", .Hit, family: "'Inter', var(--bd-font-ui)") }
+    assert safe.contains("Inter") && safe.contains("var(--bd-font-ui)")
+    let bad = kit_html { v => select_btn(mut v, "Sample", "Font", .Hit, family: "Foo;position:fixed;background:url(x)") }
+    assert bad.contains("font-family:inherit") && !bad.contains("position:fixed")
+    let native = kit_html { v => native_select(mut v, "Format", ["PNG", "SVG"], 1u32, .Hit) }
+    assert native.contains("<div class=\"bd-select\"><select aria-label=\"Format\">") && native.contains("value=\"1\"")
+    let t = kit_html { v => tab_bar(mut v, "Inspector") { v => tab(mut v, "Design", true, .Hit) } }
+    assert t.contains("role=\"tablist\"") && t.contains("aria-selected=\"true\" data-label=\"Design\"><span>Design</span>")
+}
+
+test "histogram ignores the clipped ends" {
+    let bins: [u32; 4] = [900u32, 10u32, 20u32, 800u32]
+    assert hist_peak(bins) == 20u32
+    assert hist_path(bins, 20u32) == "M0 100L0 0L85.3 52L170.7 4L256 0L256 100Z"
+    let html = kit_html { v => histogram_svg(mut v, .Rgb, bins, bins, bins, bins, on_clip_low: .Some(.Hit)) }
+    assert html.contains("data-ch=\"r\"") && html.contains("data-ch=\"b\"") && html.contains("data-at=\"shadow\"")
+    let luma = kit_html { v => histogram_svg(mut v, .Luma, bins, bins, bins, bins) }
+    assert !luma.contains("data-ch")
+}
+
+test "curves are monotone, flat past the ends, and exact at the points" {
+    assert curve_path([]) == "M0 255L255 0"
+    assert curve_path([geom.Pt.new(0.0, 0.0), geom.Pt.new(1.0, 1.0)]) == "M0 255C85 170 170 85 255 0"
+    let inset = curve_path([geom.Pt.new(0.2, 0.0), geom.Pt.new(0.8, 1.0)])
+    assert inset.starts_with("M0 255L51 255C") && inset.ends_with("204 0L255 0")
+    let bump = [geom.Pt.new(0.0, 0.0), geom.Pt.new(0.5, 0.8), geom.Pt.new(1.0, 0.2)]
+    assert curve_slopes(bump)[1u64] == 0.0
+    let lines = [Curve { channel: .Rgb, pts: [geom.Pt.new(0.0, 0.0), geom.Pt.new(1.0, 1.0)] }, Curve { channel: .Red, pts: [] }]
+    let none: [u32; 0] = []
+    let html = kit_html { v => curves_svg(mut v, lines, 0u32, 1u32, none, .Hit, { i => .Pick(i) }) }
+    assert html.contains("data-ch=\"r\" data-idle=\"true\"") && html.contains("aria-selected=\"true\" aria-label=\"Point 2, input 255, output 255\"")
+}

@@ -1,0 +1,1013 @@
+/// Desktop-only native Blood bridge staged into `apps/editor/` by
+/// `scripts/build-desktop.{sh,ps1}`. Never compiled into `editor.wasm`.
+/// Gives `bleed_desktop` direct, zero-serialization access to `EditorRuntime`,
+/// `App`, `Msg`, `handle_msg`, `handle_key`, and outbound `web.HostCmd`s
+/// without constructing `web.View` or running `BWOP` DOM diffing.
+namespace editor
+
+@derive(Eq, Show)
+pub struct DesktopPageInfo {
+    pub id: geom.NodeId
+    pub name: str
+}
+
+pub struct DesktopSnapshot {
+    pub doc_name: str = "Untitled"
+    pub page_name: str = "Page 1"
+    pub page_id: geom.NodeId = geom.NodeId.none()
+    pub pages: Vec<DesktopPageInfo> = []
+    pub zoom_label: str = "100%"
+    pub zoom: f64 = 1.0
+    pub dark: bool = true
+    pub tool: Tool = .Move
+    pub mode: EditorMode = .Design
+    pub rail: RailTab = .File
+    pub screen: ScreenView = .Editor
+    pub show_rulers: bool = false
+    pub cursor_id: u32 = 0u32
+    pub ui_drag_kind: u32 = 0u32
+    pub selection_count: u64 = 0u64
+    pub node_count: u64 = 0u64
+    pub ready: bool = false
+    pub backend_tag: str = ""
+    pub shader_error: str = ""
+    pub chrome_dirty: bool = false
+    // What the native shell lays its docks out from.
+    pub ui_chrome: UiChrome = .Full
+    pub floating_panels: bool = false
+    pub left_w: f64 = 240.0
+    pub right_w: f64 = 240.0
+    /// A menu, popover or dialog is open, so presses outside it are not the canvas's. Comments sit on
+    /// the canvas and leave it live.
+    pub overlay_open: bool = false
+    /// The font picker or Font Studio is open.
+    pub fonts_open: bool = false
+    /// True while a What's new 3:1 motion graphic is visible and should advance.
+    pub whats_new_anim: bool = false
+    /// The stage the camera has now.
+    pub stage_x: f64 = 0.0
+    pub stage_y: f64 = 0.0
+    pub stage_w: f64 = 0.0
+    pub stage_h: f64 = 0.0
+    /// Workspace, Develop, IO, and display-color state (W3.11/W3.12).
+    pub ws: WorkspaceUi = WorkspaceUi {}
+    pub dev: DevelopUi = DevelopUi {}
+    pub io: IoUi = IoUi {}
+    pub view_color: ViewColorUi = ViewColorUi {}
+    pub photo_title: str = ""
+    pub hist_r: Vec<u32> = []
+    pub hist_g: Vec<u32> = []
+    pub hist_b: Vec<u32> = []
+    pub hist_l: Vec<u32> = []
+}
+
+/// Opens an `EditorRuntime` for the native desktop shell, marks `is_desktop = true`
+/// and `win_focused = true`, and runs startup `boot_reqs` without mounting `web.View`.
+pub fn desktop_open(init_json: str) -> u64 needs { BdHost } {
+    let handle = bw_open(init_json)
+    if handle == 0u64 { return 0u64 }
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u64 }
+    {
+        bx.host.state.is_desktop = true
+        bx.host.state.app.limits.is_desktop = true
+        bx.host.state.win_focused = true
+        desktop_patch_commands(mut bx.host.state.app)
+        let ph = std.mem.replace(mut bx.host.state.pending_hash, "")
+        let has_remote_frag = mn_has_room_or_share_hash(ph)
+        let reqs = std.mem.replace(mut bx.host.state.boot_reqs, [])
+        if has_remote_frag {
+            reqs.retain({ r => !(r is .LoadProject(_)) })
+        }
+        let _ = hi_emit_sto_read(mut bx.host.state, mut bx.host.cmds, codec.library_index_path(), HI_STO_LIBRARY, "", "")
+        let _ = hi_emit_sto_read(mut bx.host.state, mut bx.host.cmds, HI_FONT_FAVS_PATH, HI_STO_FONT_FAVS, "", "")
+        let _ = hi_emit_sto_read(mut bx.host.state, mut bx.host.cmds, HI_BROWSER_PAIR_PATH, HI_STO_BROWSER_PAIR, "", "")
+        let _ = hi_emit_sto_read(mut bx.host.state, mut bx.host.cmds, HI_WHATS_NEW_PATH, HI_STO_WHATS_NEW, "", "")
+        hi_emit_w4_prefs_reads(mut bx.host.state, mut bx.host.cmds)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        if !ph.is_empty() {
+            if crdt.has_share_fragment(ph) {
+                let _ = hi_open_share_hash(mut bx.host.state, ph, mut bx.host.cmds)
+            }
+            if crdt.parse_room_hash(ph) is .Some(link) {
+                hi_join_room_from_link(mut bx.host.state, link, mut bx.host.cmds)
+            } else if bx.host.state.room_ws_id == 0u32 {
+                bx.host.state.room_from_link = false
+            }
+            let _ = hi_open_link_hash(mut bx.host.state, ph, mut bx.host.cmds)
+        }
+        let dirty = false
+        mn_drain_queued(mut bx.host, mut dirty)
+        hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
+        mn_prepare_chrome(mut bx.host.state.app)
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    handle
+}
+
+pub fn desktop_close(handle: u64) {
+    let _ = bw_close(handle)
+}
+
+/// Borrows `EditorRuntime` mutably in place for zero-serialization native UI views.
+pub fn desktop_with_rt<R>(handle: u64, f: |mut EditorRuntime| -> R from { f }) -> Option<R> {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return .None }
+    let out = f(mut bx.host.state)
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    .Some(move out)
+}
+
+/// Dispatches a `Msg` directly into `handle_msg`, flushing side requests and queued messages.
+pub fn desktop_dispatch(handle: u64, msg: Msg) -> bool needs { BdHost } {
+    desktop_dispatch_text(handle, msg, 0u8, "")
+}
+
+/// Dispatches a `Msg` carrying an event payload string (e.g. text input / change).
+pub fn desktop_dispatch_text(handle: u64, msg: Msg, kind: u8, text: str) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let ev = web.Event.text(kind, text)
+        let reqs: Vec<SideReq> = []
+        let d = handle_msg(mut bx.host.state.app, mut bx.host.state.ts, msg, ev, mut bx.host.cmds, mut reqs)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        let grant_sample = bx.host.state.app.is_pristine_sample
+        hi_register_doc_assets(mut bx.host.state, grant_sample)
+        mn_drain_queued(mut bx.host, mut d)
+        if d || bx.host.state.app.chrome_dirty {
+            mn_prepare_chrome(mut bx.host.state.app)
+            true
+        } else {
+            false
+        }
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+/// Forwards a tab-delimited key event (`key\tcode\tmods\trepeat\teditable\tcomposing`).
+pub fn desktop_key(handle: u64, is_up: bool, payload: str) -> bool needs { BdHost } {
+    // On the web the menu row in use has the browser's focus, which presses it on Return and Space.
+    if !is_up && (payload.starts_with("Enter\t") || payload.starts_with(" \t")) && desktop_menu_row(handle) is .Some((msg, sub)) {
+        return if sub == 0u32 { desktop_dispatch_text(handle, msg, web.EVENT_CLICK, "") } else { desktop_key(handle, false, "ArrowRight\tArrowRight\t0\t0\t0\t0") }
+    }
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let reqs: Vec<SideReq> = []
+        let d = handle_key(mut bx.host.state.app, mut bx.host.state.ts, is_up, payload, mut bx.host.cmds, mut reqs)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        mn_drain_queued(mut bx.host, mut d)
+        d || bx.host.state.app.chrome_dirty
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+/// Syncs modifier-key state (notably `alt_held` for Alt-split drags) from a `scene.MOD_*` mask.
+pub fn desktop_sync_mods(handle: u64, mods: u32) -> bool {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let flipped = ks_sync_mods(mut bx.host.state.app, mods)
+    if flipped {
+        bx.host.state.app.overlay_dirty = true
+        bx.host.state.app.chrome_dirty = true
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    flipped
+}
+
+pub fn desktop_blur(handle: u64) -> bool {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    bx.host.state.win_focused = false
+    let ch = bx.host.state.app.space_pan || bx.host.state.app.alt_held || bx.host.state.app.drop_hover || bx.host.state.app.tooltip.open
+    bx.host.state.app.space_pan = false
+    bx.host.state.app.alt_held = false
+    bx.host.state.app.drop_hover = false
+    bx.host.state.app.tooltip.open = false
+    bx.host.state.app.measures.clear()
+    bx.host.state.app.cursor_id = tl_cursor_for_tool(bx.host.state.app.tool, false)
+    if ch {
+        bx.host.state.app.overlay_dirty = true
+        bx.host.state.app.chrome_dirty = true
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    ch
+}
+
+pub fn desktop_focus(handle: u64) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    bx.host.state.win_focused = true
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+/// Copy and cut use the editor's committed selection, including backward selections.
+pub fn desktop_text_edit_selected(handle: u64) -> str {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return "" }
+    let text = te_selected_text(bx.host.state.app)
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    text
+}
+
+pub fn desktop_fonts_ready(handle: u64) needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    {
+        mn_on_fonts_ready(mut bx.host.state, mut bx.host.cmds)
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_tick(handle: u64) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let d = hi_housekeep(mut bx.host.state, now, mut bx.host.cmds)
+        hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
+        // Keep the live agent TTL countdown ticking in the Agents rail while idle.
+        let ttl_live = if bx.host.state.app.rail is .Agents {
+            let any = false
+            for i in 0u64..bx.host.state.app.agent_sessions.len() {
+                let st = bx.host.state.app.agent_sessions[i].state
+                if st != "expired" && st != "revoked" { any = true; break }
+            }
+            any
+        } else { false }
+        d || ttl_live
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+pub fn desktop_host_ext(handle: u64, json: str) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let d = handle_host_ext(mut bx.host.state, json, mut bx.host.cmds)
+        mn_drain_queued(mut bx.host, mut d)
+        d
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+pub fn desktop_host_bin(handle: u64, data: [u8]) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let d = handle_host_bin(mut bx.host.state, data, mut bx.host.cmds)
+        mn_drain_queued(mut bx.host, mut d)
+        d
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+/// Drains outbound host commands (`CMD_EXT`, `CMD_EXT_BIN`, clipboard, title, etc.)
+/// directly without `BWOP` serialization.
+pub fn desktop_drain_cmds(handle: u64) -> Vec<web.HostCmd> {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return [] }
+    let out = std.mem.replace(mut bx.host.cmds.host, [])
+    bx.host.cmds.prevent_def = false
+    bx.host.cmds.stop_prop = false
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    out
+}
+
+/// Loads a built-in sample (`showcase`, `shaders`, `photo`, `teslanav`, `empty`,
+/// or `showcase:<page>`).
+pub fn desktop_load_sample(handle: u64, name: str) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let lo = ascii_lower(name.trim())
+    let spec = if lo == "shaders" || lo == "shader" || lo == "shaders-and-vectors" {
+        "showcase:Shaders"
+    } else if lo == "components" {
+        "showcase:Components"
+    } else {
+        name.clone()
+    }
+    {
+        let reqs: Vec<SideReq> = []
+        bx.host.state.app.screen = .Editor
+        load_sample_by_name(mut bx.host.state.app, spec, mut reqs)
+        hi_sync_doc_gen(mut bx.host.state, true, mut bx.host.cmds)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        hi_register_doc_assets(mut bx.host.state, true)
+        up_fit_page(mut bx.host.state.app, false)
+        if bx.host.state.app.cam.maybe_reanchor() {
+            bx.host.state.app.scene_dirty = true
+        }
+        bx.host.state.app.scene_dirty = true
+        bx.host.state.app.overlay_dirty = true
+        bx.host.state.app.chrome_dirty = true
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    true
+}
+
+/// True when `data` is a 16-bit PNG, CMYK/YCCK JPEG, or UltraHDR JPEG that should decode via the codec worker.
+pub fn desktop_needs_worker_raster(data: [u8]) -> bool {
+    hi_w4_sniff_raster_hint(data) != 0u8
+}
+
+/// Opens a `.bleed`, raster image, SVG, or other supported file through the shared intake path.
+pub fn desktop_open_file_bytes(handle: u64, name: str, mime: str, data: [u8]) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let ok = {
+        let prev_gen = bx.host.state.app.doc_gen
+        let reqs: Vec<SideReq> = []
+        let r = hi_ingest_dropped_file(mut bx.host.state, name, mime, data, 0.0, 0.0, mut reqs, mut bx.host.cmds, true)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        if bx.host.state.app.doc_gen != prev_gen {
+            up_sync_stage_from_chrome(mut bx.host.state.app, false)
+            hi_register_doc_assets(mut bx.host.state, false)
+            up_fit_page(mut bx.host.state.app, false)
+            bx.host.state.app.scene_dirty = true
+            bx.host.state.app.overlay_dirty = true
+        }
+        bx.host.state.app.chrome_dirty = true
+        r
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    ok
+}
+
+pub fn desktop_set_theme(handle: u64, dark: bool) needs { BdHost } {
+    let _ = desktop_dispatch(handle, .SetTheme(dark))
+}
+
+pub fn desktop_set_time_sec(handle: u64, t: f32) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    bx.host.state.app.time_sec = t
+    bx.host.state.app.scene_dirty = true
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_fit_page(handle: u64) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    let pb = bx.host.state.app.d.page_bounds(bx.host.state.app.page_id)
+    if pb.is_valid() && !pb.is_empty() {
+        up_fit_rect(mut bx.host.state.app, pb, false)
+    }
+    if bx.host.state.app.cam.maybe_reanchor() {
+        bx.host.state.app.scene_dirty = true
+    }
+    bx.host.state.app.overlay_dirty = true
+    bx.host.state.app.chrome_dirty = true
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_on_shader_error(handle: u64, pipe_id: u32, msg: str) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    bx.host.state.gpu.on_shader_error(pipe_id, msg)
+    if pipe_id >= render.PIPE_CUSTOM_BASE {
+        let src_code = bx.host.state.gpu.custom_shader_code(pipe_id)
+        let adj_src = if !src_code.is_empty() { src_code } else { bx.host.state.app.shader_code_draft.clone() }
+        bx.host.state.app.shader_error = hi_adjust_shader_err(msg, adj_src)
+        bx.host.state.app.chrome_dirty = true
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_on_pipeline_ready(handle: u64, pipe_id: u32) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    bx.host.state.gpu.on_pipeline_ready(pipe_id)
+    if pipe_id >= render.PIPE_CUSTOM_BASE {
+        hi_clear_shader_prev(mut bx.host.state.app)
+        if !bx.host.state.app.shader_error.is_empty() {
+            bx.host.state.app.shader_error = ""
+            bx.host.state.app.chrome_dirty = true
+        }
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_on_read_pixel(handle: u64, _req_id: u32, r: u8, g: u8, b: u8, a: u8) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    let c = geom.Color.from_u8(r, g, b, a)
+    bx.host.state.app.eyedrop_color = c
+    up_apply_eyedrop_color(mut bx.host.state.app, c)
+    bx.host.state.app.scene_dirty = true
+    bx.host.state.app.chrome_dirty = true
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_snapshot(handle: u64) -> DesktopSnapshot {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return DesktopSnapshot {} }
+    let pages: Vec<DesktopPageInfo> = []
+    let page_name = "Page 1"
+    let cur_pid = bx.host.state.app.page_id
+    for i in 0u64..bx.host.state.app.d.pages.len() {
+        let pid = bx.host.state.app.d.pages[i]
+        let nm = if bx.host.state.app.d.idx_of(pid) is .Some(pi) {
+            bx.host.state.app.d.nodes[pi].name.clone()
+        } else {
+            "Page ${i + 1u64}"
+        }
+        if pid == cur_pid { page_name = nm.clone() }
+        pages.push(DesktopPageInfo { id: pid, name: move nm })
+    }
+    let snap = DesktopSnapshot {
+        doc_name: bx.host.state.app.d.name.clone(),
+        page_name,
+        page_id: cur_pid,
+        pages: move pages,
+        zoom_label: bx.host.state.app.zoom_pct_label(),
+        zoom: bx.host.state.app.cam.zoom,
+        dark: bx.host.state.app.dark,
+        tool: bx.host.state.app.tool,
+        mode: bx.host.state.app.mode,
+        rail: bx.host.state.app.rail,
+        screen: bx.host.state.app.screen,
+        show_rulers: bx.host.state.app.show_rulers,
+        cursor_id: bx.host.state.app.cursor_id,
+        ui_drag_kind: bx.host.state.app.ui_drag.kind,
+        selection_count: bx.host.state.app.selection.len(),
+        node_count: bx.host.state.app.d.nodes.len(),
+        ready: bx.host.state.app.ready,
+        backend_tag: bx.host.state.app.backend_tag.clone(),
+        shader_error: bx.host.state.app.shader_error.clone(),
+        chrome_dirty: bx.host.state.app.chrome_dirty,
+        ui_chrome: bx.host.state.app.ui_chrome,
+        floating_panels: bx.host.state.app.floating_panels,
+        left_w: bx.host.state.app.left_w,
+        right_w: bx.host.state.app.right_w,
+        overlay_open: !(bx.host.state.app.menu is .None) || !(bx.host.state.app.popover is .None | .CommentNew | .CommentThread(_)) || !(bx.host.state.app.modal is .None) || (bx.host.state.app.agent_prompt is .Some(_)) || (bx.host.state.app.ws.flyout_surface is .Some(_)) || (bx.host.state.app.ws.menu_bar_open >= 2u32) || bx.host.state.app.io.place_open || bx.host.state.app.io.export_open || photo_modal_open(bx.host.state.app) || color_dialog_open(bx.host.state.app) || vector_dialog_open(bx.host.state.app) || prepress_dialog_open(bx.host.state.app),
+        fonts_open: (bx.host.state.app.popover is .FontPicker) || bx.host.state.app.font_studio_open,
+        whats_new_anim: bx.host.state.app.whats_new_open && !bx.host.state.app.reduced_motion && !bx.host.state.app.qa_mode && bx.host.state.app.whats_new_idx < whats_new_count() && bx.host.state.app.ui_drag.kind == 0u32 && ((bx.host.state.app.screen is .Editor && (bx.host.state.app.ui_chrome is .Full || (bx.host.state.app.ui_chrome is .Minimized && bx.host.state.app.whats_new_expanded))) || bx.host.state.app.screen is .Home),
+        stage_x: bx.host.state.app.cam.stage_x,
+        stage_y: bx.host.state.app.cam.stage_y,
+        stage_w: bx.host.state.app.cam.stage_w,
+        stage_h: bx.host.state.app.cam.stage_h,
+        ws: bx.host.state.app.ws.clone(),
+        dev: bx.host.state.app.dev.clone(),
+        io: bx.host.state.app.io.clone(),
+        view_color: bx.host.state.app.view_color.clone(),
+        photo_title: match bx.host.state.app.dev.target {
+            .Some(.Layer { id, .. }) => match bx.host.state.app.d.idx_of(id) {
+                .Some(ni) => bx.host.state.app.d.nodes[ni].name.clone(),
+                .None => "",
+            },
+            .Some(.Photo { .. }) => if !bx.host.state.app.dev.raw_title.is_empty() {
+                bx.host.state.app.dev.raw_title.clone()
+            } else if !bx.host.state.app.d.name.is_empty() {
+                bx.host.state.app.d.name.clone()
+            } else {
+                "Develop"
+            },
+            .None => "",
+        },
+        hist_r: bx.host.state.app.hist_r.clone(),
+        hist_g: bx.host.state.app.hist_g.clone(),
+        hist_b: bx.host.state.app.hist_b.clone(),
+        hist_l: bx.host.state.app.hist_l.clone(),
+    }
+    bx.host.state.app.chrome_dirty = false
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    snap
+}
+
+// ---- Native panels: drags, the layers tree and view helpers ------------------
+
+/// Moves or ends the drag that StartScrub, StartResizePanel and the plot messages begin.
+pub fn desktop_ui_drag(handle: u64, x: f64, y: f64, dx: f64, dy: f64, mods: u32, ended: bool) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let reqs: Vec<SideReq> = []
+        let d = handle_ui_drag(mut bx.host.state.app, x, y, dx, dy, mods, ended, mut reqs)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        if d { mn_prepare_chrome(mut bx.host.state.app) }
+        d
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+/// The layer drawn at a height inside the layers tree, counted from the top of its viewport.
+pub fn desktop_layer_at(handle: u64, y: f64) -> Option<geom.NodeId> {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return .None }
+    let row = (geom.max_f64(y + bx.host.state.app.layers_scroll_top, 0.0) / 32.0).to_u64()
+    let hit: Option<geom.NodeId> = if row < bx.host.state.app.flat_layers.len() { .Some(bx.host.state.app.flat_layers[row].id) } else { .None }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    hit
+}
+
+/// Scrolls the layers tree, whose viewport is view_h tall, and keeps it inside its content.
+pub fn desktop_scroll_layers(handle: u64, dy: f64, view_h: f64) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    let most = geom.max_f64(0.0, bx.host.state.app.flat_layers.len().to_f64() * 32.0 + 22.0 - view_h)
+    bx.host.state.app.layers_scroll_top = geom.clamp_f64(bx.host.state.app.layers_scroll_top + dy, 0.0, most)
+    bx.host.state.app.layers_view_h = view_h
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+/// Selects the first layer on the page with this name.
+pub fn desktop_select_named(handle: u64, name: str) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let hit = geom.NodeId.none()
+    for i in 0u64..bx.host.state.app.d.nodes.len() {
+        let id = bx.host.state.app.d.nodes[i].id
+        if !bx.host.state.app.d.nodes[i].deleted && bx.host.state.app.d.nodes[i].name == name && bx.host.state.app.d.is_ancestor(bx.host.state.app.page_id, id) {
+            hit = id
+            break
+        }
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    hit.is_some() && desktop_dispatch(handle, .SelectLayer(hit))
+}
+
+/// One line about the first selected layer, for scripted captures.
+pub fn desktop_describe_selection(handle: u64) -> str {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return "" }
+    let out = match bx.host.state.app.first_selected() {
+        .Some(i) => "selected=\"${bx.host.state.app.d.nodes[i].name}\" x=${bx.host.state.app.d.nodes[i].x} y=${bx.host.state.app.d.nodes[i].y} w=${bx.host.state.app.d.nodes[i].w} h=${bx.host.state.app.d.nodes[i].h} opacity=${bx.host.state.app.d.nodes[i].opacity}",
+        .None => "selected=none",
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    out
+}
+
+/// The flyout a tool belongs to in a mode, or none for a tool without one.
+pub fn desktop_tool_slot(mode: EditorMode, t: Tool) -> Option<u32> {
+    let (from, to) = if mode is .Draw { (12u32, 17u32) } else { (0u32, 12u32) }
+    for slot in from..to {
+        if tool_flyout_tools(slot).contains(t) { return .Some(slot) }
+    }
+    if tool_flyout_tools(2u32).contains(t) { .Some(2u32) } else { .None }
+}
+
+// The web views' own rules, so the native ones never restate them.
+
+pub fn desktop_ready_frames(a: App) -> (u32, u32) { vs_ready_frames(a) }
+pub fn desktop_all_shapes(a: App) -> bool { vs_all_shapes(a) }
+pub fn desktop_image_picked(a: App) -> bool { vs_image_picked(a) }
+pub fn desktop_peer_name(a: App, id: u64) -> str { vs_peer_name(a, id) }
+pub fn desktop_unit_inside(f: NumField, unit: str) -> bool { vs_unit_inside(f, unit) }
+pub fn desktop_brush_of(s: doc.Stroke) -> u32 { vr_brush_of(s) }
+pub fn desktop_choices(k: doc.AdjustKind, param: u32) -> Vec<str> { vr_choices(k, param) }
+pub fn desktop_flag(k: doc.AdjustKind, param: u32) -> str { vr_flag(k, param) }
+pub fn desktop_idle(j: doc.Adjustment, param: u32) -> bool { vr_idle(j, param) }
+pub fn desktop_axis_value(axes: str, tag: str) -> Option<f64> { vr_axis_value(axes, tag) }
+pub fn desktop_axis_range(tag: str) -> (str, f64, f64, f64) { vr_axis_range(tag) }
+pub fn desktop_target_name(a: App, it: doc.Interaction) -> str { vr_target_name(a, it) }
+pub fn desktop_first_variant(a: App, set: u64) -> geom.NodeId { vr_first_variant(a, set) }
+pub fn desktop_lut_name(a: App, j: doc.Adjustment) -> str { vo_lut_name(a, j) }
+pub fn desktop_active_fill(a: App) -> u64 { up_active_fill_idx(a) }
+pub fn desktop_json_num(s: str, key: str) -> Option<u64> { vl_json_num(s, key) }
+
+/// A stretch of code in one color: "key", "name", "str", "num", "com", "punc", or "" for plain.
+@derive(Eq, Show)
+pub struct DesktopCodeRun {
+    pub kind: str
+    pub text: str
+}
+
+/// The Code panel's snippet, colored by the web view's own rules and read back from its markup.
+pub fn desktop_code_runs(code: str, lang: CodeLang) -> Vec<DesktopCodeRun> {
+    let scratch = web.View.new<Msg>()
+    vr_code_text(mut scratch, code, lang)
+    let html = scratch.render_html(.Static)
+    let out: Vec<DesktopCodeRun> = []
+    let kind = ""
+    let i: u64 = 0u64
+    while i < html.len() {
+        let next = html[i..html.len()].find("<") ?? (html.len() - i)
+        if next > 0u64 {
+            out.push(DesktopCodeRun { kind: kind.clone(), text: desktop_unescape(html[i..i + next].clone()) })
+            i += next
+            continue
+        }
+        let close = html[i..html.len()].find(">") ?? break
+        let tag = html[i..i + close]
+        let at = tag.find("data-t=\"") ?? tag.len()
+        kind = if at + 8u64 <= tag.len() {
+            let from = at + 8u64
+            let to = tag[from..tag.len()].find("\"") ?? 0u64
+            tag[from..from + to].clone()
+        } else { "" }
+        i += close + 1u64
+    }
+    out
+}
+
+priv fn desktop_unescape(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+// ---- Overlays, screens and fonts ---------------------------------------------
+
+/// What the arrow keys are on in the open menu: its message, or the submenu it opens.
+priv fn desktop_menu_row(handle: u64) -> Option<(Msg, u32)> {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return .None }
+    let out: Option<(Msg, u32)> = .None
+    if !(bx.host.state.app.menu is .None) && bx.host.state.app.menu_at >= 0i32 {
+        let m = if bx.host.state.app.menu_in_sub { vo_submenu(bx.host.state.app, bx.host.state.app.menu_sub) } else { vo_menu_for(bx.host.state.app) }
+        let at = bx.host.state.app.menu_at.to_u64()
+        if at < m.items.len() && m.items[at].row is .Item && !m.items[at].disabled { out = .Some((m.items[at].msg, m.items[at].sub)) }
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum DesktopRowKind { Item, Sep, Head, Col }
+
+pub struct DesktopMenuRow {
+    pub kind: DesktopRowKind = .Item
+    pub label: str = ""
+    pub msg: Msg = .Noop
+    pub icon: str = ""
+    pub keys: str = ""
+    pub mark: Option<bool> = .None
+    pub danger: bool = false
+    pub disabled: bool = false
+    /// The submenu it opens, or 0.
+    pub sub: u32 = 0u32
+    /// The color style whose swatch takes the icon's place.
+    pub style: geom.NodeId = geom.NodeId.none()
+    /// The arrow keys are on it, or its submenu is open.
+    pub hot: bool = false
+}
+
+/// An open menu as rows, already placed in the window.
+pub struct DesktopMenu {
+    pub title: str
+    pub rows: Vec<DesktopMenuRow>
+    /// The width of each column of a wide menu. Empty for one column.
+    pub cols: Vec<f64> = []
+    pub has_filter: bool = false
+    pub query: str = ""
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// Native desktop wording for file-saving actions that say "Download" on the web.
+pub fn desktop_label(label: str) -> str {
+    match label {
+        "Download as .bleed" => "Save as .bleed…",
+        "Download as .psd" => "Export as .psd…",
+        "Download as JSON" => "Export as JSON…",
+        _ => label.clone(),
+    }
+}
+
+priv fn desktop_patch_commands(mut a: App) {
+    a.commands.retain({ c => !(c.msg is .SetScreen(s) && s is .DesignSystem) })
+    for i in 0u64..a.commands.len() {
+        a.commands[i].id = i.to_u32()
+        let lbl = desktop_label(a.commands[i].label)
+        if lbl != a.commands[i].label {
+            a.commands[i].keywords = "${a.commands[i].keywords} download"
+            a.commands[i].label = lbl
+        }
+    }
+    if !a.quick_results.is_empty() { a.quick_results = quick_results(a) }
+}
+
+/// A menu never ends on a line, uses native save/export labels, and has no row for a screen that only the web has.
+priv fn desktop_menu_trim(mut m: VoMenu) {
+    let i = m.items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if m.items[i].msg is .SetScreen(s) && s is .DesignSystem {
+            let _ = m.items.remove(i) ?? VoItem {}
+        } else if m.items[i].row is .Item {
+            m.items[i].label = desktop_label(m.items[i].label)
+        }
+    }
+    while !m.items.is_empty() && m.items[m.items.len() - 1u64].row is .Sep { m.items.truncate(m.items.len() - 1u64) }
+}
+
+/// The size the web view gives a menu, read off where it would go as a submenu.
+priv fn desktop_menu_size(a: App, m: VoMenu) -> (f64, f64) {
+    let r = vo_sub_place(a, m, m)
+    (r.w, r.h)
+}
+
+priv fn desktop_menu_of(a: App, m: VoMenu, x: f64, y: f64, w: f64, h: f64, in_sub: bool) -> DesktopMenu {
+    let rows: Vec<DesktopMenuRow> = []
+    let cols: Vec<f64> = []
+    let part = vo_menu_new("")
+    let wide = false
+    for i in 0u64..m.items.len() { if m.items[i].row is .Col { wide = true } }
+    for i in 0u64..m.items.len() {
+        let it = m.items[i]
+        let kind: DesktopRowKind = match it.row { .Item => .Item, .Sep => .Sep, .Head => .Head, .Col => .Col }
+        let style = geom.NodeId.none()
+        if !it.swatch.is_empty() && it.msg is .ApplySharedStyle(id) { style = id }
+        rows.push(DesktopMenuRow {
+            kind, label: it.label.clone(), msg: it.msg, icon: it.icon.clone(), keys: it.keys.clone(), mark: it.mark,
+            danger: it.danger, disabled: it.disabled, sub: it.sub, style,
+            hot: (it.sub != 0u32 && it.sub == a.menu_sub) || (a.menu_in_sub == in_sub && a.menu_at == i.to_i32()),
+        })
+        if wide {
+            part.items.push(VoItem { row: it.row, label: it.label.clone(), keys: it.keys.clone(), icon: it.icon.clone(), sub: it.sub, mark: it.mark })
+            if it.row is .Col || i + 1u64 == m.items.len() {
+                if !(it.row is .Col) { part.items.push(VoItem { row: .Col }) }
+                // The width of this column, then the gap and 144 for the empty one after it.
+                cols.push(desktop_menu_size(a, part).0 - 152.0)
+                part = vo_menu_new("")
+            }
+        }
+    }
+    DesktopMenu { title: m.title.clone(), rows: move rows, cols: move cols, has_filter: m.has_filter, query: m.query.clone(), x, y, w, h }
+}
+
+/// The open menu and, after it, its open submenu.
+pub fn desktop_menus(a: App) -> Vec<DesktopMenu> {
+    let out: Vec<DesktopMenu> = []
+    let m = vo_menu_for(a)
+    if a.menu is .None || (m.items.is_empty() && !m.has_filter) { return out }
+    desktop_menu_trim(mut m)
+    let (w, h) = desktop_menu_size(a, m)
+    let (x, y) = vo_menu_place(a, w, h)
+    out.push(desktop_menu_of(a, m, x, y, w, h, false))
+    let subs = false
+    for i in 0u64..m.items.len() { if m.items[i].sub != 0u32 { subs = true } }
+    if !subs || a.menu_sub == 0u32 { return out }
+    let s = vo_submenu(a, a.menu_sub)
+    desktop_menu_trim(mut s)
+    let at = vo_sub_place(a, m, s)
+    out.push(desktop_menu_of(a, s, at.x, at.y, at.w, at.h, true))
+    out
+}
+
+/// Where a w by h popover goes, and how tall it may get.
+pub fn desktop_pop_place(a: App, w: f64, h: f64) -> (f64, f64, f64) {
+    let p = vo_place(a, w, h)
+    (p.x, p.y, p.max_h)
+}
+
+/// Where a comment's bubbles go around its pin. See `VoTalkPlace`.
+pub struct DesktopTalkPlace {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub left: bool
+    pub fit: str
+    pub list_h: f64
+    pub text_h: f64
+}
+
+pub fn desktop_comment_place(a: App, wx: f64, wy: f64, held: bool, first_h: f64, rest_h: f64) -> DesktopTalkPlace {
+    let at = vo_comment_place(a, wx, wy, held, first_h, rest_h)
+    DesktopTalkPlace { x: at.x, y: at.y, w: at.w, left: at.left, fit: at.fit, list_h: at.list_h, text_h: at.text_h }
+}
+
+/// Reply `i` carries on from the message before it, so it shows no name of its own.
+pub fn desktop_same_run(c: doc.Comment, i: u64) -> bool {
+    if i >= c.replies.len() { return false }
+    if i == 0u64 { return vo_same_run(c.author, c.is_agent, c.created_ms, c.replies[0u64]) }
+    let was = c.replies[i - 1u64]
+    vo_same_run(was.author, was.is_agent, was.created_ms, c.replies[i])
+}
+
+pub fn desktop_plural(n: u64, one: str, many: str) -> str { vo_plural(n, one, many) }
+pub fn desktop_group_digits(n: u64) -> str { vo_group_digits(n) }
+pub fn desktop_ago(now_ms: u64, then_ms: u64) -> str { vo_ago(now_ms, then_ms) }
+pub fn desktop_ago_short(now_ms: u64, then_ms: u64) -> str { vo_ago_short(now_ms, then_ms) }
+pub fn desktop_target_paint(a: App) -> Option<doc.Paint> { vo_target_paint(a) }
+pub fn desktop_target_title(t: PaintTarget) -> str { vo_target_title(t) }
+pub fn desktop_page_bg(a: App) -> geom.Color { vo_page_bg(a) }
+pub fn desktop_doc_colors(a: App, limit: u64) -> Vec<geom.Color> { vo_doc_colors(a, limit) }
+pub fn desktop_color_vars(a: App) -> Vec<u64> { vo_color_var_rows(a) }
+pub fn desktop_bound_var(a: App, p: Option<doc.Paint>) -> geom.NodeId { vo_bound_var(a, p) }
+pub fn desktop_asset_url(a: App, hash: str) -> str { vo_asset_url(a, hash) }
+pub fn desktop_shader_name(a: App, p: doc.Paint) -> str { vo_shader_name(a, p) }
+pub fn desktop_error_line(text: str) -> u64 { vo_error_line(text) }
+pub fn desktop_cap_at(c: doc.StrokeCap) -> u32 { vo_cap_at(c) }
+pub fn desktop_range_at(p: photo.ColorRangePreset) -> u32 { vo_range_at(p) }
+pub fn desktop_photo_at(a: App) -> Option<u64> { vo_photo_at(a) }
+pub fn desktop_photo_target(a: App) -> geom.NodeId { po_target_node(a) }
+pub fn desktop_photo_ready(a: App) -> bool { po_node_surface(a, po_target_node(a)) is .Some(_) }
+pub fn desktop_adjust_at(a: App, ni: u64, k: doc.AdjustKind) -> Option<u64> { vo_adjust_at(a, ni, k) }
+pub fn desktop_same_stops(x: [doc.GradStop], y: [doc.GradStop]) -> bool { vo_same_stops(x, y) }
+pub fn desktop_replacements(a: App, first: str) -> Vec<str> { vo_replacements(a, first) }
+pub fn desktop_scale_text(s: doc.ExportSetting) -> str { vo_scale_text(s) }
+pub fn desktop_export_at(f: doc.ExportFormat) -> u32 { vo_export_at(f) }
+pub fn desktop_export_rows(a: App, ni: Option<u64>) -> Vec<doc.ExportSetting> { up_export_modal_rows(a, ni) }
+pub fn desktop_export_dims_text(a: App, ni: u64, s: doc.ExportSetting) -> str { up_export_dims_text(a, ni, s) }
+pub fn desktop_export_orig_state(a: App, ni: u64, s: doc.ExportSetting) -> Option<(u32, bool)> { up_export_orig_state(a, ni, s) }
+pub fn desktop_hex(raw: str) -> str { vk_hex(raw) }
+pub fn desktop_var_count(a: App, collection: geom.NodeId) -> u64 { vk_var_count(a, collection) }
+pub fn desktop_since(now_ms: u64, then_ms: u64) -> str { vk_home_since(now_ms, then_ms) }
+pub fn desktop_home_thumb(a: App, id: str) -> str { vk_home_thumb(a, id) }
+pub fn desktop_frame_place(a: App) -> (u64, u64) { vk_frame_place(a) }
+
+/// Every shortcut that the search leaves: its group, its name and its keys.
+pub fn desktop_shortcuts(a: App) -> Vec<(str, str, str)> {
+    let rows = vo_key_rows(a)
+    let out: Vec<(str, str, str)> = []
+    for i in 0u64..rows.len() { out.push((rows[i].group.clone(), rows[i].label.clone(), rows[i].keys.clone())) }
+    out
+}
+
+/// A starter file on the library screen. sample is what OpenSample takes.
+pub struct DesktopStarter {
+    pub slug: str
+    pub sample: u32
+    pub name: str
+    pub about: str
+}
+
+pub fn desktop_starters() -> Vec<DesktopStarter> {
+    let all = vk_home_starters()
+    let out: Vec<DesktopStarter> = []
+    for i in 0u64..all.len() { out.push(DesktopStarter { slug: all[i].slug.clone(), sample: all[i].sample, name: all[i].name.clone(), about: all[i].about.clone() }) }
+    out
+}
+
+/// WGSL in runs of one color each, by the web editor's own word lists.
+pub fn desktop_wgsl_runs(code: str) -> Vec<DesktopCodeRun> {
+    let out: Vec<DesktopCodeRun> = []
+    let n = code.len()
+    let i: u64 = 0u64
+    let plain: u64 = 0u64
+    while i < n {
+        let b = code.byte(i)
+        let end = i
+        let kind = ""
+        if b == '/' && i + 1u64 < n && code.byte(i + 1u64) == '/' {
+            end = n
+            kind = "com"
+        } else if vo_is_word(b) && b != '.' {
+            while end < n && vo_is_word(code.byte(end)) && !(code.byte(end) == '.' && !(b >= '0' && b <= '9')) { end += 1u64 }
+            kind = if b >= '0' && b <= '9' { "num" } else { vo_wgsl_kind(code[i..end].clone()) }
+        } else {
+            end = i + 1u64
+        }
+        if !kind.is_empty() {
+            if plain < i { out.push(DesktopCodeRun { kind: "", text: code[plain..i].clone() }) }
+            out.push(DesktopCodeRun { kind, text: code[i..end].clone() })
+            plain = end
+        }
+        i = end
+    }
+    if plain < n { out.push(DesktopCodeRun { kind: "", text: code[plain..n].clone() }) }
+    out
+}
+
+/// Installs the font lists, unless they are here already. True when they are new.
+pub fn desktop_load_catalog(handle: u64, names: [u8], looks: [u8]) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let known = bx.host.state.catalog_loaded
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    if known { return false }
+    let _ = bd_load_fonts_catalog(handle, names)
+    let _ = bd_load_fonts_vibe(handle, looks)
+    true
+}
+
+/// Fetches families whose names are on screen, so they can be shown in their own letters.
+pub fn desktop_want_fonts(handle: u64, names: [str]) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    for i in 0u64..names.len() { hi_request_font(mut bx.host.state, names[i], 400u16, false, false, mut bx.host.cmds) }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+/// Where the regular weight of a family comes from, and whether that file has the other weights too.
+/// Nothing for a family the catalog doesn't have.
+pub fn desktop_font_url(handle: u64, family: str) -> (str, bool) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return ("", false) }
+    let out: (str, bool) = ("", false)
+    if bx.host.state.app.fonts.find_by_name(family) is .Some(i) {
+        out = (bx.host.state.app.fonts.resolve_urls(i, 400u16, false).woff2_url, bx.host.state.app.fonts.entries[i].variable)
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    out
+}
+
+pub fn desktop_font_now(a: App) -> str { vf_current(a) }
+pub fn desktop_font_facts(a: App, ci: u64) -> str { vf_facts(a, ci) }
+pub fn desktop_font_count(a: App) -> u64 { vf_count(a) }
+pub fn desktop_font_at(a: App, i: u64) -> u64 { vf_at(a, i) }
+pub fn desktop_font_selection(a: App) -> str { vf_selection_text(a) }
+pub fn desktop_font_list_key(a: App, full: bool) -> str { vf_list_key(a, full) }
+pub fn desktop_font_group(s: fonts.FontSubclass) -> u64 { vf_family_group(s) }
+pub fn desktop_font_point(a: App, ci: u64) -> Option<fonts.MapPoint> { vf_map_point(a, ci) }
+pub fn desktop_font_pin(a: App) -> (f32, f32) { vf_pin(a) }
+pub fn desktop_font_unpinned(a: App) -> bool { vf_unpinned(a) }
+pub fn desktop_font_nearest(a: App, limit: u64) -> Vec<u64> { vf_nearest(a, limit) }
+pub fn desktop_font_nudged(a: App) -> bool { up_has_font_nudges(a.font_nudges) }
+pub fn desktop_nudge_at(a: App, id: str) -> Option<u64> { vf_nudge_at(a, id) }
+pub fn desktop_nudge_name(label: str) -> str { vf_nudge_name(label) }
+pub fn desktop_nudge_on(a: App, i: u64) -> f32 { vf_nudge_on(a, i) }
+
+/// True when rows say why they are in the list rather than what they are.
+pub fn desktop_font_reasons(a: App) -> bool { vf_ctx(a, true).reasons }
+
+/// The words a font is shown with.
+pub fn desktop_font_sample(a: App, name: str) -> str {
+    let c = vf_ctx(a, true)
+    vf_sample(a, c, name)
+}
+
+/// A photo dialog's Apply that had to wait for its image to become pixels goes on once they are there.
+/// The web does the same in vo_photo_dialog. True when it did.
+pub fn desktop_photo_resume(handle: u64) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let next: Option<Msg> = if !bx.host.state.app.photo_apply_wait || po_node_surface(bx.host.state.app, po_target_node(bx.host.state.app)) is .None { .None } else {
+        match bx.host.state.app.modal {
+            .ImageSize => .Some(.PhotoApplyImageSize),
+            .CanvasSize => .Some(.PhotoApplyCanvasSize),
+            .PhotoWarp => .Some(.PhotoApplyWarp),
+            .ColorToAlpha => .Some(.PhotoApplyColorToAlpha),
+            .StrokeSelection => if bx.host.state.app.has_pixel_selection() { .Some(.PhotoApplyStrokeSel) } else { .None },
+            _ => .None,
+        }
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    if next is .Some(m) { desktop_dispatch(handle, m) } else { false }
+}
+
+/// Snapshot of a non-ended local-only agent session for `local_mcp.blood`.
+pub struct DesktopLocalSession {
+    pub sid: str
+    pub name: str
+    pub scope: str
+    pub state: str
+    pub token: str
+    pub code: str
+    pub token_sha256: str
+    pub expires_ms: u64
+}
+
+/// Configures whether new desktop agent sessions use the in-process 127.0.0.1 MCP server.
+pub fn desktop_set_local_agent(handle: u64, enabled: bool, origin: str) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    let clean = if hi_local_ws_origin(origin).is_empty() { "" } else { origin.clone() }
+    if bx.host.state.app.agent_local_mode != enabled || bx.host.state.app.local_agent_origin != clean {
+        bx.host.state.app.agent_local_mode = enabled
+        bx.host.state.app.local_agent_origin = clean
+        bx.host.state.app.chrome_dirty = true
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_push_toast(handle: u64, msg: str, danger: bool) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    bx.host.state.app.push_toast(msg, if danger { .Danger } else { .Success })
+    bx.host.state.app.chrome_dirty = true
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_local_sessions(handle: u64) -> Vec<DesktopLocalSession> {
+    let out: Vec<DesktopLocalSession> = []
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return out }
+    for i in 0u64..bx.host.state.app.agent_sessions.len() {
+        let s = bx.host.state.app.agent_sessions[i]
+        if !s.is_local || s.state == "revoked" || s.state == "expired" { continue }
+        out.push(DesktopLocalSession {
+            sid: s.sid.clone(),
+            name: s.name.clone(),
+            scope: s.scope.tag(),
+            state: s.state.clone(),
+            token: s.token.clone(),
+            code: s.code.clone(),
+            token_sha256: s.token_sha256.clone(),
+            expires_ms: s.expires_ms,
+        })
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    out
+}
+
+pub fn desktop_is_modern_mcp_version(raw: str) -> bool { agent.is_modern_mcp_version(raw) }
+pub fn desktop_ensure_mcp_modern_result(body: str) -> str { agent.ensure_mcp_modern_result(body) }
+pub fn desktop_local_mcp_snippet(cmd: str) -> str { agent.snippet_local_desktop_mcp_json(cmd) }
+
+/// Applies a validated `#room=...`, `#pair=...`, or `#s=...` fragment delivered while running.
+pub fn desktop_open_link_hash(handle: u64, hash: str) -> bool needs { BdHost } {
+    if hash.is_empty() { return false }
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let d = false
+        if crdt.has_share_fragment(hash) {
+            if hi_open_share_hash(mut bx.host.state, hash, mut bx.host.cmds) { d = true }
+        }
+        if crdt.parse_room_hash(hash) is .Some(link) {
+            hi_join_room_from_link(mut bx.host.state, link, mut bx.host.cmds)
+            d = true
+        }
+        if hi_open_link_hash(mut bx.host.state, hash, mut bx.host.cmds) { d = true }
+        mn_drain_queued(mut bx.host, mut d)
+        hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
+        if d || bx.host.state.app.chrome_dirty {
+            mn_prepare_chrome(mut bx.host.state.app)
+            true
+        } else {
+            false
+        }
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+/// Host-only helper recording a file newly created for a verified local session (C-C2).
+pub fn desktop_record_created_file(handle: u64, sid: str, path: str) -> bool {
+    if sid.is_empty() || path.is_empty() { return false }
+    desktop_with_rt(handle) { mut rt => rt.sessions.record_created_file(sid, path) } ?? false
+}

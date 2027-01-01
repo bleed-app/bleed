@@ -1,0 +1,1344 @@
+/// Built-in 10 trace presets, cooperative `TraceJob` state machine for
+/// `vector-worker.wasm`, one-shot `trace_rgba` entry points, and inline tests.
+namespace trace
+
+/// The 10 canonical, competitor-free Bleed trace presets.
+@derive(Copy, Eq, Show)
+pub enum TracePreset {
+    LogoBw
+    HighFidelityPhoto
+    LowFidelityPhoto
+    ThreeColors
+    SixColors
+    SixteenColors
+    ShadesOfGray
+    Silhouette
+    LineArt
+    TechnicalDrawing
+}
+
+/// Returns all 10 built-in presets in canonical UI order.
+pub fn all_presets() -> Vec<TracePreset> {
+    [
+        .LogoBw,
+        .HighFidelityPhoto,
+        .LowFidelityPhoto,
+        .ThreeColors,
+        .SixColors,
+        .SixteenColors,
+        .ShadesOfGray,
+        .Silhouette,
+        .LineArt,
+        .TechnicalDrawing,
+    ]
+}
+
+pub fn TracePreset.tag(p: TracePreset) -> str {
+    match p {
+        .LogoBw => "logo-bw",
+        .HighFidelityPhoto => "photo-high",
+        .LowFidelityPhoto => "photo-low",
+        .ThreeColors => "colors-3",
+        .SixColors => "colors-6",
+        .SixteenColors => "colors-16",
+        .ShadesOfGray => "shades-of-gray",
+        .Silhouette => "silhouette",
+        .LineArt => "line-art",
+        .TechnicalDrawing => "technical-drawing",
+    }
+}
+
+pub fn TracePreset.label(p: TracePreset) -> str {
+    match p {
+        .LogoBw => "Logo B&W",
+        .HighFidelityPhoto => "High-fidelity photo",
+        .LowFidelityPhoto => "Low-fidelity photo",
+        .ThreeColors => "3 colors",
+        .SixColors => "6 colors",
+        .SixteenColors => "16 colors",
+        .ShadesOfGray => "Shades of gray",
+        .Silhouette => "Silhouette",
+        .LineArt => "Line art",
+        .TechnicalDrawing => "Technical drawing",
+    }
+}
+
+pub fn TracePreset.parse_tag(s: str) -> Option<TracePreset> {
+    let lo = std.text.ascii_lower_str(s.trim())
+    match lo {
+        "logo-bw" | "logo_bw" | "logo b&w" | "bw-logo" | "bw_logo" => .Some(.LogoBw),
+        "photo-high" | "photo_high" | "high-fidelity photo" | "high-fidelity" | "high-color" | "high_color" => .Some(.HighFidelityPhoto),
+        "photo-low" | "photo_low" | "low-fidelity photo" | "low-fidelity" | "low-color" | "low_color" => .Some(.LowFidelityPhoto),
+        "colors-3" | "colors_3" | "3-colors" | "3 colors" | "three-color" | "three_color" => .Some(.ThreeColors),
+        "colors-6" | "colors_6" | "6-colors" | "6 colors" | "six-color" | "six_color" => .Some(.SixColors),
+        "colors-16" | "colors_16" | "16-colors" | "16 colors" | "sixteen-color" | "sixteen_color" => .Some(.SixteenColors),
+        "shades-of-gray" | "shades_of_gray" | "shades of gray" | "grayscale" => .Some(.ShadesOfGray),
+        "silhouette" => .Some(.Silhouette),
+        "line-art" | "line_art" | "line art" => .Some(.LineArt),
+        "technical-drawing" | "technical_drawing" | "technical drawing" => .Some(.TechnicalDrawing),
+        _ => .None,
+    }
+}
+
+pub fn TracePreset.to_opts(p: TracePreset) -> TraceOpts {
+    match p {
+        .LogoBw => TraceOpts {
+            mode: .BlackWhite,
+            method: .Abutting,
+            threshold: 128u8,
+            paths_fit: 55.0f32,
+            corners: 80.0f32,
+            noise_px: 10u32,
+            smooth_passes: 2u8,
+            prefilter: false,
+            fills: true,
+            strokes: false,
+            snap_lines: false,
+            ignore_white: true,
+        },
+        .HighFidelityPhoto => TraceOpts {
+            mode: .Color,
+            method: .Abutting,
+            palette: .FullTone,
+            colors: 64u16,
+            paths_fit: 85.0f32,
+            corners: 75.0f32,
+            noise_px: 4u32,
+            smooth_passes: 1u8,
+            prefilter: true,
+            prefilter_sigma: 0.06f32,
+            fills: true,
+            strokes: false,
+            fulltone_delta_e: 0.04f32,
+            under_stroke_px: 0.35f32,
+        },
+        .LowFidelityPhoto => TraceOpts {
+            mode: .Color,
+            method: .Abutting,
+            palette: .Limited,
+            colors: 16u16,
+            paths_fit: 45.0f32,
+            corners: 60.0f32,
+            noise_px: 20u32,
+            smooth_passes: 2u8,
+            prefilter: true,
+            prefilter_sigma: 0.10f32,
+            fills: true,
+            strokes: false,
+            under_stroke_px: 0.35f32,
+        },
+        .ThreeColors => TraceOpts {
+            mode: .Color,
+            method: .Abutting,
+            palette: .Limited,
+            colors: 3u16,
+            paths_fit: 50.0f32,
+            corners: 75.0f32,
+            noise_px: 16u32,
+            smooth_passes: 2u8,
+            fills: true,
+            strokes: false,
+        },
+        .SixColors => TraceOpts {
+            mode: .Color,
+            method: .Abutting,
+            palette: .Limited,
+            colors: 6u16,
+            paths_fit: 50.0f32,
+            corners: 75.0f32,
+            noise_px: 16u32,
+            smooth_passes: 2u8,
+            fills: true,
+            strokes: false,
+        },
+        .SixteenColors => TraceOpts {
+            mode: .Color,
+            method: .Abutting,
+            palette: .Limited,
+            colors: 16u16,
+            paths_fit: 55.0f32,
+            corners: 75.0f32,
+            noise_px: 12u32,
+            smooth_passes: 2u8,
+            fills: true,
+            strokes: false,
+        },
+        .ShadesOfGray => TraceOpts {
+            mode: .Grayscale,
+            method: .Abutting,
+            grays: 16u16,
+            paths_fit: 50.0f32,
+            corners: 70.0f32,
+            noise_px: 12u32,
+            smooth_passes: 2u8,
+            fills: true,
+            strokes: false,
+        },
+        .Silhouette => TraceOpts {
+            mode: .Silhouette,
+            method: .Abutting,
+            threshold: 128u8,
+            paths_fit: 50.0f32,
+            corners: 70.0f32,
+            noise_px: 12u32,
+            smooth_passes: 2u8,
+            fills: true,
+            strokes: false,
+            ignore_white: true,
+        },
+        .LineArt => TraceOpts {
+            mode: .LineArt,
+            method: .Abutting,
+            threshold: 128u8,
+            paths_fit: 60.0f32,
+            corners: 75.0f32,
+            noise_px: 4u32,
+            smooth_passes: 2u8,
+            fills: false,
+            strokes: true,
+            max_stroke_px: 12.0f32,
+            snap_lines: false,
+            ignore_white: true,
+        },
+        .TechnicalDrawing => TraceOpts {
+            mode: .LineArt,
+            method: .Abutting,
+            threshold: 140u8,
+            paths_fit: 75.0f32,
+            corners: 90.0f32,
+            noise_px: 2u32,
+            smooth_passes: 1u8,
+            fills: false,
+            strokes: true,
+            max_stroke_px: 6.0f32,
+            snap_lines: true,
+            ignore_white: true,
+        },
+    }
+}
+
+/// Looks up a preset by tag/label and returns its `TraceOpts`.
+pub fn preset_opts(id: str) -> Option<TraceOpts> {
+    if TracePreset.parse_tag(id) is .Some(p) { .Some(p.to_opts()) } else { .None }
+}
+
+/// Cooperative, resumable, cancelable 6-stage trace job designed for
+/// `apps/workers/vector` (`bdw_step` / `bdw_cancel`). Releases intermediate
+/// buffers as soon as each stage finishes.
+pub struct TraceJob {
+    priv w: u32
+    priv h: u32
+    priv opts: TraceOpts
+    priv limits: TraceLimits
+    priv fuel: Fuel
+    priv stage: TraceStage
+    priv progress: f32
+    priv input_rgba: Vec<u8>
+    priv pre: Option<Preprocessed>
+    priv quant: Option<Quantized>
+    priv fg_mask: Vec<u8>
+    priv seg: Option<Segmented>
+    priv skel: Option<SkeletonGraph>
+    priv cg: Option<ContourGraph>
+    priv fitted_chains: Vec<Vec<vector.CubicSeg>>
+    priv fitted_skel: Vec<Vec<vector.CubicSeg>>
+    priv fit_idx: u64
+    priv fit_skel_idx: u64
+    priv fit_segs_used: u64
+    priv result: Option<TraceResult>
+    priv last_err: Option<Error>
+}
+
+pub fn TraceJob.new(w: u32, h: u32, rgba: [u8], opts: TraceOpts) -> Result<TraceJob, Error> {
+    TraceJob.with_limits(w, h, rgba, opts, TraceLimits.web())
+}
+
+pub fn TraceJob.with_limits(
+    w: u32,
+    h: u32,
+    rgba: [u8],
+    opts: TraceOpts,
+    limits: TraceLimits,
+) -> Result<TraceJob, Error> {
+    let lim = limits.clamped()
+    opts.validate(lim)?
+    let _ = validate_rgba_input(w, h, rgba.len(), opts, lim)?
+    let buf: Vec<u8> = Vec.with_capacity(rgba.len())
+    for i in 0u64..rgba.len() { buf.push(rgba[i]) }
+    .Ok(TraceJob {
+        w,
+        h,
+        opts: opts.clone(),
+        limits: lim,
+        fuel: Fuel.new(lim.max_fuel),
+        stage: .Preprocess,
+        progress: 0.0f32,
+        input_rgba: move buf,
+        pre: .None,
+        quant: .None,
+        fg_mask: Vec.new(),
+        seg: .None,
+        skel: .None,
+        cg: .None,
+        fitted_chains: Vec.new(),
+        fitted_skel: Vec.new(),
+        fit_idx: 0u64,
+        fit_skel_idx: 0u64,
+        fit_segs_used: 0u64,
+        result: .None,
+        last_err: .None,
+    })
+}
+
+pub fn TraceJob.stage(j: TraceJob) -> TraceStage { j.stage }
+pub fn TraceJob.progress(j: TraceJob) -> f32 { j.progress }
+pub fn TraceJob.is_done(j: TraceJob) -> bool { j.stage is .Done }
+pub fn TraceJob.is_canceled(j: TraceJob) -> bool { j.stage is .Canceled }
+pub fn TraceJob.fuel_used(j: TraceJob) -> u64 { j.fuel.used }
+
+priv fn tj_drop_scratch(mut j: TraceJob) {
+    j.input_rgba = Vec.new()
+    j.pre = .None
+    j.quant = .None
+    j.fg_mask = Vec.new()
+    j.seg = .None
+    j.skel = .None
+    j.cg = .None
+    j.fitted_chains = Vec.new()
+    j.fitted_skel = Vec.new()
+}
+
+priv fn tj_fail(mut j: TraceJob, err: Error) -> StepStatus {
+    tj_drop_scratch(mut j)
+    j.stage = .Failed
+    j.last_err = .Some(err.clone())
+    .Failed(err.clone())
+}
+
+/// Cancels the job and immediately releases all intermediate buffers.
+pub fn TraceJob.cancel(mut j: TraceJob) {
+    if j.stage is .Done || j.stage is .Failed || j.stage is .Canceled { return }
+    tj_drop_scratch(mut j)
+    j.result = .None
+    j.stage = .Canceled
+    j.last_err = .Some(tr_err(.Canceled, "trace job canceled"))
+}
+
+priv fn tj_want_fills(opts: TraceOpts) -> bool {
+    opts.fills
+}
+
+priv fn tj_want_strokes(opts: TraceOpts) -> bool {
+    opts.strokes || ((opts.mode is .LineArt) && !opts.fills)
+}
+
+/// Advances the job by one cooperative slice. `max_fit_chains == 0` runs an
+/// entire stage per step; a positive value caps how many chains are fitted in
+/// a single `Fit` step so callers can yield frequently and honor cancellation.
+pub fn TraceJob.step(mut j: TraceJob, max_fit_chains: u64 = 0u64) -> StepStatus {
+    match j.stage {
+        .Done => .Done,
+        .Canceled => .Canceled,
+        .Failed => {
+            let e = j.last_err.clone() ?? tr_err(.InternalInvariant, "trace job failed")
+            .Failed(e)
+        },
+        .Preprocess => {
+            let r = preprocess_rgba(j.w, j.h, j.input_rgba.view_of(), j.opts, mut j.fuel)
+            j.input_rgba = Vec.new()
+            match r {
+                .Ok(pre) => {
+                    j.pre = .Some(move pre)
+                    j.stage = .Quantize
+                    j.progress = 0.12f32
+                    .Yield { stage: j.stage, progress: j.progress }
+                },
+                .Err(e) => tj_fail(mut j, e),
+            }
+        },
+        .Quantize => {
+            let .Some(pre) = j.pre else {
+                return tj_fail(mut j, tr_err(.InternalInvariant, "missing preprocess state"))
+            }
+            let r = quantize_image(pre, j.opts, j.limits, mut j.fuel)
+            j.pre = .None
+            match r {
+                .Ok(q) => {
+                    if tj_want_strokes(j.opts) {
+                        j.fg_mask = q.fg_mask.clone()
+                    }
+                    if tj_want_fills(j.opts) {
+                        j.quant = .Some(move q)
+                        j.stage = .Segment
+                    } else if tj_want_strokes(j.opts) {
+                        j.stage = .Skeleton
+                    } else {
+                        j.stage = .Emit
+                    }
+                    j.progress = 0.30f32
+                    .Yield { stage: j.stage, progress: j.progress }
+                },
+                .Err(e) => tj_fail(mut j, e),
+            }
+        },
+        .Segment => {
+            let .Some(q) = j.quant else {
+                return tj_fail(mut j, tr_err(.InternalInvariant, "missing quantize state"))
+            }
+            let r = segment_labels(q, j.opts, j.limits, mut j.fuel)
+            j.quant = .None
+            match r {
+                .Ok(seg) => {
+                    j.seg = .Some(move seg)
+                    j.stage = if tj_want_strokes(j.opts) { .Skeleton } else { .Contour }
+                    j.progress = 0.48f32
+                    .Yield { stage: j.stage, progress: j.progress }
+                },
+                .Err(e) => tj_fail(mut j, e),
+            }
+        },
+        .Skeleton => {
+            let r = extract_skeleton(j.w, j.h, j.fg_mask.view_of(), j.opts, j.limits, mut j.fuel)
+            j.fg_mask = Vec.new()
+            match r {
+                .Ok(sk) => {
+                    j.skel = .Some(move sk)
+                    j.stage = if tj_want_fills(j.opts) { .Contour } else { .Fit }
+                    j.progress = 0.60f32
+                    .Yield { stage: j.stage, progress: j.progress }
+                },
+                .Err(e) => tj_fail(mut j, e),
+            }
+        },
+        .Contour => {
+            let .Some(seg) = j.seg else {
+                return tj_fail(mut j, tr_err(.InternalInvariant, "missing segment state"))
+            }
+            let r = extract_contours(seg, j.limits, mut j.fuel)
+            j.seg = .None
+            match r {
+                .Ok(cg) => {
+                    j.fitted_chains = Vec.with_capacity(cg.chains.len())
+                    j.cg = .Some(move cg)
+                    j.fit_idx = 0u64
+                    j.fit_skel_idx = 0u64
+                    j.stage = .Fit
+                    j.progress = 0.70f32
+                    .Yield { stage: j.stage, progress: j.progress }
+                },
+                .Err(e) => tj_fail(mut j, e),
+            }
+        },
+        .Fit => {
+            let params = FitParams.from_opts(j.opts, j.w, j.h)
+            let budget = if max_fit_chains == 0u64 { std.u64.MAX } else { max_fit_chains }
+            let done_this_step: u64 = 0u64
+            let total_c: u64 = if j.cg is .Some(cg) { cg.chains.len() } else { 0u64 }
+            let total_s: u64 = if j.skel is .Some(sk) { sk.chains.len() } else { 0u64 }
+
+            while j.fit_idx < total_c && done_this_step < budget {
+                let rem = if j.limits.max_anchors > j.fit_segs_used {
+                    j.limits.max_anchors - j.fit_segs_used
+                } else { 0u64 }
+                if rem == 0u64 {
+                    return tj_fail(mut j, tr_err(.LimitExceeded, "fitted anchor budget exceeded", j.fit_segs_used))
+                }
+                let r: Result<Vec<vector.CubicSeg>, Error> = if j.cg is .Some(cg) {
+                    let ch = cg.chains[j.fit_idx]
+                    fit_chain(ch.pts.view_of(), ch.closed, params, rem, mut j.fuel)
+                } else {
+                    .Err(tr_err(.InternalInvariant, "missing contour graph"))
+                }
+                match r {
+                    .Ok(segs) => {
+                        j.fit_segs_used = std.u64.saturating_add(j.fit_segs_used, segs.len())
+                        j.fitted_chains.push(move segs)
+                        j.fit_idx += 1u64
+                        done_this_step += 1u64
+                    },
+                    .Err(e) => return tj_fail(mut j, e),
+                }
+            }
+
+            let sk_params = FitParams {
+                tol: params.tol,
+                corner_deg: params.corner_deg,
+                smooth_passes: params.smooth_passes,
+                snap_lines: params.snap_lines,
+                clamp_w: params.clamp_w,
+                clamp_h: params.clamp_h,
+                pin_rect_corners: true,
+            }
+            while j.fit_idx >= total_c && j.fit_skel_idx < total_s && done_this_step < budget {
+                let rem = if j.limits.max_anchors > j.fit_segs_used {
+                    j.limits.max_anchors - j.fit_segs_used
+                } else { 0u64 }
+                if rem == 0u64 {
+                    return tj_fail(mut j, tr_err(.LimitExceeded, "fitted anchor budget exceeded", j.fit_segs_used))
+                }
+                let r: Result<Vec<vector.CubicSeg>, Error> = if j.skel is .Some(sk) {
+                    let sc = sk.chains[j.fit_skel_idx]
+                    fit_chain(sc.pts.view_of(), sc.closed, sk_params, rem, mut j.fuel)
+                } else {
+                    .Err(tr_err(.InternalInvariant, "missing skeleton graph"))
+                }
+                match r {
+                    .Ok(segs) => {
+                        j.fit_segs_used = std.u64.saturating_add(j.fit_segs_used, segs.len())
+                        j.fitted_skel.push(move segs)
+                        j.fit_skel_idx += 1u64
+                        done_this_step += 1u64
+                    },
+                    .Err(e) => return tj_fail(mut j, e),
+                }
+            }
+
+            let total_all = total_c + total_s
+            let done_all = j.fit_idx + j.fit_skel_idx
+            if done_all >= total_all {
+                j.stage = .Emit
+                j.progress = 0.92f32
+            } else {
+                let frac = (done_all.to_f64() / total_all.to_f64()).to_f32()
+                j.progress = 0.70f32 + 0.22f32 * frac
+            }
+            .Yield { stage: j.stage, progress: j.progress }
+        },
+        .Emit => {
+            let paths: Vec<TracedPath> = Vec.new()
+            let zone_count: u32 = 0u32
+            let chain_count: u32 = 0u32
+
+            if j.cg is .Some(cg) {
+                zone_count = if cg.infos.len() > 1u64 { (cg.infos.len() - 1u64).to_u32() } else { 0u32 }
+                chain_count = cg.chains.len().to_u32()
+                let r = emit_fill_paths(cg, j.fitted_chains.view_of(), j.opts, j.limits, mut j.fuel)
+                match r {
+                    .Ok(fp) => { paths = move fp },
+                    .Err(e) => return tj_fail(mut j, e),
+                }
+            }
+
+            let total_anchors: u64 = 0u64
+            for i in 0u64..paths.len() {
+                total_anchors = std.u64.saturating_add(total_anchors, paths[i].anchor_count.to_u64())
+            }
+
+            if j.skel is .Some(sk) {
+                chain_count = (chain_count.to_u64() + sk.chains.len()).to_u32()
+                let ink_col = geom.Color.black()
+                let ink_ignored = should_ignore_lab(Lab3.from_color(ink_col), j.opts)
+                if !ink_ignored {
+                    for si in 0u64..sk.chains.len() {
+                        let sc = sk.chains[si]
+                        let segs = j.fitted_skel[si].view_of()
+                        if segs.is_empty() { continue }
+                        if paths.len() >= j.limits.max_paths {
+                            return tj_fail(mut j, tr_err(.LimitExceeded, "emitted path count exceeds max_paths", paths.len()))
+                        }
+                        let pb = vector.PathBuilder.new()
+                        pb.move_to(segs[0u64].p0.x, segs[0u64].p0.y)
+                        for k in 0u64..segs.len() {
+                            let s = segs[k]
+                            if s.is_line {
+                                pb.line_to(s.p3.x, s.p3.y)
+                            } else {
+                                pb.cubic_to(s.p1.x, s.p1.y, s.p2.x, s.p2.y, s.p3.x, s.p3.y)
+                            }
+                        }
+                        if sc.closed { pb.close() }
+                        let vd = pb.build()
+                        let ac = count_path_anchors(vd)
+                        total_anchors = std.u64.saturating_add(total_anchors, ac.to_u64())
+                        if total_anchors > j.limits.max_anchors {
+                            return tj_fail(mut j, tr_err(.LimitExceeded, "emitted anchor count exceeds max_anchors", total_anchors))
+                        }
+                        paths.push(TracedPath {
+                            color: ink_col,
+                            path: move vd,
+                            is_stroke: true,
+                            stroke_width: sc.width_px,
+                            under_stroke_px: 0.0f32,
+                            zone_id: 0u32,
+                            area_px: sc.pts.len(),
+                            anchor_count: ac,
+                        })
+                    }
+                }
+            }
+
+            // Collect unique emitted colors in deterministic encounter order.
+            let seen_col: Set<u32> = Set.new()
+            let used_pal: Vec<geom.Color> = Vec.new()
+            for i in 0u64..paths.len() {
+                let key = paths[i].color.to_rgba_u32()
+                if !seen_col.contains(key) {
+                    let _ = seen_col.insert(key)
+                    used_pal.push(paths[i].color)
+                }
+            }
+
+            let px = j.w.to_u64() * j.h.to_u64()
+            let stats = TraceStats {
+                width: j.w,
+                height: j.h,
+                zone_count,
+                chain_count,
+                path_count: paths.len().to_u32(),
+                anchor_count: total_anchors,
+                color_count: used_pal.len().to_u32(),
+                fuel_used: j.fuel.used,
+                exceeds_browser_hint: j.w > BROWSER_HINT_DIM
+                    || j.h > BROWSER_HINT_DIM
+                    || px > BROWSER_HINT_PIXELS
+                    || total_anchors > BROWSER_HINT_ANCHORS,
+            }
+            tj_drop_scratch(mut j)
+            j.result = .Some(TraceResult {
+                width: j.w,
+                height: j.h,
+                paths: move paths,
+                palette: move used_pal,
+                stats,
+            })
+            j.stage = .Done
+            j.progress = 1.0f32
+            .Done
+        },
+    }
+}
+
+/// Extracts the completed `TraceResult` (consumes the stored result once).
+pub fn TraceJob.take_result(mut j: TraceJob) -> Result<TraceResult, Error> {
+    match j.stage {
+        .Done => {
+            if j.result is .Some(r) {
+                let out = r.clone()
+                j.result = .None
+                .Ok(out)
+            } else {
+                .Err(tr_err(.NotReady, "trace result already taken"))
+            }
+        },
+        .Canceled => .Err(tr_err(.Canceled, "trace job canceled")),
+        .Failed => .Err(j.last_err.clone() ?? tr_err(.InternalInvariant, "trace job failed")),
+        _ => .Err(tr_err(.NotReady, "trace job has not finished")),
+    }
+}
+
+/// Steps `j` until completion, cancellation, or error.
+pub fn TraceJob.run_to_end(mut j: TraceJob) -> Result<TraceResult, Error> {
+    loop {
+        match j.step(0u64) {
+            .Yield { stage: _, progress: _ } => {},
+            .Done => return j.take_result(),
+            .Canceled => return .Err(tr_err(.Canceled, "trace job canceled")),
+            .Failed(e) => return .Err(e),
+        }
+    }
+}
+
+/// One-shot trace with default `TraceLimits.web()`.
+pub fn trace_rgba(w: u32, h: u32, rgba: [u8], opts: TraceOpts) -> Result<TraceResult, Error> {
+    trace_rgba_with_limits(w, h, rgba, opts, TraceLimits.web())
+}
+
+/// One-shot trace with explicit `TraceLimits`.
+pub fn trace_rgba_with_limits(
+    w: u32,
+    h: u32,
+    rgba: [u8],
+    opts: TraceOpts,
+    limits: TraceLimits,
+) -> Result<TraceResult, Error> {
+    let job = TraceJob.with_limits(w, h, rgba, opts, limits)?
+    job.run_to_end()
+}
+
+/// One-shot trace using one of the 10 canonical presets.
+pub fn trace_preset(w: u32, h: u32, rgba: [u8], preset: TracePreset) -> Result<TraceResult, Error> {
+    trace_rgba(w, h, rgba, preset.to_opts())
+}
+
+// ============================================================================
+// Inline synthetic tests (100% deterministic, zero I/O, zero external fixtures)
+// ============================================================================
+
+priv fn tt_set_px(mut buf: Vec<u8>, w: u32, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+    buf[off + 3u64] = a
+}
+
+@derive(Copy, Eq, Show)
+priv struct TtSeg {
+    is_cubic: bool
+    p0: geom.Pt
+    p1: geom.Pt
+    p2: geom.Pt
+    p3: geom.Pt
+}
+
+priv fn tt_pt_bits_eq(a: geom.Pt, b: geom.Pt) -> bool {
+    std.f64.to_bits(a.x) == std.f64.to_bits(b.x)
+        && std.f64.to_bits(a.y) == std.f64.to_bits(b.y)
+}
+
+priv fn tt_seg_is_exact_rev(a: TtSeg, b: TtSeg) -> bool {
+    if a.is_cubic != b.is_cubic { return false }
+    if a.is_cubic {
+        tt_pt_bits_eq(a.p0, b.p3)
+            && tt_pt_bits_eq(a.p1, b.p2)
+            && tt_pt_bits_eq(a.p2, b.p1)
+            && tt_pt_bits_eq(a.p3, b.p0)
+    } else {
+        tt_pt_bits_eq(a.p0, b.p3) && tt_pt_bits_eq(a.p3, b.p0)
+    }
+}
+
+priv fn tt_extract_segs(v: doc.VectorData) -> Vec<TtSeg> {
+    let out: Vec<TtSeg> = Vec.new()
+    let pi: u64 = 0u64
+    let cur = geom.Pt.zero()
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == 0u8 {
+            cur = v.pts[pi]
+            pi += 1u64
+        } else if vb == 1u8 {
+            let p3 = v.pts[pi]
+            pi += 1u64
+            out.push(TtSeg { is_cubic: false, p0: cur, p1: cur, p2: p3, p3 })
+            cur = p3
+        } else if vb == 3u8 {
+            let p1 = v.pts[pi]
+            let p2 = v.pts[pi + 1u64]
+            let p3 = v.pts[pi + 2u64]
+            pi += 3u64
+            out.push(TtSeg { is_cubic: true, p0: cur, p1, p2, p3 })
+            cur = p3
+        }
+    }
+    out
+}
+
+priv fn tt_seg_on_outer_border(s: TtSeg, wf: f64, hf: f64) -> bool {
+    if s.is_cubic { return false }
+    let on_top = s.p0.y == 0.0 && s.p3.y == 0.0
+    let on_bot = s.p0.y == hf && s.p3.y == hf
+    let on_left = s.p0.x == 0.0 && s.p3.x == 0.0
+    let on_right = s.p0.x == wf && s.p3.x == wf
+    on_top || on_bot || on_left || on_right
+}
+
+/// Exact even-odd point-in-path test using `vector.flatten` (symmetric on shared
+/// reversed edges when we sample away from exact vertices).
+priv fn tt_count_subpaths(v: doc.VectorData) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..v.verbs.len() {
+        if v.verbs[i] == 0u8 { c += 1u64 }
+    }
+    c
+}
+
+/// Symmetric cubic-aware even-odd test using canonicalized segment order so
+/// shared reversed cubics flatten to the exact same polyline vertices.
+priv fn tt_point_in_segs_eo(segs: [TtSeg], px: f64, py: f64) -> bool {
+    let inside = false
+    let steps: u64 = 16u64
+    for i in 0u64..segs.len() {
+        let s = segs[i]
+        if !s.is_cubic {
+            let y0 = s.p0.y; let y1 = s.p3.y
+            if (y0 > py) != (y1 > py) {
+                let x_hit = s.p0.x + (py - y0) * (s.p3.x - s.p0.x) / (y1 - y0)
+                if px < x_hit { inside = !inside }
+            }
+        } else {
+            // Canonicalize orientation by endpoint bits so both sides evaluate identically.
+            let bx0 = std.f64.to_bits(s.p0.x); let by0 = std.f64.to_bits(s.p0.y)
+            let bx3 = std.f64.to_bits(s.p3.x); let by3 = std.f64.to_bits(s.p3.y)
+            let flip = (bx0 > bx3) || (bx0 == bx3 && by0 > by3)
+            let cs = if flip {
+                vector.CubicSeg.cubic(s.p3, s.p2, s.p1, s.p0)
+            } else {
+                vector.CubicSeg.cubic(s.p0, s.p1, s.p2, s.p3)
+            }
+            let prev = cs.p0
+            for k in 1u64..=steps {
+                let t = k.to_f64() / steps.to_f64()
+                let cur = if k == steps { cs.p3 } else { cs.eval(t) }
+                if (prev.y > py) != (cur.y > py) {
+                    let x_hit = prev.x + (py - prev.y) * (cur.x - prev.x) / (cur.y - prev.y)
+                    if px < x_hit { inside = !inside }
+                }
+                prev = cur
+            }
+        }
+    }
+    inside
+}
+
+test "trace.abutting bit-identical shared cubic edges and zero-gap coverage" {
+    // 48x48 3-color image with a curved (sine-wave + circle) shared boundary
+    // producing 3-way junctions and genuine cubic Bezier segments.
+    let w: u32 = 48u32
+    let h: u32 = 48u32
+    let buf: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let xf = x.to_f64() + 0.5
+            let yf = y.to_f64() + 0.5
+            let dx = xf - 24.0
+            let dy = yf - 24.0
+            let (sn, _) = std.f64.sin_cos(yf * 0.16)
+            let wave_x = 24.0 + 7.0 * sn
+            if dx * dx + dy * dy < 11.5 * 11.5 {
+                // Teal circle intersecting the curved wave boundary (creates 3-way junctions!).
+                tt_set_px(mut buf, w, x, y, 20u8, 160u8, 150u8, 255u8)
+            } else if xf < wave_x {
+                tt_set_px(mut buf, w, x, y, 220u8, 50u8, 40u8, 255u8)
+            } else {
+                tt_set_px(mut buf, w, x, y, 40u8, 80u8, 210u8, 255u8)
+            }
+        }
+    }
+
+    let opts = TraceOpts {
+        mode: .Color,
+        method: .Abutting,
+        colors: 3u16,
+        paths_fit: 45.0f32,
+        corners: 65.0f32,
+        noise_px: 0u32,
+        smooth_passes: 2u8,
+        snap_lines: false,
+    }
+    let .Ok(res) = trace_rgba(w, h, buf.view_of(), opts) else { assert false; return }
+    assert res.paths.len() == 3u64
+    assert res.stats.color_count == 3u32
+
+    // Extract all emitted segments across all 3 zones.
+    let all_segs: Vec<Vec<TtSeg>> = Vec.new()
+    for i in 0u64..res.paths.len() {
+        assert res.paths[i].path.closed
+        assert res.paths[i].path.fill_rule is .EvenOdd
+        all_segs.push(tt_extract_segs(res.paths[i].path))
+    }
+
+    // Every non-border segment in zone `i` MUST have an exact bit-identical
+    // reversed twin in some other zone `j != i`, and at least 2 must be cubics!
+    let shared_total: u64 = 0u64
+    let shared_cubics: u64 = 0u64
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    for i in 0u64..all_segs.len() {
+        for si in 0u64..all_segs[i].len() {
+            let s = all_segs[i][si]
+            if tt_seg_on_outer_border(s, wf, hf) { continue }
+            let twins: u64 = 0u64
+            for j in 0u64..all_segs.len() {
+                if i == j { continue }
+                for sj in 0u64..all_segs[j].len() {
+                    if tt_seg_is_exact_rev(s, all_segs[j][sj]) {
+                        twins += 1u64
+                    }
+                }
+            }
+            assert twins == 1u64
+            shared_total += 1u64
+            if s.is_cubic { shared_cubics += 1u64 }
+        }
+    }
+    assert shared_total >= 6u64
+    assert shared_cubics >= 4u64
+
+    // Zero-gap & zero-overlap raster coverage check on a dense 2x sub-pixel grid
+    // (96 x 96 = 9,216 interior samples, avoiding exact integer scanlines).
+    for sy in 0u64..96u64 {
+        let py = (sy.to_f64() + 0.37) * 0.5
+        for sx in 0u64..96u64 {
+            let px = (sx.to_f64() + 0.61) * 0.5
+            let hits: u32 = 0u32
+            for i in 0u64..all_segs.len() {
+                if tt_point_in_segs_eo(all_segs[i].view_of(), px, py) {
+                    hits += 1u32
+                }
+            }
+            assert hits == 1u32
+        }
+    }
+}
+
+test "trace.abutting checkerboard saddle disambiguation and zero-gap" {
+    // 8x8 2-color 4x4-block checkerboard creates a 4-way 2-label saddle at (4, 4).
+    let w: u32 = 8u32
+    let h: u32 = 8u32
+    let buf: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let odd = ((x / 4u32) + (y / 4u32)) % 2u32 == 1u32
+            if odd {
+                tt_set_px(mut buf, w, x, y, 0u8, 0u8, 0u8, 255u8)
+            } else {
+                tt_set_px(mut buf, w, x, y, 255u8, 255u8, 255u8, 255u8)
+            }
+        }
+    }
+    let opts = TraceOpts { mode: .BlackWhite, method: .Abutting, noise_px: 0u32, snap_lines: true }
+    let .Ok(res) = trace_rgba(w, h, buf.view_of(), opts) else { assert false; return }
+    assert res.paths.len() == 4u64
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let p = geom.Pt.new(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let hits: u32 = 0u32
+            for i in 0u64..res.paths.len() {
+                if vector.point_in_path(res.paths[i].path, p, 0.1) { hits += 1u32 }
+            }
+            assert hits == 1u32
+        }
+    }
+}
+
+test "trace.overlapping drops opaque holes, preserves transparent holes, tucks seams" {
+    // 24x24 thin 2px red border enclosing a 20x20 blue square (tests outer-area stacking!).
+    let w: u32 = 24u32
+    let h: u32 = 24u32
+    let buf: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            if x >= 2u32 && x < 22u32 && y >= 2u32 && y < 22u32 {
+                tt_set_px(mut buf, w, x, y, 0u8, 0u8, 220u8, 255u8)
+            } else {
+                tt_set_px(mut buf, w, x, y, 220u8, 0u8, 0u8, 255u8)
+            }
+        }
+    }
+    let opts_ab = TraceOpts { mode: .Color, method: .Abutting, colors: 2u16, noise_px: 0u32 }
+    let opts_ov = TraceOpts { mode: .Color, method: .Overlapping, colors: 2u16, noise_px: 0u32 }
+    let .Ok(rab) = trace_rgba(w, h, buf.view_of(), opts_ab) else { assert false; return }
+    let .Ok(rov) = trace_rgba(w, h, buf.view_of(), opts_ov) else { assert false; return }
+    assert rab.paths.len() == 2u64
+    assert rov.paths.len() == 2u64
+    // In overlapping mode, red outer frame is painted FIRST (back) with its hole DROPPED!
+    assert rov.paths[0u64].color.r8() == 220u8
+    assert rov.paths[1u64].color.b8() == 220u8
+    assert tt_count_subpaths(rov.paths[0u64].path) == 1u64
+    assert rov.stats.anchor_count < rab.stats.anchor_count
+    // Center point is covered by BOTH back (red) and front (blue).
+    let center = geom.Pt.new(12.0, 12.0)
+    assert vector.point_in_path(rov.paths[0u64].path, center, 0.1)
+    assert vector.point_in_path(rov.paths[1u64].path, center, 0.1)
+
+    // Punch a transparent hole inside the blue square: red MUST keep its hole (not fill over transparency)!
+    for y in 9u32..15u32 {
+        for x in 9u32..15u32 {
+            tt_set_px(mut buf, w, x, y, 0u8, 0u8, 0u8, 0u8)
+        }
+    }
+    let .Ok(rov2) = trace_rgba(w, h, buf.view_of(), opts_ov) else { assert false; return }
+    for i in 0u64..rov2.paths.len() {
+        assert !vector.point_in_path(rov2.paths[i].path, center, 0.1)
+    }
+
+    // Side-by-side 2-color split: back zone tucks slightly beneath front zone.
+    let sbuf: Vec<u8> = Vec.filled(20u64 * 20u64 * 4u64, 255u8)
+    for y in 0u32..20u32 {
+        for x in 0u32..20u32 {
+            if x < 12u32 {
+                tt_set_px(mut sbuf, 20u32, x, y, 200u8, 0u8, 0u8, 255u8)
+            } else {
+                tt_set_px(mut sbuf, 20u32, x, y, 0u8, 200u8, 0u8, 255u8)
+            }
+        }
+    }
+    let .Ok(rs) = trace_rgba(20u32, 20u32, sbuf.view_of(), TraceOpts {
+        mode: .Color, method: .Overlapping, colors: 2u16, noise_px: 0u32, overlap_px: 0.25f32,
+    }) else { assert false; return }
+    assert rs.paths.len() == 2u64
+    // Point just inside the front (green) zone near mid-height is also covered by tucked red.
+    let seam_pt = geom.Pt.new(12.1, 10.0)
+    assert vector.point_in_path(rs.paths[0u64].path, seam_pt, 0.02)
+    assert vector.point_in_path(rs.paths[1u64].path, seam_pt, 0.02)
+}
+
+test "trace.donut nested holes, ignore_white, and transparent alpha" {
+    // 32x32 concentric bullseye: transparent margin -> black ring -> white hole -> black island.
+    let w: u32 = 32u32
+    let h: u32 = 32u32
+    let buf: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            if x >= 12u32 && x < 20u32 && y >= 12u32 && y < 20u32 {
+                tt_set_px(mut buf, w, x, y, 0u8, 0u8, 0u8, 255u8)
+            } else if x >= 6u32 && x < 26u32 && y >= 6u32 && y < 26u32 {
+                tt_set_px(mut buf, w, x, y, 255u8, 255u8, 255u8, 255u8)
+            } else if x >= 2u32 && x < 30u32 && y >= 2u32 && y < 30u32 {
+                tt_set_px(mut buf, w, x, y, 0u8, 0u8, 0u8, 255u8)
+            } else {
+                // Below alpha_threshold (16) -> treated as transparent even with black RGB.
+                tt_set_px(mut buf, w, x, y, 0u8, 0u8, 0u8, 10u8)
+            }
+        }
+    }
+    let opts = TraceOpts {
+        mode: .BlackWhite,
+        method: .Abutting,
+        noise_px: 0u32,
+        ignore_white: true,
+    }
+    let .Ok(res) = trace_rgba(w, h, buf.view_of(), opts) else { assert false; return }
+    // Only the outer black ring (2 subpaths: outer + hole) and inner black island (1 subpath).
+    assert res.paths.len() == 2u64
+    assert tt_count_subpaths(res.paths[0u64].path) == 2u64
+    assert tt_count_subpaths(res.paths[1u64].path) == 1u64
+    // Ring point (4, 16) in ring; white hole (9, 16) in neither; island (16, 16) in island only; margin (0.5, 0.5) in neither.
+    assert vector.point_in_path(res.paths[0u64].path, geom.Pt.new(4.0, 16.0), 0.1)
+    assert !vector.point_in_path(res.paths[0u64].path, geom.Pt.new(9.0, 16.0), 0.1)
+    assert !vector.point_in_path(res.paths[1u64].path, geom.Pt.new(9.0, 16.0), 0.1)
+    assert !vector.point_in_path(res.paths[0u64].path, geom.Pt.new(16.0, 16.0), 0.1)
+    assert vector.point_in_path(res.paths[1u64].path, geom.Pt.new(16.0, 16.0), 0.1)
+    assert !vector.point_in_path(res.paths[0u64].path, geom.Pt.new(0.5, 0.5), 0.1)
+
+    // Fully transparent image produces 0 paths cleanly.
+    let empty_buf: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 0u8)
+    let .Ok(re) = trace_rgba(16u32, 16u32, empty_buf.view_of(), opts) else { assert false; return }
+    assert re.paths.is_empty()
+    assert re.stats.path_count == 0u32
+}
+
+test "trace.skeleton Zhang-Suen lines, T-junction, X-junction, loop, and EDT width" {
+    let lim = TraceLimits.web()
+    let opts = TraceOpts { mode: .LineArt, fills: false, strokes: true, noise_px: 2u32, max_stroke_px: 12.0f32 }
+
+    // 1. Horizontal 3px-thick line -> 1 open chain, 0 junctions, 2 endpoints, width ~ 3.0.
+    let w: u32 = 31u32
+    let h: u32 = 31u32
+    let px = w.to_u64() * h.to_u64()
+    let m_line: Vec<u8> = Vec.filled(px, 0u8)
+    for y in 14u32..17u32 {
+        for x in 4u32..27u32 {
+            m_line[y.to_u64() * w.to_u64() + x.to_u64()] = 1u8
+        }
+    }
+    let f1 = Fuel.new(1_000_000u64)
+    let .Ok(sk_line) = extract_skeleton(w, h, m_line.view_of(), opts, lim, mut f1) else { assert false; return }
+    assert sk_line.chains.len() == 1u64
+    assert !sk_line.chains[0u64].closed
+    assert sk_line.junction_count == 0u32
+    assert sk_line.endpoint_count == 2u32
+    assert std.f64.abs(sk_line.chains[0u64].width_px.to_f64() - 3.0) <= 0.5
+
+    // 2. T-junction (1px crisp) -> 1 junction, 3 endpoints, 3 branches.
+    let m_t: Vec<u8> = Vec.filled(px, 0u8)
+    for x in 3u32..28u32 { m_t[10u64 * w.to_u64() + x.to_u64()] = 1u8 }
+    for y in 10u32..28u32 { m_t[y.to_u64() * w.to_u64() + 15u64] = 1u8 }
+    let f2 = Fuel.new(1_000_000u64)
+    let .Ok(sk_t) = extract_skeleton(w, h, m_t.view_of(), opts, lim, mut f2) else { assert false; return }
+    assert sk_t.junction_count == 1u32
+    assert sk_t.endpoint_count == 3u32
+    assert sk_t.chains.len() == 3u64
+
+    // 3. X-junction (plus sign) -> 1 junction, 4 endpoints, 4 branches.
+    let m_x: Vec<u8> = Vec.filled(px, 0u8)
+    for x in 3u32..28u32 { m_x[15u64 * w.to_u64() + x.to_u64()] = 1u8 }
+    for y in 3u32..28u32 { m_x[y.to_u64() * w.to_u64() + 15u64] = 1u8 }
+    let f3 = Fuel.new(1_000_000u64)
+    let .Ok(sk_x) = extract_skeleton(w, h, m_x.view_of(), opts, lim, mut f3) else { assert false; return }
+    assert sk_x.junction_count == 1u32
+    assert sk_x.endpoint_count == 4u32
+    assert sk_x.chains.len() == 4u64
+
+    // 4. Closed rectangular loop (3px thick) -> 1 closed chain, 0 junctions, 0 endpoints.
+    let m_loop: Vec<u8> = Vec.filled(px, 0u8)
+    for y in 5u32..26u32 {
+        for x in 5u32..26u32 {
+            if x < 8u32 || x >= 23u32 || y < 8u32 || y >= 23u32 {
+                m_loop[y.to_u64() * w.to_u64() + x.to_u64()] = 1u8
+            }
+        }
+    }
+    let f4 = Fuel.new(1_000_000u64)
+    let .Ok(sk_loop) = extract_skeleton(w, h, m_loop.view_of(), opts, lim, mut f4) else { assert false; return }
+    assert sk_loop.chains.len() == 1u64
+    assert sk_loop.chains[0u64].closed
+    assert sk_loop.junction_count == 0u32
+    assert sk_loop.endpoint_count == 0u32
+
+    // 5. End-to-end LineArt trace on T-junction + tiny 1px spur pruned by noise_px = 4.
+    let rgba: Vec<u8> = Vec.filled(px * 4u64, 255u8)
+    for i in 0u64..px {
+        if m_t[i] != 0u8 {
+            rgba[i * 4u64] = 0u8
+            rgba[i * 4u64 + 1u64] = 0u8
+            rgba[i * 4u64 + 2u64] = 0u8
+        }
+    }
+    // Add a 2px spur off the top bar at x=8.
+    tt_set_px(mut rgba, w, 8u32, 11u32, 0u8, 0u8, 0u8, 255u8)
+    tt_set_px(mut rgba, w, 8u32, 12u32, 0u8, 0u8, 0u8, 255u8)
+    let .Ok(tr) = trace_preset(w, h, rgba.view_of(), .LineArt) else { assert false; return }
+    assert tr.paths.len() == 3u64
+    for i in 0u64..tr.paths.len() {
+        assert tr.paths[i].is_stroke
+        assert tr.paths[i].stroke_width >= 0.5f32
+    }
+}
+
+test "trace.presets all 10 presets run, parse, and are deterministic" {
+    let presets = all_presets()
+    assert presets.len() == PRESET_COUNT
+    assert presets.len() == 10u64
+
+    // 32x32 synthetic multi-color + gradient + dark line image.
+    let w: u32 = 32u32
+    let h: u32 = 32u32
+    let buf: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            if y >= 14u32 && y <= 16u32 && x >= 4u32 && x <= 27u32 {
+                tt_set_px(mut buf, w, x, y, 10u8, 10u8, 10u8, 255u8)
+            } else if x < 16u32 && y < 14u32 {
+                tt_set_px(mut buf, w, x, y, (180u32 + x * 4u32).to_u8(), 40u8, 60u8, 255u8)
+            } else if x >= 16u32 && y > 16u32 {
+                tt_set_px(mut buf, w, x, y, 30u8, (100u32 + y * 3u32).to_u8(), 200u8, 255u8)
+            } else {
+                tt_set_px(mut buf, w, x, y, 250u8, 250u8, 250u8, 255u8)
+            }
+        }
+    }
+
+    let seen_tags: Set<str> = Set.new()
+    for i in 0u64..presets.len() {
+        let p = presets[i]
+        let tag = p.tag()
+        assert !seen_tags.contains(tag)
+        let _ = seen_tags.insert(tag.clone())
+        assert TracePreset.parse_tag(tag) == .Some(p)
+        assert TracePreset.parse_tag(p.label()) == .Some(p)
+        assert preset_opts(tag) is .Some(_)
+        let opts = p.to_opts()
+        assert opts.validate(TraceLimits.web()) is .Ok(_)
+        let .Ok(r1) = trace_preset(w, h, buf.view_of(), p) else { assert false; return }
+        let .Ok(r2) = trace_preset(w, h, buf.view_of(), p) else { assert false; return }
+        assert r1 == r2
+        assert !r1.paths.is_empty()
+    }
+    assert TracePreset.parse_tag("nonexistent") is .None
+}
+
+test "trace.job cooperative step, cancel, and despeckle + custom palette" {
+    let w: u32 = 24u32
+    let h: u32 = 24u32
+    let buf: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            if x < 12u32 {
+                tt_set_px(mut buf, w, x, y, 200u8, 20u8, 20u8, 255u8)
+            } else {
+                tt_set_px(mut buf, w, x, y, 20u8, 20u8, 200u8, 255u8)
+            }
+        }
+    }
+    // Single 1px noise speck inside the red half -> merged away when noise_px = 4.
+    tt_set_px(mut buf, w, 5u32, 5u32, 20u8, 20u8, 200u8, 255u8)
+
+    let opts = TraceOpts {
+        mode: .Color,
+        palette: .Custom,
+        custom_palette: [geom.Color.from_u8(200u8, 20u8, 20u8, 255u8), geom.Color.from_u8(20u8, 20u8, 200u8, 255u8)],
+        noise_px: 4u32,
+    }
+    let .Ok(job) = TraceJob.new(w, h, buf.view_of(), opts) else { assert false; return }
+    let steps: u32 = 0u32
+    let prev_prog = 0.0f32
+    loop {
+        match job.step(1u64) {
+            .Yield { stage: _, progress } => {
+                assert progress >= prev_prog && progress <= 1.0f32
+                prev_prog = progress
+                steps += 1u32
+                assert steps < 1000u32
+            },
+            .Done => break,
+            _ => { assert false; return },
+        }
+    }
+    // Must have yielded multiple times (across stages and 1-chain-per-step Fit).
+    assert steps >= 5u32
+    assert job.is_done()
+    let .Ok(res) = job.take_result() else { assert false; return }
+    assert res.paths.len() == 2u64
+    // Taking a second time returns NotReady.
+    assert job.take_result() is .Err(_)
+
+    // Cancel mid-flight.
+    let .Ok(j2) = TraceJob.new(w, h, buf.view_of(), opts) else { assert false; return }
+    assert j2.step(1u64) is .Yield { .. }
+    j2.cancel()
+    assert j2.is_canceled()
+    assert j2.step(1u64) is .Canceled
+    let .Err(ce) = j2.take_result() else { assert false; return }
+    assert ce.kind is .Canceled
+}
+
+test "trace.fit Schneider accuracy, snap_lines, ignore_color, and silhouette cutout" {
+    // Sample a smooth quarter-circle of radius 40 and verify Schneider fits within tol.
+    let pts: Vec<geom.Pt> = Vec.new()
+    for i in 0u64..=32u64 {
+        let ang = (i.to_f64() / 32.0) * (geom.PI * 0.5)
+        let (sn, cs) = std.f64.sin_cos(ang)
+        pts.push(geom.Pt.new(40.0 * cs, 40.0 * sn))
+    }
+    let out: Vec<vector.CubicSeg> = Vec.new()
+    let fuel = Fuel.new(100_000u64)
+    let tol = 0.25
+    let .Ok(_) = fit_cubic_open(
+        pts.view_of(), geom.Pt.new(0.0, 1.0), geom.Pt.new(1.0, 0.0),
+        tol, false, 64u64, mut out, mut fuel,
+    ) else { assert false; return }
+    // A quarter-circle fits cleanly in 1 cubic Bezier within 0.25 px.
+    assert out.len() == 1u64
+    assert !out[0u64].is_line
+    for i in 0u64..pts.len() {
+        let (_, d2) = out[0u64].closest_point(pts[i])
+        assert std.f64.sqrt(d2) <= tol + 0.05
+    }
+
+    // Near-flat polyline with snap_lines = true collapses to a single Line segment.
+    let line_pts: Vec<geom.Pt> = [
+        geom.Pt.new(0.0, 0.0), geom.Pt.new(5.0, 0.1), geom.Pt.new(10.0, -0.05),
+        geom.Pt.new(15.0, 0.08), geom.Pt.new(20.0, 0.0),
+    ]
+    let lout: Vec<vector.CubicSeg> = Vec.new()
+    let .Ok(_) = fit_cubic_open(
+        line_pts.view_of(), geom.Pt.new(1.0, 0.0), geom.Pt.new(-1.0, 0.0),
+        0.5, true, 16u64, mut lout, mut fuel,
+    ) else { assert false; return }
+    assert lout.len() == 1u64 && lout[0u64].is_line
+
+    // Silhouette on a colored transparent cutout produces 1 black filled path;
+    // ignore_color drops a specific background color in Color mode.
+    let w: u32 = 16u32
+    let h: u32 = 16u32
+    let buf: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    for y in 3u32..13u32 {
+        for x in 3u32..13u32 {
+            // Bright yellow (luma > 128) on transparent -> still captured as silhouette.
+            tt_set_px(mut buf, w, x, y, 230u8, 200u8, 40u8, 255u8)
+        }
+    }
+    let .Ok(sil) = trace_rgba(w, h, buf.view_of(), TraceOpts {
+        mode: .Silhouette, noise_px: 0u32, ignore_white: false,
+    }) else { assert false; return }
+    assert sil.paths.len() == 1u64
+    assert sil.paths[0u64].color.r8() == 0u8 && sil.paths[0u64].color.g8() == 0u8
+
+    let .Ok(ign) = trace_rgba(w, h, buf.view_of(), TraceOpts {
+        mode: .Color, colors: 2u16, noise_px: 0u32,
+        ignore_color: .Some(geom.Color.from_u8(230u8, 200u8, 40u8, 255u8)),
+        ignore_tol: 0.05f32,
+    }) else { assert false; return }
+    assert ign.paths.is_empty()
+}
+
+test "trace.guards dimension, buffer, option, zone, and fuel bombs + fuzz" {
+    let tiny: Vec<u8> = [0u8, 0u8, 0u8, 255u8]
+    let opts = TraceOpts {}
+    // Zero and huge dimensions (no overflow, no allocation).
+    assert trace_rgba(0u32, 10u32, [], opts) is .Err(_)
+    assert trace_rgba(10u32, 0u32, [], opts) is .Err(_)
+    let .Err(e_big) = trace_rgba(0xffff_ffffu32, 0xffff_ffffu32, tiny.view_of(), opts) else { assert false; return }
+    assert e_big.kind is .LimitExceeded
+    let .Err(e_dim) = trace_rgba(4097u32, 1u32, tiny.view_of(), opts) else { assert false; return }
+    assert e_dim.kind is .LimitExceeded
+    // Buffer length mismatch.
+    let .Err(e_len) = trace_rgba(2u32, 2u32, tiny.view_of(), opts) else { assert false; return }
+    assert e_len.kind is .BufferLengthMismatch
+    // Non-finite option.
+    let bad_nan = TraceOpts { paths_fit: std.f32.from_bits(0x7fc0_0000u32) }
+    let .Err(e_nan) = trace_rgba(1u32, 1u32, tiny.view_of(), bad_nan) else { assert false; return }
+    assert e_nan.kind is .NonFinite
+    // Invalid color count & threshold.
+    assert trace_rgba(1u32, 1u32, tiny.view_of(), TraceOpts { mode: .Color, colors: 1u16 }) is .Err(_)
+    assert trace_rgba(1u32, 1u32, tiny.view_of(), TraceOpts { mode: .Color, colors: 65u16 }) is .Err(_)
+    assert trace_rgba(1u32, 1u32, tiny.view_of(), TraceOpts { threshold: 0u8 }) is .Err(_)
+    assert trace_rgba(1u32, 1u32, tiny.view_of(), TraceOpts { threshold: 255u8 }) is .Err(_)
+
+    // Fuel bomb guard.
+    let buf16: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 128u8)
+    let low_fuel = TraceLimits { max_fuel: 10u64 }
+    let .Err(e_fuel) = trace_rgba_with_limits(16u32, 16u32, buf16.view_of(), opts, low_fuel) else { assert false; return }
+    assert e_fuel.kind is .FuelExhausted
+
+    // Checkerboard zone-limit bomb guard.
+    let cb: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 255u8)
+    for y in 0u32..16u32 {
+        for x in 0u32..16u32 {
+            let v = if ((x + y) & 1u32) == 0u32 { 0u8 } else { 255u8 }
+            tt_set_px(mut cb, 16u32, x, y, v, v, v, 255u8)
+        }
+    }
+    let tight_z = TraceLimits { max_zones: 8u64, max_raw_zones: 16u64 }
+    let .Err(e_z) = trace_rgba_with_limits(16u32, 16u32, cb.view_of(), TraceOpts { noise_px: 0u32 }, tight_z) else { assert false; return }
+    assert e_z.kind is .LimitExceeded
+
+    // Deterministic fuzz: 120 random tiny images (1..16 px) across all modes/methods/options (0 traps!).
+    let rng = geom.Pcg32.new(0x55_77_99u64, 3u64)
+    let fuzz_lim = TraceLimits { max_dim: 64u32, max_pixels: 4096u64, max_fuel: 500_000u64 }
+    for iter in 0u64..120u64 {
+        let fw = (rng.next_u32() % 14u32) + 1u32
+        let fh = (rng.next_u32() % 14u32) + 1u32
+        let fpx = fw.to_u64() * fh.to_u64()
+        let fbuf: Vec<u8> = Vec.with_capacity(fpx * 4u64)
+        for _ in 0u64..fpx {
+            let rv = rng.next_u32()
+            fbuf.push((rv & 0xffu32).to_u8())
+            fbuf.push(((rv >> 8u32) & 0xffu32).to_u8())
+            fbuf.push(((rv >> 16u32) & 0xffu32).to_u8())
+            fbuf.push(((rv >> 24u32) & 0xffu32).to_u8())
+        }
+        let mode = match iter % 5u64 {
+            0u64 => TraceMode.BlackWhite,
+            1u64 => TraceMode.Grayscale,
+            2u64 => TraceMode.Color,
+            3u64 => TraceMode.LineArt,
+            _ => TraceMode.Silhouette,
+        }
+        let pal = match (iter / 5u64) % 3u64 {
+            0u64 => PaletteMode.Auto,
+            1u64 => PaletteMode.Limited,
+            _ => PaletteMode.FullTone,
+        }
+        let fopts = TraceOpts {
+            mode,
+            method: if (iter & 1u64) == 0u64 { .Abutting } else { .Overlapping },
+            palette: pal,
+            threshold: ((rng.next_u32() % 254u32) + 1u32).to_u8(),
+            colors: ((rng.next_u32() % 8u32) + 2u32).to_u16(),
+            grays: ((rng.next_u32() % 8u32) + 2u32).to_u16(),
+            paths_fit: (rng.next_u32() % 101u32).to_f32(),
+            corners: (rng.next_u32() % 101u32).to_f32(),
+            noise_px: rng.next_u32() % 6u32,
+            smooth_passes: (rng.next_u32() % 4u32).to_u8(),
+            prefilter: (rng.next_u32() & 1u32) == 0u32,
+            fills: !(mode is .LineArt) || (iter % 10u64 == 3u64),
+            strokes: (mode is .LineArt) || (iter % 7u64 == 0u64),
+            snap_lines: (rng.next_u32() & 1u32) == 0u32,
+            ignore_white: (rng.next_u32() & 1u32) == 0u32,
+            max_dim: 64u32,
+            seed: rng.next_u32(),
+        }
+        let r = trace_rgba_with_limits(fw, fh, fbuf.view_of(), fopts, fuzz_lim)
+        if r is .Ok(tr) {
+            for pi in 0u64..tr.paths.len() {
+                let pts = tr.paths[pi].path.pts.view_of()
+                for k in 0u64..pts.len() {
+                    assert std.f64.is_finite(pts[k].x) && std.f64.is_finite(pts[k].y)
+                }
+            }
+        }
+    }
+}

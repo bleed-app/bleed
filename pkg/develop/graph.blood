@@ -1,0 +1,2573 @@
+/// Develop pass-graph planner (`R0-R8`, `D0-D17`, and `AdjustKind.RawDevelop = 95`
+/// entry `C3b`), explicit `BDGP` v2 op-38 compute layout descriptors
+/// (`CK_RAW`, `CK_IMG`, `CK_PYR`, `CK_REDUCE`), dirty-stage invalidation,
+/// `1/8`-res global coarse pyramid + `1024^2 + 128` halo tiled export planner,
+/// byte-exact `std140` uniform packers (NaN/Inf-sanitized), 1024x1 `rgba16float`
+/// curve LUT baker, and a compact reference CPU evaluator for LLF/tone/color/
+/// tile-parity checks (full heavy CPU fallback lives in `pkg/photo_heavy`).
+namespace develop
+
+// ============================================================================
+// BDGP v2 op-38 mirrored wire constants (matches `pkg/render/rhi.blood`
+// without depending on `pkg/render`, preserving the Layer 2 acyclic DAG)
+// ============================================================================
+
+/// Canonical `AdjustKind.RawDevelop` numeric ID (verified against `doc.AdjustKind.RawDevelop`).
+pub const RAW_DEVELOP_ADJUST_ID: u32 = 95u32
+
+/// Uniform-buffer ring alignment (matches `render.UBO_ALIGN`).
+pub const UBO_ALIGN: u32 = 256u32
+/// Baseline WebGPU `maxComputeWorkgroupsPerDimension`.
+pub const DEFAULT_MAX_WG_PER_DIM: u32 = 65535u32
+/// Baseline WebGPU `maxComputeWorkgroupStorageSize` (bytes).
+pub const MAX_WG_STORAGE_BYTES: u32 = 16384u32
+/// Maximum `PointColorSwatch` entries packed into `ColorGradeUbo`.
+pub const MAX_POINT_COLORS: u32 = 8u32
+/// Tone-curve 1D LUT width (`1024 x 1 rgba16float` = 8192 bytes).
+pub const CURVE_LUT_LEN: u32 = 1024u32
+
+// Texture format IDs (exact mirror of `render.TEX_FMT_*`).
+pub const FMT_RGBA8: u8 = 0u8
+pub const FMT_RGBA16F: u8 = 3u8
+pub const FMT_RGBA32F: u8 = 4u8
+pub const FMT_R16U: u8 = 6u8
+pub const FMT_RGBA16U: u8 = 7u8
+pub const FMT_R32F: u8 = 8u8
+pub const FMT_R32U: u8 = 10u8
+pub const FMT_RG32F: u8 = 13u8
+pub const FMT_DEPTH24PLUS: u8 = 15u8
+
+// Texture dimensions (exact mirror of `render.TEX_DIM_*`).
+pub const DIM_2D: u8 = 0u8
+pub const DIM_3D: u8 = 1u8
+pub const DIM_2D_ARRAY: u8 = 2u8
+
+// Compute binding kinds (exact mirror of `render.CMP_BIND_*`).
+pub const BIND_UBO_RING: u8 = 0u8
+pub const BIND_BUF: u8 = 1u8
+pub const BIND_TEX_VIEW: u8 = 2u8
+pub const BIND_STORAGE_TEX: u8 = 3u8
+pub const BIND_SAMPLER: u8 = 4u8
+
+// Sample types (exact mirror of `render.CMP_SAMPLE_*`).
+pub const SAMPLE_FLOAT: u8 = 0u8
+pub const SAMPLE_UNFILTERABLE_FLOAT: u8 = 1u8
+pub const SAMPLE_UINT: u8 = 2u8
+pub const SAMPLE_SINT: u8 = 3u8
+pub const SAMPLE_DEPTH: u8 = 4u8
+
+// Sampler types (exact mirror of `render.CMP_SAMPLER_*`).
+pub const SAMPLER_FILTERING: u8 = 0u8
+pub const SAMPLER_NON_FILTERING: u8 = 1u8
+pub const SAMPLER_COMPARISON: u8 = 2u8
+
+// Layout entry flags (exact mirror of `render.CMP_LAYOUT_*`).
+pub const LAYOUT_HAS_DYNAMIC_OFFSET: u8 = 1u8
+pub const LAYOUT_MULTISAMPLED: u8 = 1u8
+pub const LAYOUT_READ_ONLY: u8 = 2u8
+pub const LAYOUT_READ_WRITE: u8 = 4u8
+pub const LAYOUT_UNIFORM: u8 = 8u8
+
+// Four fixed explicit compute bind-group layout IDs for Develop.
+pub const CK_RAW: u8 = 1u8
+pub const CK_IMG: u8 = 2u8
+pub const CK_PYR: u8 = 3u8
+pub const CK_REDUCE: u8 = 4u8
+pub const CK_COUNT: u8 = 4u8
+
+/// One `BDGP` v2 op-38 (`RHI_CREATE_COMPUTE_LAYOUT`) entry (5 bytes on the wire).
+@derive(Copy, Eq, Show)
+pub struct ComputeLayoutEntry {
+    pub binding: u8 = 0u8
+    pub kind: u8 = BIND_BUF
+    pub dim: u8 = DIM_2D
+    pub sample_or_fmt: u8 = 0u8
+    pub flags: u8 = 0u8
+}
+
+/// Returns `true` when `fmt` is a baseline core WebGPU storage-texture format
+/// (no `texture-formats-tier1` required).
+@inline
+pub fn is_core_storage_fmt(fmt: u8) -> bool {
+    fmt == FMT_RGBA8 || fmt == FMT_RGBA16F || fmt == FMT_RGBA32F
+        || fmt == FMT_RGBA16U || fmt == FMT_R32F || fmt == FMT_R32U || fmt == FMT_RG32F
+}
+
+/// Strict op-38 validator matching both `web/host/bd-rhi-webgpu.js` and
+/// `apps/desktop/bleed/bdgp.blood` (rejects `UNIFORM|READ_ONLY` and `READ_WRITE`
+/// on `BUF`, `READ_ONLY|READ_WRITE` on `STORAGE_TEX`, duplicate bindings, `> 16`
+/// entries, non-core storage formats, and baseline WebGPU per-stage limits).
+pub fn validate_compute_layout(entries: [ComputeLayoutEntry]) -> bool {
+    if entries.is_empty() || entries.len() > 16u64 { return false }
+    let n_stor_tex: u32 = 0u32
+    let n_stor_buf: u32 = 0u32
+    let n_samp_tex: u32 = 0u32
+    let n_samp: u32 = 0u32
+    let n_ubo: u32 = 0u32
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        for j in 0u64..i {
+            if entries[j].binding == e.binding { return false }
+        }
+        if e.dim > DIM_2D_ARRAY { return false }
+        if e.kind == BIND_UBO_RING {
+            if (e.flags & 0xfeu8) != 0u8 { return false }
+            n_ubo += 1u32
+        } else if e.kind == BIND_BUF {
+            let allowed = LAYOUT_HAS_DYNAMIC_OFFSET | LAYOUT_READ_ONLY | LAYOUT_UNIFORM
+            if (e.flags & (0xffu8 ^ allowed)) != 0u8 { return false }
+            if (e.flags & LAYOUT_UNIFORM) != 0u8 && (e.flags & LAYOUT_READ_ONLY) != 0u8 {
+                return false
+            }
+            if (e.flags & LAYOUT_UNIFORM) != 0u8 { n_ubo += 1u32 } else { n_stor_buf += 1u32 }
+        } else if e.kind == BIND_TEX_VIEW {
+            if (e.flags & 0xfeu8) != 0u8 { return false }
+            if e.sample_or_fmt > SAMPLE_DEPTH { return false }
+            if (e.flags & LAYOUT_MULTISAMPLED) != 0u8 && (e.dim != DIM_2D || e.sample_or_fmt == SAMPLE_FLOAT) {
+                return false
+            }
+            n_samp_tex += 1u32
+        } else if e.kind == BIND_STORAGE_TEX {
+            let rw = LAYOUT_READ_ONLY | LAYOUT_READ_WRITE
+            if (e.flags & (0xffu8 ^ rw)) != 0u8 { return false }
+            if (e.flags & rw) == rw { return false }
+            if !is_core_storage_fmt(e.sample_or_fmt) || e.sample_or_fmt == FMT_DEPTH24PLUS {
+                return false
+            }
+            if (e.flags & LAYOUT_READ_WRITE) != 0u8 && e.sample_or_fmt != FMT_R32F && e.sample_or_fmt != FMT_R32U {
+                return false
+            }
+            n_stor_tex += 1u32
+        } else if e.kind == BIND_SAMPLER {
+            if e.flags != 0u8 || e.sample_or_fmt > SAMPLER_COMPARISON { return false }
+            n_samp += 1u32
+        } else {
+            return false
+        }
+    }
+    n_stor_tex <= 4u32 && n_stor_buf <= 8u32 && n_samp_tex <= 16u32 && n_samp <= 16u32 && n_ubo <= 12u32
+}
+
+/// Returns the explicit op-38 bind-group-layout entries for `CK_RAW`..`CK_REDUCE`.
+pub fn compute_layout_entries(layout_id: u8) -> Vec<ComputeLayoutEntry> {
+    match layout_id {
+        CK_RAW => [
+            ComputeLayoutEntry { binding: 0u8, kind: BIND_UBO_RING, dim: DIM_2D, sample_or_fmt: 0u8, flags: LAYOUT_HAS_DYNAMIC_OFFSET },
+            ComputeLayoutEntry { binding: 1u8, kind: BIND_TEX_VIEW, dim: DIM_2D, sample_or_fmt: SAMPLE_UINT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 2u8, kind: BIND_TEX_VIEW, dim: DIM_2D, sample_or_fmt: SAMPLE_UNFILTERABLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 3u8, kind: BIND_TEX_VIEW, dim: DIM_2D, sample_or_fmt: SAMPLE_UNFILTERABLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 4u8, kind: BIND_BUF, dim: DIM_2D, sample_or_fmt: 0u8, flags: LAYOUT_READ_ONLY },
+            ComputeLayoutEntry { binding: 5u8, kind: BIND_STORAGE_TEX, dim: DIM_2D, sample_or_fmt: FMT_R32F, flags: 0u8 },
+            ComputeLayoutEntry { binding: 6u8, kind: BIND_STORAGE_TEX, dim: DIM_2D, sample_or_fmt: FMT_RGBA16F, flags: 0u8 },
+        ],
+        CK_IMG => [
+            ComputeLayoutEntry { binding: 0u8, kind: BIND_UBO_RING, dim: DIM_2D, sample_or_fmt: 0u8, flags: LAYOUT_HAS_DYNAMIC_OFFSET },
+            ComputeLayoutEntry { binding: 1u8, kind: BIND_TEX_VIEW, dim: DIM_2D, sample_or_fmt: SAMPLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 2u8, kind: BIND_TEX_VIEW, dim: DIM_2D, sample_or_fmt: SAMPLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 3u8, kind: BIND_TEX_VIEW, dim: DIM_2D, sample_or_fmt: SAMPLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 4u8, kind: BIND_TEX_VIEW, dim: DIM_3D, sample_or_fmt: SAMPLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 5u8, kind: BIND_SAMPLER, dim: DIM_2D, sample_or_fmt: SAMPLER_FILTERING, flags: 0u8 },
+            ComputeLayoutEntry { binding: 6u8, kind: BIND_BUF, dim: DIM_2D, sample_or_fmt: 0u8, flags: LAYOUT_READ_ONLY },
+            ComputeLayoutEntry { binding: 7u8, kind: BIND_STORAGE_TEX, dim: DIM_2D, sample_or_fmt: FMT_RGBA16F, flags: 0u8 },
+        ],
+        CK_PYR => [
+            ComputeLayoutEntry { binding: 0u8, kind: BIND_UBO_RING, dim: DIM_2D, sample_or_fmt: 0u8, flags: LAYOUT_HAS_DYNAMIC_OFFSET },
+            ComputeLayoutEntry { binding: 1u8, kind: BIND_TEX_VIEW, dim: DIM_2D, sample_or_fmt: SAMPLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 2u8, kind: BIND_TEX_VIEW, dim: DIM_2D, sample_or_fmt: SAMPLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 3u8, kind: BIND_TEX_VIEW, dim: DIM_2D_ARRAY, sample_or_fmt: SAMPLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 4u8, kind: BIND_TEX_VIEW, dim: DIM_2D_ARRAY, sample_or_fmt: SAMPLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 5u8, kind: BIND_SAMPLER, dim: DIM_2D, sample_or_fmt: SAMPLER_FILTERING, flags: 0u8 },
+            ComputeLayoutEntry { binding: 6u8, kind: BIND_STORAGE_TEX, dim: DIM_2D, sample_or_fmt: FMT_RGBA16F, flags: 0u8 },
+            ComputeLayoutEntry { binding: 7u8, kind: BIND_STORAGE_TEX, dim: DIM_2D_ARRAY, sample_or_fmt: FMT_RGBA16F, flags: 0u8 },
+        ],
+        CK_REDUCE => [
+            ComputeLayoutEntry { binding: 0u8, kind: BIND_UBO_RING, dim: DIM_2D, sample_or_fmt: 0u8, flags: LAYOUT_HAS_DYNAMIC_OFFSET },
+            ComputeLayoutEntry { binding: 1u8, kind: BIND_TEX_VIEW, dim: DIM_2D, sample_or_fmt: SAMPLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 2u8, kind: BIND_TEX_VIEW, dim: DIM_2D, sample_or_fmt: SAMPLE_UNFILTERABLE_FLOAT, flags: 0u8 },
+            ComputeLayoutEntry { binding: 3u8, kind: BIND_BUF, dim: DIM_2D, sample_or_fmt: 0u8, flags: LAYOUT_READ_ONLY },
+            // Read-write storage buffer uses `flags = 0` (NOT `LAYOUT_READ_WRITE`).
+            ComputeLayoutEntry { binding: 4u8, kind: BIND_BUF, dim: DIM_2D, sample_or_fmt: 0u8, flags: 0u8 },
+        ],
+        _ => [],
+    }
+}
+
+pub fn all_compute_layouts() -> [u8; 4] {
+    [CK_RAW, CK_IMG, CK_PYR, CK_REDUCE]
+}
+
+// ============================================================================
+// Exact `std140` UBO byte sizes (all multiples of 16 B; match WGSL structs)
+// ============================================================================
+
+pub const UBO_RAW_PREP: u32 = 160u32
+pub const UBO_RAW_CA_NR: u32 = 64u32
+pub const UBO_HL_RECON: u32 = 80u32
+pub const UBO_DEMOSAIC: u32 = 48u32
+pub const UBO_INPUT_ROMM: u32 = 112u32
+pub const UBO_DCP_COLOR: u32 = 224u32
+pub const UBO_NR_DEFRINGE: u32 = 80u32
+pub const UBO_DEHAZE: u32 = 64u32
+pub const UBO_LLF: u32 = 96u32
+pub const UBO_COLOR_GRADE: u32 = 960u32
+pub const UBO_SHARPEN: u32 = 48u32
+pub const UBO_WARP_GEOM: u32 = 176u32
+pub const UBO_FINISH_OUT: u32 = 208u32
+pub const UBO_HIST_REDUCE: u32 = 32u32
+
+// Shader flag bitmasks (shared between packers and WGSL).
+pub const RP_FLAG_FLOAT_IN: u32 = 1u32 << 0u32
+pub const RP_FLAG_HAS_LIN: u32 = 1u32 << 1u32
+pub const RP_FLAG_HAS_DELTA_HV: u32 = 1u32 << 2u32
+pub const RP_FLAG_HAS_GAIN_MAP: u32 = 1u32 << 3u32
+pub const RP_FLAG_HAS_POLY: u32 = 1u32 << 4u32
+pub const RP_FLAG_HOT_PX: u32 = 1u32 << 5u32
+pub const RP_FLAG_HAS_BAD_CONST: u32 = 1u32 << 6u32
+pub const RP_FLAG_CLIP_OP2: u32 = 1u32 << 7u32
+pub const RP_FLAG_HAS_ROWCOL_OP2: u32 = 1u32 << 8u32
+pub const RP_FLAG_MONO: u32 = 1u32 << 9u32
+
+pub const RCN_FLAG_CA: u32 = 1u32 << 0u32
+pub const RCN_FLAG_NR: u32 = 1u32 << 1u32
+pub const RCN_FLAG_MONO: u32 = 1u32 << 2u32
+
+pub const HL_FLAG_USE_STATS_BUF: u32 = 1u32 << 0u32
+pub const HL_FLAG_MONO: u32 = 1u32 << 1u32
+
+pub const DM_FLAG_MONO: u32 = 1u32 << 0u32
+pub const DM_FLAG_XTRANS: u32 = 1u32 << 1u32
+pub const DM_FLAG_REFINE: u32 = 1u32 << 2u32
+
+pub const IN_FLAG_PREMUL: u32 = 1u32 << 0u32
+pub const IN_FLAG_HAS_VIG: u32 = 1u32 << 1u32
+
+pub const DCP_FLAG_HAS_HSM: u32 = 1u32 << 0u32
+pub const DCP_FLAG_HAS_GAIN_MAP: u32 = 1u32 << 1u32
+pub const DCP_FLAG_HAS_VIG: u32 = 1u32 << 2u32
+pub const DCP_FLAG_HAS_POLY: u32 = 1u32 << 3u32
+pub const DCP_FLAG_CLIP_OP3: u32 = 1u32 << 4u32
+pub const DCP_FLAG_HAS_GTM: u32 = 1u32 << 5u32
+pub const DCP_FLAG_MONO: u32 = 1u32 << 6u32
+
+pub const NR_FLAG_LUMA: u32 = 1u32 << 0u32
+pub const NR_FLAG_COLOR: u32 = 1u32 << 1u32
+pub const NR_FLAG_DEFRINGE: u32 = 1u32 << 2u32
+pub const NR_FLAG_PREVIEW_MASK: u32 = 1u32 << 3u32
+
+pub const DH_FLAG_USE_AIRLIGHT_BUF: u32 = 1u32 << 0u32
+
+pub const LLF_FLAG_HDR: u32 = 1u32 << 0u32
+pub const LLF_FLAG_COARSEST: u32 = 1u32 << 1u32
+pub const LLF_FLAG_STITCH_GLOBAL: u32 = 1u32 << 2u32
+pub const LLF_FLAG_LOCAL_GAINS: u32 = 1u32 << 3u32
+pub const LLF_FLAG_SKIP_2D: u32 = 1u32 << 4u32
+
+pub const CG_FLAG_HAS_LOOK_LUT: u32 = 1u32 << 0u32
+pub const CG_FLAG_HAS_PROF_CURVE: u32 = 1u32 << 1u32
+pub const CG_FLAG_HAS_CURVE_LUT: u32 = 1u32 << 2u32
+pub const CG_FLAG_BW_MODE: u32 = 1u32 << 3u32
+pub const CG_FLAG_HDR_MODE: u32 = 1u32 << 4u32
+pub const CG_FLAG_LOOK_SRGB_V: u32 = 1u32 << 5u32
+pub const CG_FLAG_EN_CURVE: u32 = 1u32 << 6u32
+pub const CG_FLAG_EN_MIXER: u32 = 1u32 << 7u32
+pub const CG_FLAG_EN_GRADE: u32 = 1u32 << 8u32
+
+pub const SH_FLAG_PREVIEW_MASK: u32 = 1u32 << 0u32
+pub const SH_FLAG_PREVIEW_EDGES: u32 = 1u32 << 1u32
+
+pub const WG_FLAG_LANCZOS3: u32 = 1u32 << 0u32
+pub const WG_FLAG_FISHEYE: u32 = 1u32 << 1u32
+pub const WG_FLAG_HAS_DIST: u32 = 1u32 << 2u32
+pub const WG_FLAG_HAS_TCA: u32 = 1u32 << 3u32
+pub const WG_FLAG_CLAMP_BORDER: u32 = 1u32 << 4u32
+
+pub const FO_FLAG_HDR: u32 = 1u32 << 0u32
+pub const FO_FLAG_SDR_PREVIEW: u32 = 1u32 << 1u32
+pub const FO_FLAG_DITHER_8BIT: u32 = 1u32 << 2u32
+pub const FO_FLAG_VIS_HDR: u32 = 1u32 << 3u32
+pub const FO_FLAG_CLIP_WARN: u32 = 1u32 << 4u32
+pub const FO_FLAG_PREMUL_OUT: u32 = 1u32 << 5u32
+pub const FO_FLAG_HAS_VIG: u32 = 1u32 << 6u32
+pub const FO_FLAG_HAS_GRAIN: u32 = 1u32 << 7u32
+pub const FO_FLAG_HAS_SDR_REND: u32 = 1u32 << 8u32
+
+/// Bayer 2x2 CFA phase codes (`0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR`).
+pub const CFA_RGGB: u32 = 0u32
+pub const CFA_GRBG: u32 = 1u32
+pub const CFA_GBRG: u32 = 2u32
+pub const CFA_BGGR: u32 = 3u32
+
+// ============================================================================
+// Stages, Kernels, and Dirty-Stage Invalidation
+// ============================================================================
+
+/// Pipeline stages in strict execution order (C-M9: `MaskGeom` `C7a` runs before
+/// `NrDefringe` `C5`; `MaskRange` `C7b` runs after global-only `LlfTone` `C8`).
+@derive(Copy, Eq, Ord, Show)
+pub enum DevStage {
+    RawPrep      // C0:  R0-R3
+    RawCaNr      // C1:  R4
+    HlRecon      // C2:  R5
+    Demosaic     // C3:  R6  [CACHE: demosaiced linear camera-RGB]
+    InputToRomm  // C3b: D0  [RawDevelop = 95 / rendered / Linear DNG entry]
+    DcpColor     // C4:  R7-R8, D0-D2
+    MaskGeom     // C7a: D12 geometric masks (reserved for W6.5)
+    NrDefringe   // C5:  D3-D4 [CACHE: pre_tone]
+    Dehaze       // C6:  D5
+    LlfTone      // C8:  D6
+    MaskRange    // C7b: D12 range masks (reserved for W6.5)
+    ColorGrade   // C9:  D7-D11
+    Sharpen      // C10: D13
+    WarpGeom     // C11: D14
+    LensBlur     // C12: D15 (reserved for W6.5)
+    FinishOut    // C13: D16-D17
+    Histogram    // C13b: D17 stats
+}
+
+pub const DEV_STAGE_COUNT: u32 = 17u32
+
+pub fn DevStage.index(s: DevStage) -> u32 {
+    match s {
+        .RawPrep => 0u32, .RawCaNr => 1u32, .HlRecon => 2u32, .Demosaic => 3u32,
+        .InputToRomm => 4u32, .DcpColor => 5u32, .MaskGeom => 6u32, .NrDefringe => 7u32,
+        .Dehaze => 8u32, .LlfTone => 9u32, .MaskRange => 10u32, .ColorGrade => 11u32,
+        .Sharpen => 12u32, .WarpGeom => 13u32, .LensBlur => 14u32, .FinishOut => 15u32,
+        .Histogram => 16u32,
+    }
+}
+
+pub fn DevStage.from_index(i: u32) -> Option<DevStage> {
+    match i {
+        0u32 => .Some(.RawPrep), 1u32 => .Some(.RawCaNr), 2u32 => .Some(.HlRecon),
+        3u32 => .Some(.Demosaic), 4u32 => .Some(.InputToRomm), 5u32 => .Some(.DcpColor),
+        6u32 => .Some(.MaskGeom), 7u32 => .Some(.NrDefringe), 8u32 => .Some(.Dehaze),
+        9u32 => .Some(.LlfTone), 10u32 => .Some(.MaskRange), 11u32 => .Some(.ColorGrade),
+        12u32 => .Some(.Sharpen), 13u32 => .Some(.WarpGeom), 14u32 => .Some(.LensBlur),
+        15u32 => .Some(.FinishOut), 16u32 => .Some(.Histogram),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn DevStage.bit(s: DevStage) -> u32 { 1u32 << s.index() }
+
+/// Returns `true` for RAW-only stages `R0-R6` skipped by `RawDevelop` (95) `C3b`.
+@inline
+pub fn DevStage.is_raw_cfa(s: DevStage) -> bool { s.index() <= 3u32 }
+
+/// Returns `true` for stages owned by `W6.5` (planned as deferred slots in `W3.6`).
+@inline
+pub fn DevStage.is_deferred_w6(s: DevStage) -> bool {
+    s is .MaskGeom || s is .MaskRange || s is .LensBlur
+}
+
+/// All 26 baseline WebGPU compute kernels in `pkg/develop/shaders_wgsl.blood`.
+@derive(Copy, Eq, Show)
+pub enum KernelKind {
+    RawPrep
+    RawCaNr
+    HlOpposedStats
+    HlRecon
+    HlInpaintPyr
+    DemosaicHalf
+    DemosaicMalvar
+    DemosaicGbtfDir
+    DemosaicGbtfGreen
+    DemosaicGbtfColor
+    InputToRomm
+    DcpColor
+    NrDefringe
+    DehazeDark
+    DehazeAirlight
+    DehazeGuided
+    DehazeApply
+    LlfRemap
+    LlfDown
+    LlfCollapse
+    LlfReconstruct
+    ColorGrade
+    Sharpen
+    WarpGeom
+    FinishOut
+    HistReduce
+}
+
+pub const KERNEL_COUNT: u32 = 26u32
+
+pub fn all_kernels() -> [KernelKind; 26] {
+    [
+        .RawPrep, .RawCaNr, .HlOpposedStats, .HlRecon, .HlInpaintPyr,
+        .DemosaicHalf, .DemosaicMalvar, .DemosaicGbtfDir, .DemosaicGbtfGreen, .DemosaicGbtfColor,
+        .InputToRomm, .DcpColor, .NrDefringe,
+        .DehazeDark, .DehazeAirlight, .DehazeGuided, .DehazeApply,
+        .LlfRemap, .LlfDown, .LlfCollapse, .LlfReconstruct,
+        .ColorGrade, .Sharpen, .WarpGeom, .FinishOut, .HistReduce,
+    ]
+}
+
+pub fn KernelKind.to_u32(k: KernelKind) -> u32 {
+    match k {
+        .RawPrep => 0u32, .RawCaNr => 1u32, .HlOpposedStats => 2u32, .HlRecon => 3u32,
+        .HlInpaintPyr => 4u32, .DemosaicHalf => 5u32, .DemosaicMalvar => 6u32,
+        .DemosaicGbtfDir => 7u32, .DemosaicGbtfGreen => 8u32, .DemosaicGbtfColor => 9u32,
+        .InputToRomm => 10u32, .DcpColor => 11u32, .NrDefringe => 12u32,
+        .DehazeDark => 13u32, .DehazeAirlight => 14u32, .DehazeGuided => 15u32,
+        .DehazeApply => 16u32, .LlfRemap => 17u32, .LlfDown => 18u32,
+        .LlfCollapse => 19u32, .LlfReconstruct => 20u32, .ColorGrade => 21u32,
+        .Sharpen => 22u32, .WarpGeom => 23u32, .FinishOut => 24u32, .HistReduce => 25u32,
+    }
+}
+
+pub fn KernelKind.name(k: KernelKind) -> str {
+    match k {
+        .RawPrep => "raw_prep", .RawCaNr => "raw_ca_nr",
+        .HlOpposedStats => "hl_opposed_stats", .HlRecon => "hl_recon",
+        .HlInpaintPyr => "hl_inpaint_pyr", .DemosaicHalf => "demosaic_half",
+        .DemosaicMalvar => "demosaic_malvar", .DemosaicGbtfDir => "demosaic_gbtf_dir",
+        .DemosaicGbtfGreen => "demosaic_gbtf_green", .DemosaicGbtfColor => "demosaic_gbtf_color",
+        .InputToRomm => "input_to_romm", .DcpColor => "dcp_color",
+        .NrDefringe => "nr_defringe", .DehazeDark => "dehaze_dark",
+        .DehazeAirlight => "dehaze_airlight", .DehazeGuided => "dehaze_guided",
+        .DehazeApply => "dehaze_apply", .LlfRemap => "llf_remap",
+        .LlfDown => "llf_down", .LlfCollapse => "llf_collapse",
+        .LlfReconstruct => "llf_reconstruct", .ColorGrade => "color_grade",
+        .Sharpen => "sharpen", .WarpGeom => "warp_geom",
+        .FinishOut => "finish_out", .HistReduce => "hist_reduce",
+    }
+}
+
+pub fn KernelKind.layout_id(k: KernelKind) -> u8 {
+    match k {
+        .RawPrep | .RawCaNr | .HlRecon
+        | .DemosaicHalf | .DemosaicMalvar
+        | .DemosaicGbtfDir | .DemosaicGbtfGreen | .DemosaicGbtfColor => CK_RAW,
+        .HlOpposedStats | .DehazeAirlight | .HistReduce => CK_REDUCE,
+        .LlfRemap | .LlfDown | .LlfCollapse | .LlfReconstruct => CK_PYR,
+        .HlInpaintPyr | .InputToRomm | .DcpColor | .NrDefringe
+        | .DehazeDark | .DehazeGuided | .DehazeApply
+        | .ColorGrade | .Sharpen | .WarpGeom | .FinishOut => CK_IMG,
+    }
+}
+
+pub fn KernelKind.ubo_bytes(k: KernelKind) -> u32 {
+    match k {
+        .RawPrep => UBO_RAW_PREP,
+        .RawCaNr => UBO_RAW_CA_NR,
+        .HlOpposedStats | .HlRecon | .HlInpaintPyr => UBO_HL_RECON,
+        .DemosaicHalf | .DemosaicMalvar
+        | .DemosaicGbtfDir | .DemosaicGbtfGreen | .DemosaicGbtfColor => UBO_DEMOSAIC,
+        .InputToRomm => UBO_INPUT_ROMM,
+        .DcpColor => UBO_DCP_COLOR,
+        .NrDefringe => UBO_NR_DEFRINGE,
+        .DehazeDark | .DehazeAirlight | .DehazeGuided | .DehazeApply => UBO_DEHAZE,
+        .LlfRemap | .LlfDown | .LlfCollapse | .LlfReconstruct => UBO_LLF,
+        .ColorGrade => UBO_COLOR_GRADE,
+        .Sharpen => UBO_SHARPEN,
+        .WarpGeom => UBO_WARP_GEOM,
+        .FinishOut => UBO_FINISH_OUT,
+        .HistReduce => UBO_HIST_REDUCE,
+    }
+}
+
+pub fn KernelKind.stage(k: KernelKind) -> DevStage {
+    match k {
+        .RawPrep => .RawPrep,
+        .RawCaNr => .RawCaNr,
+        .HlOpposedStats | .HlRecon | .HlInpaintPyr => .HlRecon,
+        .DemosaicHalf | .DemosaicMalvar
+        | .DemosaicGbtfDir | .DemosaicGbtfGreen | .DemosaicGbtfColor => .Demosaic,
+        .InputToRomm => .InputToRomm,
+        .DcpColor => .DcpColor,
+        .NrDefringe => .NrDefringe,
+        .DehazeDark | .DehazeAirlight | .DehazeGuided | .DehazeApply => .Dehaze,
+        .LlfRemap | .LlfDown | .LlfCollapse | .LlfReconstruct => .LlfTone,
+        .ColorGrade => .ColorGrade,
+        .Sharpen => .Sharpen,
+        .WarpGeom => .WarpGeom,
+        .FinishOut => .FinishOut,
+        .HistReduce => .Histogram,
+    }
+}
+
+/// Workgroup size `(x, y, z)` for every kernel (all `16x16x1 = 256` invocations).
+@inline
+pub fn KernelKind.workgroup_size(_k: KernelKind) -> [u32; 3] {
+    [16u32, 16u32, 1u32]
+}
+
+/// Required sensor-pixel halo for a clean-room `DemosaicMode`.
+pub fn demosaic_halo(m: doc.DemosaicMode) -> u32 {
+    match m {
+        .Half => 0u32,
+        .Fast => 2u32,
+        .Balanced => 6u32,
+        .Detail => 10u32,
+        .LowNoise => 6u32,
+        .XTransFast => 3u32,
+        .XTransDetail => 18u32,
+    }
+}
+
+/// Resolves a `DemosaicMode` to the `W3.6` GPU kernel mode and returns
+/// `(effective, was_substituted)`. `Detail`/`LowNoise`/`XTrans*` arrive in `W6.5`.
+pub fn resolve_w3_demosaic(m: doc.DemosaicMode) -> (doc.DemosaicMode, bool) {
+    match m {
+        .Half => (.Half, false),
+        .Fast => (.Fast, false),
+        .Balanced => (.Balanced, false),
+        .Detail | .LowNoise => (.Balanced, true),
+        .XTransFast | .XTransDetail => (.Half, true),
+    }
+}
+
+/// Computes `RHI_DISPATCH` workgroup counts, returning `.None` if any dimension
+/// exceeds `max_wg_per_dim` (never silently clamps, per `BDGP` v2 op 33).
+pub fn dispatch_groups(
+    w: u32,
+    h: u32,
+    z: u32,
+    wg: [u32; 3],
+    max_wg_per_dim: u32 = 65535u32,
+) -> Option<[u32; 3]> {
+    if w == 0u32 || h == 0u32 || z == 0u32 { return .Some([0u32, 0u32, 0u32]) }
+    let wx = if wg[0] == 0u32 { 1u64 } else { wg[0].to_u64() }
+    let wy = if wg[1] == 0u32 { 1u64 } else { wg[1].to_u64() }
+    let wz = if wg[2] == 0u32 { 1u64 } else { wg[2].to_u64() }
+    let gx = (w.to_u64() + wx - 1u64) / wx
+    let gy = (h.to_u64() + wy - 1u64) / wy
+    let gz = (z.to_u64() + wz - 1u64) / wz
+    let lim = max_wg_per_dim.to_u64()
+    if gx > lim || gy > lim || gz > lim { return .None }
+    .Some([gx.to_u32(), gy.to_u32(), gz.to_u32()])
+}
+
+/// Bitmask of invalidated `DevStage`s (propagated downstream to `Histogram`).
+@derive(Copy, Eq, Show)
+pub struct DirtyMask {
+    pub bits: u32 = 0u32
+}
+
+pub const DIRTY_ALL_BITS: u32 = (1u32 << 17u32) - 1u32
+
+pub fn DirtyMask.none() -> DirtyMask { DirtyMask { bits: 0u32 } }
+pub fn DirtyMask.all() -> DirtyMask { DirtyMask { bits: DIRTY_ALL_BITS } }
+pub fn DirtyMask.is_empty(d: DirtyMask) -> bool { d.bits == 0u32 }
+pub fn DirtyMask.has(d: DirtyMask, s: DevStage) -> bool { (d.bits & s.bit()) != 0u32 }
+
+/// Marks `s` and every downstream stage dirty.
+pub fn DirtyMask.from_stage(s: DevStage) -> DirtyMask {
+    let idx = s.index()
+    let lo = (1u32 << idx) - 1u32
+    DirtyMask { bits: DIRTY_ALL_BITS & (DIRTY_ALL_BITS ^ lo) }
+}
+
+pub fn DirtyMask.mark(mut d: DirtyMask, s: DevStage) {
+    d.bits = d.bits | DirtyMask.from_stage(s).bits
+}
+
+pub fn DirtyMask.earliest(d: DirtyMask) -> Option<DevStage> {
+    for i in 0u32..DEV_STAGE_COUNT {
+        if (d.bits & (1u32 << i)) != 0u32 { return DevStage.from_index(i) }
+    }
+    .None
+}
+
+/// Context for dirty-stage invalidation (avoids transposed boolean flags).
+@derive(Copy, Eq, Show)
+pub struct DirtyOptions {
+    pub is_raw: bool = true
+    pub wb_gain_delta: f64 = 0.0
+    pub wb_dragging: bool = false
+    pub has_clipped_hl: bool = false
+    pub wb_redemosaic: bool = false
+}
+
+/// Maps a single `doc.DevParam` to the earliest `DevStage` it invalidates.
+pub fn stage_for_param(p: doc.DevParam, options: DirtyOptions = DirtyOptions {}) -> DevStage {
+    let id = p.id
+    let is_raw = options.is_raw
+    let in_stage: DevStage = if is_raw { .DcpColor } else { .InputToRomm }
+    if id == 7u16 || id == 8u16 { return if is_raw { .RawCaNr } else { in_stage } }
+    if id == 6u16 { return if is_raw { .HlRecon } else { in_stage } }
+    if id == 5u16 { return if is_raw { .Demosaic } else { in_stage } }
+    if id == 20u16 || id == 21u16 || id == 22u16 {
+        let redo = options.wb_redemosaic || (!options.wb_dragging && options.has_clipped_hl && options.wb_gain_delta > WB_REDEMOSAIC_THRESHOLD)
+        return if is_raw && redo { .HlRecon } else { in_stage }
+    }
+    if id == 1u16 || id == 2u16 || id == 9u16 || id == 23u16
+        || id == 144u16 || id == 146u16 || id == 147u16
+        || (id >= 200u16 && id <= 206u16) {
+        return in_stage
+    }
+    if id == 242u16 { return .MaskGeom }
+    if (id >= 124u16 && id <= 129u16) || (id >= 148u16 && id <= 153u16) {
+        return .NrDefringe
+    }
+    if id == 31u16 { return .Dehaze }
+    if (id >= 24u16 && id <= 30u16) || id == 220u16 {
+        return .LlfTone
+    }
+    if id == 3u16 || id == 4u16 || id == 32u16 || id == 33u16
+        || (id >= 40u16 && id <= 113u16) || id == 221u16 {
+        return .ColorGrade
+    }
+    if id >= 120u16 && id <= 123u16 { return .Sharpen }
+    if (id >= 140u16 && id <= 143u16) || id == 145u16 || (id >= 160u16 && id <= 175u16) {
+        return .WarpGeom
+    }
+    if id >= 210u16 && id <= 218u16 { return .LensBlur }
+    if (id >= 180u16 && id <= 189u16) || (id >= 222u16 && id <= 228u16) {
+        return .FinishOut
+    }
+    if id == 240u16 || id == 241u16 { return in_stage }
+    in_stage
+}
+
+/// Computes `DirtyMask` from a sparse `doc.DevDelta`.
+pub fn dirty_from_delta(delta: doc.DevDelta, options: DirtyOptions = DirtyOptions {}) -> DirtyMask {
+    let m = DirtyMask.none()
+    for i in 0u64..delta.entries.len() {
+        m.mark(stage_for_param(delta.entries[i].param, options))
+    }
+    m
+}
+
+/// Computes the minimal `DirtyMask` between two `DevelopSettings` snapshots.
+/// Scrubbing `exposure` never invalidates `R0-R6`; dragging WB folds `diag(1/wb0)`
+/// into `DcpColor` until `!options.wb_dragging && options.has_clipped_hl && options.wb_gain_delta > 0.05`.
+pub fn dirty_between(
+    prev: doc.DevelopSettings,
+    next: doc.DevelopSettings,
+    options: DirtyOptions = DirtyOptions {},
+) -> DirtyMask {
+    let is_raw = next.is_raw
+    let in_stage: DevStage = if is_raw { .DcpColor } else { .InputToRomm }
+    let m = DirtyMask.none()
+    if prev.is_raw != next.is_raw || prev.raw_asset != next.raw_asset {
+        m.mark(if is_raw { .RawPrep } else { .InputToRomm })
+        return m
+    }
+    if is_raw {
+        if prev.raw_ca != next.raw_ca || prev.raw_nr != next.raw_nr { m.mark(.RawCaNr) }
+        if prev.highlight_mode != next.highlight_mode { m.mark(.HlRecon) }
+        if prev.demosaic != next.demosaic { m.mark(.Demosaic) }
+    }
+    let wb_changed = prev.wb_preset != next.wb_preset || prev.temp != next.temp || prev.tint != next.tint
+    if wb_changed {
+        let redo = is_raw && (options.wb_redemosaic || (!options.wb_dragging && options.has_clipped_hl && options.wb_gain_delta > WB_REDEMOSAIC_THRESHOLD))
+        m.mark(if redo { .HlRecon } else { in_stage })
+    }
+    // Section enable toggles.
+    let sec_diff = prev.section_enabled ^ next.section_enabled
+    if sec_diff != 0u16 {
+        if (sec_diff & (doc.DevSection.Profile.bit() | doc.DevSection.Basic.bit()
+            | doc.DevSection.Calibration.bit() | doc.DevSection.Optics.bit()
+            | doc.DEV_SEC_BIT_RETOUCH | doc.DEV_SEC_BIT_RED_EYE)) != 0u16 {
+            m.mark(in_stage)
+        }
+        if (sec_diff & doc.DEV_SEC_BIT_MASKS) != 0u16 { m.mark(.MaskGeom) }
+        if (sec_diff & doc.DevSection.Detail.bit()) != 0u16 { m.mark(.NrDefringe) }
+        if (sec_diff & (doc.DevSection.ToneCurve.bit() | doc.DevSection.ColorMixer.bit()
+            | doc.DevSection.ColorGrading.bit())) != 0u16 {
+            m.mark(.ColorGrade)
+        }
+        if (sec_diff & doc.DevSection.Geometry.bit()) != 0u16 { m.mark(.WarpGeom) }
+        if (sec_diff & doc.DevSection.LensBlur.bit()) != 0u16 { m.mark(.LensBlur) }
+        if (sec_diff & doc.DevSection.Effects.bit()) != 0u16 { m.mark(.FinishOut) }
+    }
+    if prev.profile_id != next.profile_id || prev.profile_amount != next.profile_amount
+        || prev.dcp_asset != next.dcp_asset || prev.exposure != next.exposure
+        || prev.cal_shadow_tint != next.cal_shadow_tint
+        || prev.cal_r != next.cal_r || prev.cal_g != next.cal_g || prev.cal_b != next.cal_b
+        || prev.lens_vig_amt != next.lens_vig_amt || prev.manual_vig != next.manual_vig
+        || prev.manual_vig_mid != next.manual_vig_mid
+        || prev.retouch_spots != next.retouch_spots || prev.red_eye != next.red_eye {
+        m.mark(in_stage)
+    }
+    if prev.masks != next.masks { m.mark(.MaskGeom) }
+    if prev.nr_luma != next.nr_luma || prev.nr_luma_detail != next.nr_luma_detail
+        || prev.nr_luma_contrast != next.nr_luma_contrast
+        || prev.nr_color != next.nr_color || prev.nr_color_detail != next.nr_color_detail
+        || prev.nr_color_smooth != next.nr_color_smooth
+        || prev.defringe_purple != next.defringe_purple || prev.defringe_purple_hue != next.defringe_purple_hue
+        || prev.defringe_green != next.defringe_green || prev.defringe_green_hue != next.defringe_green_hue {
+        m.mark(.NrDefringe)
+    }
+    if prev.dehaze != next.dehaze { m.mark(.Dehaze) }
+    if prev.contrast != next.contrast || prev.highlights != next.highlights
+        || prev.shadows != next.shadows || prev.whites != next.whites || prev.blacks != next.blacks
+        || prev.texture != next.texture || prev.clarity != next.clarity
+        || prev.hdr_mode != next.hdr_mode {
+        m.mark(.LlfTone)
+    }
+    if prev.look_id != next.look_id || prev.lut_asset != next.lut_asset
+        || prev.curve != next.curve || prev.bw_mode != next.bw_mode
+        || prev.hsl_h != next.hsl_h || prev.hsl_s != next.hsl_s || prev.hsl_l != next.hsl_l
+        || prev.bw_mix != next.bw_mix || prev.point_colors != next.point_colors
+        || prev.grade_sh != next.grade_sh || prev.grade_mid != next.grade_mid
+        || prev.grade_hi != next.grade_hi || prev.grade_global != next.grade_global
+        || prev.grade_blending != next.grade_blending || prev.grade_balance != next.grade_balance
+        || prev.vibrance != next.vibrance || prev.saturation != next.saturation
+        || prev.headroom != next.headroom {
+        m.mark(.ColorGrade)
+    }
+    if prev.sharp_amount != next.sharp_amount || prev.sharp_radius != next.sharp_radius
+        || prev.sharp_detail != next.sharp_detail || prev.sharp_mask != next.sharp_mask {
+        m.mark(.Sharpen)
+    }
+    if prev.use_embedded_lens != next.use_embedded_lens || prev.lens_profile_id != next.lens_profile_id
+        || prev.lcp_asset != next.lcp_asset || prev.lens_dist_amt != next.lens_dist_amt
+        || prev.remove_ca != next.remove_ca || prev.manual_dist != next.manual_dist
+        || prev.perspective != next.perspective || prev.guides != next.guides
+        || prev.stored_homography != next.stored_homography
+        || prev.geom_vert != next.geom_vert || prev.geom_horiz != next.geom_horiz
+        || prev.geom_rot != next.geom_rot || prev.geom_aspect != next.geom_aspect
+        || prev.geom_scale != next.geom_scale || prev.geom_ox != next.geom_ox
+        || prev.geom_oy != next.geom_oy || prev.constrain_crop != next.constrain_crop
+        || prev.crop != next.crop || prev.crop_angle != next.crop_angle {
+        m.mark(.WarpGeom)
+    }
+    if prev.blur_enabled != next.blur_enabled || prev.blur_amount != next.blur_amount
+        || prev.blur_range != next.blur_range || prev.blur_shape != next.blur_shape
+        || prev.blur_boost != next.blur_boost || prev.blur_cat_eye != next.blur_cat_eye
+        || prev.depth_asset != next.depth_asset {
+        m.mark(.LensBlur)
+    }
+    if prev.vig_style != next.vig_style || prev.vig_amount != next.vig_amount
+        || prev.vig_mid != next.vig_mid || prev.vig_round != next.vig_round
+        || prev.vig_feather != next.vig_feather || prev.vig_highlights != next.vig_highlights
+        || prev.grain_amount != next.grain_amount || prev.grain_size != next.grain_size
+        || prev.grain_rough != next.grain_rough || prev.grain_seed != next.grain_seed
+        || prev.sdr_rendition != next.sdr_rendition {
+        m.mark(.FinishOut)
+    }
+    m
+}
+
+// ============================================================================
+// Pass-graph planner & `1/8` coarse + `1024^2 + 128` tiled export planner
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EntryMode {
+    /// Full CFA RAW pipeline (`C0 -> C3 -> C4 -> ... -> C13`).
+    RawCfa
+    /// Linear DNG (already demosaiced camera RGB, skips `C0-C3`, enters `C4`).
+    LinearRaw
+    /// Rendered layer / `AdjustKind.RawDevelop = 95` (skips `R0-R8`, enters `C3b`).
+    RenderedFilter
+}
+
+/// Which cached intermediate is currently valid in the caller's GPU pool.
+@derive(Copy, Eq, Show)
+pub struct CacheState {
+    pub has_demosaic: bool = false
+    pub has_pre_tone: bool = false
+    pub has_global_coarse: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanRequest {
+    pub entry: EntryMode = .RawCfa
+    pub src_w: u32 = 1u32
+    pub src_h: u32 = 1u32
+    pub out_w: u32 = 0u32
+    pub out_h: u32 = 0u32
+    pub orientation: u8 = 1u8
+    pub flip_h: bool = false
+    pub flip_v: bool = false
+    pub is_export: bool = false
+    pub is_mono: bool = false
+    pub is_xtrans: bool = false
+    pub want_histogram: bool = true
+    pub stitch_global_o3: bool = false
+    pub has_lens_distortion: bool = false
+    pub dirty: DirtyMask = DirtyMask { bits: 0x1ffffu32 }
+    pub cache: CacheState = CacheState {}
+    pub max_wg_per_dim: u32 = 65535u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlannedPass {
+    pub kernel: KernelKind
+    pub stage: DevStage
+    pub layout_id: u8
+    pub ubo_bytes: u32
+    /// Sub-pass parameter (e.g. pyramid level or mode index).
+    pub sub_index: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub depth: u32 = 1u32
+    pub groups: [u32; 3] = [0u32; 3]
+}
+
+@derive(Eq, Show)
+pub struct PassPlan {
+    pub entry: EntryMode = .RawCfa
+    pub passes: Vec<PlannedPass> = []
+    /// Stages requested by settings that are deferred to `W6.5` (`MaskGeom`, `MaskRange`, `LensBlur`).
+    pub deferred_stages: Vec<DevStage> = []
+    pub effective_demosaic: doc.DemosaicMode = .Balanced
+    pub demosaic_substituted: bool = false
+    pub llf_levels: u32 = 7u32
+    pub llf_k_slices: u32 = 8u32
+    pub work_w: u32 = 1u32
+    pub work_h: u32 = 1u32
+    pub out_w: u32 = 1u32
+    pub out_h: u32 = 1u32
+    pub used_demosaic_cache: bool = false
+    pub used_pre_tone_cache: bool = false
+    /// `true` if any pass exceeded `max_wg_per_dim` (caller must tile or reject).
+    pub dispatch_overflow: bool = false
+}
+
+pub fn PassPlan.has_stage(p: PassPlan, s: DevStage) -> bool {
+    for i in 0u64..p.passes.len() {
+        if p.passes[i].stage == s { return true }
+    }
+    false
+}
+
+pub fn PassPlan.has_kernel(p: PassPlan, k: KernelKind) -> bool {
+    for i in 0u64..p.passes.len() {
+        if p.passes[i].kernel == k { return true }
+    }
+    false
+}
+
+/// Chooses the LLF pyramid level count (`1..=9`) for image dimensions `(w, h)`.
+pub fn choose_llf_levels(w: u32, h: u32, is_export: bool) -> u32 {
+    let mn = if w < h { w } else { h }
+    let max_l = if is_export { 9u32 } else { 7u32 }
+    let l = 1u32
+    let cur = mn
+    while l < max_l && cur > 8u32 {
+        cur = (cur + 1u32) / 2u32
+        l += 1u32
+    }
+    l
+}
+
+/// Returns `true` when `D6` (LLF) has any non-zero effect.
+pub fn needs_llf(s: doc.DevelopSettings) -> bool {
+    if !s.is_section_enabled(.Basic) { return false }
+    s.highlights != 0.0f32 || s.shadows != 0.0f32 || s.whites != 0.0f32
+        || s.blacks != 0.0f32 || s.contrast != 0.0f32
+        || s.clarity != 0.0f32 || s.texture != 0.0f32
+}
+
+/// Returns `true` when `D3-D4` (`NrDefringe`) is active.
+pub fn needs_nr_defringe(s: doc.DevelopSettings) -> bool {
+    let nr = s.is_section_enabled(.Detail) && (s.nr_luma > 0.0f32 || s.nr_color > 0.0f32)
+    let df = s.is_section_enabled(.Optics) && (s.defringe_purple > 0.0f32 || s.defringe_green > 0.0f32)
+    nr || df
+}
+
+/// Returns `true` when `D5` (`Dehaze`) is active.
+pub fn needs_dehaze(s: doc.DevelopSettings) -> bool {
+    s.is_section_enabled(.Basic) && std.f32.abs(sanitize_f32(s.dehaze)) > 1.0e-4f32
+}
+
+/// Returns `true` when `D13` (`Sharpen`) is active.
+pub fn needs_sharpen(s: doc.DevelopSettings) -> bool {
+    s.is_section_enabled(.Detail) && sanitize_f32(s.sharp_amount) > 1.0e-4f32
+}
+
+priv fn push_pass(mut plan: PassPlan, k: KernelKind, sub: u32, w: u32, h: u32, d: u32, max_wg: u32) {
+    let wg = k.workgroup_size()
+    let groups = match dispatch_groups(w, h, d, wg, max_wg) {
+        .Some(g) => g,
+        .None => { plan.dispatch_overflow = true; [0u32, 0u32, 0u32] },
+    }
+    plan.passes.push(PlannedPass {
+        kernel: k,
+        stage: k.stage(),
+        layout_id: k.layout_id(),
+        ubo_bytes: k.ubo_bytes(),
+        sub_index: sub,
+        width: w,
+        height: h,
+        depth: d,
+        groups,
+    })
+}
+
+/// Plans the ordered WGSL compute pass sequence for `req` and `s`, honoring
+/// `EntryMode`, `DirtyMask`, and `CacheState`.
+pub fn plan_passes(req: PlanRequest, s: doc.DevelopSettings) -> PassPlan {
+    let sw = if req.src_w == 0u32 { 1u32 } else { req.src_w }
+    let sh = if req.src_h == 0u32 { 1u32 } else { req.src_h }
+    let (eff_dm, dm_sub) = resolve_w3_demosaic(s.demosaic)
+    let (ww, wh) = if req.entry is .RawCfa && eff_dm is .Half && !req.is_mono {
+        let div = if req.is_xtrans { 3u32 } else { 2u32 }
+        coarse_dims(sw, sh, div)
+    } else {
+        (sw, sh)
+    }
+    let tf = compose_settings_transform(s, ww, wh, req.orientation, FlipFlags { h: req.flip_h, v: req.flip_v })
+    let ow = if req.out_w > 0u32 { req.out_w } else { tf.out_w }
+    let oh = if req.out_h > 0u32 { req.out_h } else { tf.out_h }
+    let k_slices = if req.is_export { 12u32 } else { 8u32 }
+    let k_layers = k_slices / 4u32
+    let llf_levels = if req.stitch_global_o3 {
+        GLOBAL_COARSE_LEVEL + 1u32
+    } else {
+        choose_llf_levels(ww, wh, req.is_export)
+    }
+
+    let plan = PassPlan {
+        entry: req.entry,
+        effective_demosaic: eff_dm,
+        demosaic_substituted: dm_sub,
+        llf_levels,
+        llf_k_slices: k_slices,
+        work_w: ww,
+        work_h: wh,
+        out_w: ow,
+        out_h: oh,
+    }
+    if req.dirty.is_empty() { return plan }
+    let max_wg = if req.max_wg_per_dim == 0u32 { DEFAULT_MAX_WG_PER_DIM } else { req.max_wg_per_dim }
+
+    let earliest = match req.dirty.earliest() {
+        .Some(st) => st,
+        .None => return plan,
+    }
+    let e_idx = earliest.index()
+
+    // Determine starting point using available cache checkpoints.
+    let skip_raw = !(req.entry is .RawCfa)
+        || (req.cache.has_demosaic && e_idx > DevStage.Demosaic.index())
+    let skip_to_post_nr = req.cache.has_pre_tone
+        && e_idx > DevStage.NrDefringe.index()
+        && (skip_raw || !(req.entry is .RawCfa))
+
+    if req.entry is .RawCfa && skip_raw { plan.used_demosaic_cache = true }
+    if skip_to_post_nr { plan.used_pre_tone_cache = true }
+
+    // C0-C3: RAW CFA stage (R0-R6).
+    if req.entry is .RawCfa && !skip_raw {
+        push_pass(mut plan, .RawPrep, 0u32, sw, sh, 1u32, max_wg)
+        if s.raw_ca || sanitize_f32(s.raw_nr) > 0.0f32 {
+            push_pass(mut plan, .RawCaNr, 0u32, sw, sh, 1u32, max_wg)
+        }
+        match s.highlight_mode {
+            .Clip => push_pass(mut plan, .HlRecon, 0u32, sw, sh, 1u32, max_wg),
+            .Opposed => {
+                let (hw, hh) = coarse_dims(sw, sh, 2u32)
+                push_pass(mut plan, .HlOpposedStats, 0u32, hw, hh, 1u32, max_wg)
+                push_pass(mut plan, .HlRecon, 0u32, sw, sh, 1u32, max_wg)
+            },
+            .Inpaint => {
+                push_pass(mut plan, .HlRecon, 1u32, sw, sh, 1u32, max_wg)
+                let (pw, ph) = coarse_dims(sw, sh, 2u32)
+                for lv in 0u32..5u32 {
+                    let (lw, lh) = coarse_dims(pw, ph, 2u32 << lv)
+                    push_pass(mut plan, .HlInpaintPyr, 3u32, lw, lh, 1u32, max_wg)
+                }
+                for r in 0u32..5u32 {
+                    let lv = 4u32 - r
+                    let (lw, lh) = coarse_dims(pw, ph, 1u32 << lv)
+                    push_pass(mut plan, .HlInpaintPyr, 4u32, lw, lh, 1u32, max_wg)
+                }
+                push_pass(mut plan, .HlRecon, 2u32, sw, sh, 1u32, max_wg)
+            },
+        }
+        if req.is_mono {
+            push_pass(mut plan, .DemosaicMalvar, 0u32, ww, wh, 1u32, max_wg)
+        } else {
+            match eff_dm {
+                .Half => push_pass(mut plan, .DemosaicHalf, 0u32, ww, wh, 1u32, max_wg),
+                .Fast => push_pass(mut plan, .DemosaicMalvar, 0u32, ww, wh, 1u32, max_wg),
+                _ => {
+                    push_pass(mut plan, .DemosaicGbtfDir, 0u32, ww, wh, 1u32, max_wg)
+                    push_pass(mut plan, .DemosaicGbtfGreen, 1u32, ww, wh, 1u32, max_wg)
+                    push_pass(mut plan, .DemosaicGbtfColor, 2u32, ww, wh, 1u32, max_wg)
+                },
+            }
+        }
+    }
+
+    let has_masks = (s.section_enabled & doc.DEV_SEC_BIT_MASKS) != 0u16 && !s.masks.is_empty()
+
+    // C3b / C4 + C7a + C5 (skipped if pre_tone cache is valid and untouched).
+    if !skip_to_post_nr {
+        match req.entry {
+            .RenderedFilter => push_pass(mut plan, .InputToRomm, 0u32, ww, wh, 1u32, max_wg),
+            .RawCfa | .LinearRaw => push_pass(mut plan, .DcpColor, 0u32, ww, wh, 1u32, max_wg),
+        }
+        if has_masks { plan.deferred_stages.push(.MaskGeom) }
+        if needs_nr_defringe(s) {
+            push_pass(mut plan, .NrDefringe, 0u32, ww, wh, 1u32, max_wg)
+        }
+    }
+
+    // C6: Dehaze (D5).
+    if needs_dehaze(s) {
+        if !req.stitch_global_o3 || !req.cache.has_global_coarse {
+            let (dw, dh) = coarse_dims(ww, wh, 4u32)
+            push_pass(mut plan, .DehazeDark, 0u32, dw, dh, 1u32, max_wg)
+            push_pass(mut plan, .DehazeDark, 1u32, dw, dh, 1u32, max_wg)
+            push_pass(mut plan, .DehazeAirlight, 0u32, dw, dh, 1u32, max_wg)
+            push_pass(mut plan, .DehazeAirlight, 2u32, 1u32, 1u32, 1u32, max_wg)
+            push_pass(mut plan, .DehazeDark, 2u32, dw, dh, 1u32, max_wg)
+            push_pass(mut plan, .DehazeDark, 3u32, dw, dh, 1u32, max_wg)
+            push_pass(mut plan, .DehazeGuided, 0u32, dw, dh, 1u32, max_wg)
+            push_pass(mut plan, .DehazeGuided, 1u32, dw, dh, 1u32, max_wg)
+            push_pass(mut plan, .DehazeGuided, 2u32, dw, dh, 1u32, max_wg)
+        }
+        push_pass(mut plan, .DehazeApply, 0u32, ww, wh, 1u32, max_wg)
+    }
+
+    // C8: Fast Local Laplacian (D6).
+    if needs_llf(s) {
+        push_pass(mut plan, .LlfRemap, 0u32, ww, wh, k_layers, max_wg)
+        let lw = ww
+        let lh = wh
+        let lws: [u32; 9] = [0u32; 9]
+        let lhs: [u32; 9] = [0u32; 9]
+        lws[0u64] = lw; lhs[0u64] = lh
+        for lv in 1u32..llf_levels {
+            lw = (lw + 1u32) / 2u32
+            lh = (lh + 1u32) / 2u32
+            lws[lv.to_u64()] = lw; lhs[lv.to_u64()] = lh
+            push_pass(mut plan, .LlfDown, lv, lw, lh, k_layers, max_wg)
+        }
+        // Collapse from coarsest (or stitched O_3) down to l = 0.
+        for r in 0u32..llf_levels {
+            let lv = llf_levels - 1u32 - r
+            push_pass(mut plan, .LlfCollapse, lv, lws[lv.to_u64()], lhs[lv.to_u64()], 1u32, max_wg)
+        }
+        push_pass(mut plan, .LlfReconstruct, 0u32, ww, wh, 1u32, max_wg)
+    }
+
+    // C7b: Range masks (after global-only C8, per C-M9; W6.5).
+    if has_masks { plan.deferred_stages.push(.MaskRange) }
+
+    // C9: ColorGrade (D7-D11).
+    push_pass(mut plan, .ColorGrade, 0u32, ww, wh, 1u32, max_wg)
+
+    // C10: Sharpen (D13).
+    if needs_sharpen(s) {
+        push_pass(mut plan, .Sharpen, 0u32, ww, wh, 1u32, max_wg)
+    }
+
+    // C11: Fused Optics Warp + Geometry + Crop (D14).
+    let has_manual_dist = s.is_section_enabled(.Optics) && std.f32.abs(sanitize_f32(s.manual_dist)) > 1.0e-4f32
+    let need_warp = !tf.is_identity() || req.has_lens_distortion || has_manual_dist || ow != ww || oh != wh
+    if need_warp {
+        push_pass(mut plan, .WarpGeom, 0u32, ow, oh, 1u32, max_wg)
+    }
+
+    // C12: Lens Blur (D15; W6.5).
+    if s.is_section_enabled(.LensBlur) && s.blur_enabled && sanitize_f32(s.blur_amount) > 0.0f32 {
+        plan.deferred_stages.push(.LensBlur)
+    }
+
+    // C13: FinishOut (D16-D17) + optional C13b Histogram.
+    push_pass(mut plan, .FinishOut, 0u32, ow, oh, 1u32, max_wg)
+    if req.want_histogram {
+        push_pass(mut plan, .HistReduce, 0u32, ow, oh, 1u32, max_wg)
+    }
+    plan
+}
+
+@derive(Copy, Eq, Show)
+pub struct FilterPlanOptions {
+    pub is_export: bool = false
+    pub want_histogram: bool = false
+}
+
+/// Convenience planner for `doc.AdjustKind.RawDevelop` (`95`) live filter:
+/// enters at `C3b: InputToRomm` and strictly skips `R0-R8`.
+pub fn plan_raw_develop_filter(
+    kind: doc.AdjustKind,
+    w: u32,
+    h: u32,
+    s: doc.DevelopSettings,
+    options: FilterPlanOptions = FilterPlanOptions {},
+) -> Option<PassPlan> {
+    if kind.to_u32() != RAW_DEVELOP_ADJUST_ID { return .None }
+    .Some(plan_passes(PlanRequest {
+        entry: .RenderedFilter,
+        src_w: w,
+        src_h: h,
+        is_export: options.is_export,
+        want_histogram: options.want_histogram,
+    }, s))
+}
+
+@derive(Eq, Show)
+pub struct ExportTileJob {
+    pub tile: TileRect
+    pub sensor_rect: IntRect
+    pub coarse_rect: IntRect
+}
+
+@derive(Eq, Show)
+pub struct TiledExportPlan {
+    pub transform: CoordTransform
+    pub coarse_w: u32
+    pub coarse_h: u32
+    pub coarse_levels: u32
+    pub core_size: u32
+    pub halo: u32
+    pub demosaic_halo_px: u32
+    pub k_slices: u32
+    pub global_plan: PassPlan
+    pub tiles: Vec<ExportTileJob>
+    /// Estimated peak VRAM in bytes (global `1/8` + single `1280^2` tile scratch + 2 readbacks).
+    pub est_peak_vram_bytes: u64
+}
+
+/// Plans seam-free full-resolution export: Pass A (`1/8`-res global coarse pyramid
+/// for Dehaze `A` and LLF `l = 3..L-1`) + Pass B (`1024^2 + 128` halo streaming tiles).
+pub fn plan_tiled_export(
+    entry: EntryMode,
+    sensor_w: u32,
+    sensor_h: u32,
+    orientation: u8,
+    s: doc.DevelopSettings,
+    dist: LensDistortion = LensDistortion {},
+    cfa_period: u32 = 2u32,
+) -> TiledExportPlan {
+    let tf = compose_settings_transform(s, sensor_w, sensor_h, orientation)
+    let (cw, ch) = coarse_dims(tf.sensor_w, tf.sensor_h, GLOBAL_COARSE_DIV)
+    let total_levels = choose_llf_levels(tf.sensor_w, tf.sensor_h, true)
+    let coarse_levels = if total_levels > GLOBAL_COARSE_LEVEL { total_levels - GLOBAL_COARSE_LEVEL } else { 1u32 }
+    let dm_halo = if entry is .RawCfa { demosaic_halo(s.demosaic) } else { 0u32 }
+    let global_plan = plan_passes(PlanRequest {
+        entry: if entry is .RenderedFilter { .RenderedFilter } else { .LinearRaw },
+        src_w: cw,
+        src_h: ch,
+        out_w: cw,
+        out_h: ch,
+        is_export: true,
+        want_histogram: true,
+    }, s)
+    let grid = plan_export_tiles(tf.out_w, tf.out_h, cfa_period)
+    let jobs: Vec<ExportTileJob> = Vec.with_capacity(grid.len())
+    let extra_halo = EXPORT_TILE_HALO + dm_halo
+    for i in 0u64..grid.len() {
+        let t = grid[i].clone()
+        let sr = backproject_tile_to_sensor(tf, t.core, dist, extra_halo, cfa_period)
+        let cr = tile_coarse_rect(t.padded, GLOBAL_COARSE_DIV)
+        jobs.push(ExportTileJob { tile: t, sensor_rect: sr, coarse_rect: cr })
+    }
+    // VRAM estimate: global_1_8 (rgba16f * 3 layers + O_3) + 1280^2 ping-pong + K=12 LLF + 2x 1024^2 readback.
+    let g_px = cw.to_u64() * ch.to_u64()
+    let t_px = EXPORT_TILE_PADDED.to_u64() * EXPORT_TILE_PADDED.to_u64()
+    let c_px = EXPORT_TILE_CORE.to_u64() * EXPORT_TILE_CORE.to_u64()
+    let est = g_px * 32u64 + t_px * 64u64 + c_px * 16u64
+    TiledExportPlan {
+        transform: tf,
+        coarse_w: cw,
+        coarse_h: ch,
+        coarse_levels,
+        core_size: EXPORT_TILE_CORE,
+        halo: EXPORT_TILE_HALO,
+        demosaic_halo_px: dm_halo,
+        k_slices: 12u32,
+        global_plan,
+        tiles: jobs,
+        est_peak_vram_bytes: est,
+    }
+}
+
+// ============================================================================
+// Byte-exact `std140` uniform packers (NaN/Inf-sanitized, little-endian)
+// ============================================================================
+
+@inline
+priv fn push_u32(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
+
+@inline
+priv fn push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(sanitize_f32(v)))
+}
+
+@inline
+priv fn push_vec4u(mut b: std.bytes.Bytes, x: u32, y: u32, z: u32, w: u32) {
+    push_u32(mut b, x); push_u32(mut b, y); push_u32(mut b, z); push_u32(mut b, w)
+}
+
+@inline
+priv fn push_vec4f(mut b: std.bytes.Bytes, x: f32, y: f32, z: f32, w: f32) {
+    push_f32(mut b, x); push_f32(mut b, y); push_f32(mut b, z); push_f32(mut b, w)
+}
+
+@inline
+priv fn push_mat3_rows(mut b: std.bytes.Bytes, m: [f64; 9]) {
+    push_vec4f(mut b, m[0].to_f32(), m[1].to_f32(), m[2].to_f32(), 0.0f32)
+    push_vec4f(mut b, m[3].to_f32(), m[4].to_f32(), m[5].to_f32(), 0.0f32)
+    push_vec4f(mut b, m[6].to_f32(), m[7].to_f32(), m[8].to_f32(), 0.0f32)
+}
+
+/// Aligns `b.len()` up to `UBO_ALIGN` (256 B) with zero padding and returns the start offset.
+pub fn align_ubo_ring(mut b: std.bytes.Bytes) -> u32 {
+    let al = UBO_ALIGN.to_u64()
+    let rem = b.len() % al
+    if rem != 0u64 {
+        b.resize(b.len() + (al - rem), 0u8)
+    }
+    b.len().to_u32()
+}
+
+@derive(Eq, Show)
+pub struct RawPrepParams {
+    pub src_w: u32 = 1u32
+    pub src_h: u32 = 1u32
+    pub dst_w: u32 = 1u32
+    pub dst_h: u32 = 1u32
+    pub active_x: u32 = 0u32
+    pub active_y: u32 = 0u32
+    pub cfa_ox: u32 = 0u32
+    pub cfa_oy: u32 = 0u32
+    pub cfa_pattern: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub lin_len: u32 = 0u32
+    pub bad_px_const: u32 = 0u32
+    pub lin_off: u32 = 0u32
+    pub delta_h_off: u32 = 0u32
+    pub delta_v_off: u32 = 0u32
+    pub rowcol_off: u32 = 0u32
+    pub black: [f32; 4] = [0.0f32; 4]
+    pub white: [f32; 4] = [65535.0f32; 4]
+    /// Used strictly as clip threshold (never rescales `white`, per C-M7).
+    pub lin_resp_limit: f32 = 1.0f32
+    pub clip_margin: f32 = 0.005f32
+    pub noise_s: f32 = 0.0001f32
+    pub noise_o: f32 = 0.00001f32
+    pub poly: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    pub full_w: u32 = 1u32
+    pub full_h: u32 = 1u32
+    pub tile_x: u32 = 0u32
+    pub tile_y: u32 = 0u32
+    pub gm_scale: f32 = 1.0f32
+    pub min_neg: f32 = -0.1f32
+}
+
+pub fn pack_raw_prep_ubo(mut b: std.bytes.Bytes, p: RawPrepParams) {
+    push_vec4u(mut b, p.src_w, p.src_h, p.dst_w, p.dst_h)
+    push_vec4u(mut b, p.active_x, p.active_y, p.cfa_ox, p.cfa_oy)
+    push_vec4u(mut b, p.cfa_pattern & 3u32, p.flags, p.lin_len, p.bad_px_const)
+    push_vec4u(mut b, p.lin_off, p.delta_h_off, p.delta_v_off, p.rowcol_off)
+    push_vec4f(mut b, p.black[0], p.black[1], p.black[2], p.black[3])
+    push_vec4f(mut b,
+        std.f32.max(sanitize_f32_or(p.white[0], 1.0f32), 1.0f32),
+        std.f32.max(sanitize_f32_or(p.white[1], 1.0f32), 1.0f32),
+        std.f32.max(sanitize_f32_or(p.white[2], 1.0f32), 1.0f32),
+        std.f32.max(sanitize_f32_or(p.white[3], 1.0f32), 1.0f32))
+    push_vec4f(mut b,
+        clamp_f32_safe(sanitize_f32_or(p.lin_resp_limit, 1.0f32), 0.1f32, 1.0f32),
+        clamp_f32_safe(sanitize_f32_or(p.clip_margin, 0.005f32), 0.0f32, 0.2f32),
+        std.f32.max(sanitize_f32(p.noise_s), 0.0f32),
+        std.f32.max(sanitize_f32(p.noise_o), 0.0f32))
+    push_vec4f(mut b, p.poly[0], p.poly[1], p.poly[2], p.poly[3])
+    push_vec4f(mut b, std.f32.max(p.full_w.to_f32(), 1.0f32), std.f32.max(p.full_h.to_f32(), 1.0f32), p.tile_x.to_f32(), p.tile_y.to_f32())
+    push_vec4f(mut b, sanitize_f32_or(p.gm_scale, 1.0f32), clamp_f32_safe(sanitize_f32_or(p.min_neg, -0.1f32), -1.0f32, 0.0f32), 0.0f32, 0.0f32)
+}
+
+pub fn pack_raw_ca_nr_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32, cfa_ox: u32, cfa_oy: u32, cfa_pattern: u32, flags: u32,
+    tile_x: u32, tile_y: u32, full_w: u32, full_h: u32,
+    noise_s: f32, noise_o: f32, nr_amount_ui: f32, ca_r_k1: f32, ca_b_k1: f32,
+) {
+    let amt = clamp01_f32(sanitize_f32(nr_amount_ui) * 0.01f32)
+    push_vec4u(mut b, w, h, cfa_ox, cfa_oy)
+    push_vec4u(mut b, cfa_pattern & 3u32, flags, tile_x, tile_y)
+    push_vec4f(mut b, std.f32.max(sanitize_f32(noise_s), 1.0e-6f32), std.f32.max(sanitize_f32(noise_o), 0.0f32), amt, 0.5f32 + 2.5f32 * amt)
+    push_vec4f(mut b, clamp_f32_safe(ca_r_k1, -0.02f32, 0.02f32), clamp_f32_safe(ca_b_k1, -0.02f32, 0.02f32), std.f32.max(full_w.to_f32(), 1.0f32), std.f32.max(full_h.to_f32(), 1.0f32))
+}
+
+pub fn pack_hl_recon_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32, cfa_ox: u32, cfa_oy: u32, cfa_pattern: u32,
+    mode: doc.HighlightMode, pass_kind: u32, flags: u32,
+    wb_gains: [f32; 3], clip_thresh: f32,
+    delta_rgb: [f32; 3], delta_pair: [f32; 3],
+) {
+    push_vec4u(mut b, w, h, cfa_ox, cfa_oy)
+    push_vec4u(mut b, cfa_pattern & 3u32, mode.to_u8().to_u32(), pass_kind, flags)
+    push_vec4f(mut b,
+        std.f32.max(sanitize_f32_or(wb_gains[0], 1.0f32), 1.0e-4f32),
+        std.f32.max(sanitize_f32_or(wb_gains[1], 1.0f32), 1.0e-4f32),
+        std.f32.max(sanitize_f32_or(wb_gains[2], 1.0f32), 1.0e-4f32),
+        clamp_f32_safe(sanitize_f32_or(clip_thresh, 0.995f32), 0.1f32, 1.0f32))
+    push_vec4f(mut b, delta_rgb[0], delta_rgb[1], delta_rgb[2], 0.0f32)
+    push_vec4f(mut b, delta_pair[0], delta_pair[1], delta_pair[2], 0.0f32)
+}
+
+pub fn pack_demosaic_ubo(
+    mut b: std.bytes.Bytes,
+    src_w: u32, src_h: u32, dst_w: u32, dst_h: u32,
+    cfa_pattern: u32, cfa_ox: u32, cfa_oy: u32, flags: u32,
+) {
+    push_vec4u(mut b, src_w, src_h, dst_w, dst_h)
+    push_vec4u(mut b, cfa_pattern & 3u32, cfa_ox, cfa_oy, flags)
+    push_vec4f(mut b, 1.0e-5f32, -0.1f32, F16_MAX_FINITE, 0.0f32)
+}
+
+pub fn pack_input_romm_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32, src_cs: doc.ColorSpace, premul: bool,
+    s: doc.DevelopSettings,
+    tile_x: u32 = 0u32, tile_y: u32 = 0u32, full_w: u32 = 0u32, full_h: u32 = 0u32,
+    sdr_white_nits: f32 = 203.0f32, hlg_peak_nits: f32 = 1000.0f32,
+) {
+    let basic_on = s.is_section_enabled(.Basic)
+    let cal_on = s.is_section_enabled(.Calibration)
+    let opt_on = s.is_section_enabled(.Optics)
+    let wb = if basic_on { relative_wb_romm_matrix(s.temp.to_f64(), s.tint.to_f64()) } else { MAT3_ID_F64 }
+    let cal = if cal_on { calibration_matrix(s.cal_r, s.cal_g, s.cal_b) } else { MAT3_ID_F64 }
+    let m = cms.mat3_mul(cal, cms.mat3_mul(wb, to_romm_matrix_f64(src_cs)))
+    let ev = if basic_on { clamp_f32_safe(sanitize_f32(s.exposure), -10.0f32, 10.0f32) } else { 0.0f32 }
+    let mv = if opt_on { clamp_f32_safe(sanitize_f32(s.manual_vig), -100.0f32, 100.0f32) * 0.01f32 } else { 0.0f32 }
+    let flags = (if premul { IN_FLAG_PREMUL } else { 0u32 })
+        | (if std.f32.abs(mv) > 1.0e-5f32 { IN_FLAG_HAS_VIG } else { 0u32 })
+    let fw = if full_w == 0u32 { w } else { full_w }
+    let fh = if full_h == 0u32 { h } else { full_h }
+    push_vec4u(mut b, w, h, transfer_for_color_space(src_cs).to_u32(), flags)
+    push_mat3_rows(mut b, m)
+    push_vec4f(mut b,
+        std.f32.exp2(ev),
+        if cal_on { clamp_f32_safe(sanitize_f32(s.cal_shadow_tint), -100.0f32, 100.0f32) * 0.01f32 } else { 0.0f32 },
+        clamp_f32_safe(sanitize_f32_or(sdr_white_nits, cms.DEFAULT_SDR_WHITE_NITS), 10.0f32, 10000.0f32),
+        clamp_f32_safe(sanitize_f32_or(hlg_peak_nits, cms.DEFAULT_HLG_PEAK_NITS), 100.0f32, 10000.0f32))
+    push_vec4f(mut b, mv, clamp01_f32(sanitize_f32_or(s.manual_vig_mid, 50.0f32) * 0.01f32), std.f32.max(fw.to_f32(), 1.0f32), std.f32.max(fh.to_f32(), 1.0f32))
+    push_vec4f(mut b, tile_x.to_f32(), tile_y.to_f32(), 0.0f32, 0.0f32)
+}
+
+@derive(Eq, Show)
+pub struct DcpColorParams {
+    pub w: u32 = 1u32
+    pub h: u32 = 1u32
+    pub flags: u32 = 0u32
+    pub hsm_encoding: u32 = 0u32
+    pub hsm_dims: [u32; 3] = [0u32; 3]
+    pub cam_to_romm: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    pub baseline_ev: f32 = 0.0f32
+    pub vig_k: [f32; 5] = [0.0f32; 5]
+    pub vig_cx: f32 = 0.5f32
+    pub vig_cy: f32 = 0.5f32
+    pub poly: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    pub gtm_weights: [f32; 3] = [0.288038f32, 0.711876f32, 0.000086f32]
+    pub tile_x: u32 = 0u32
+    pub tile_y: u32 = 0u32
+    pub full_w: u32 = 1u32
+    pub full_h: u32 = 1u32
+}
+
+pub fn pack_dcp_color_ubo(mut b: std.bytes.Bytes, p: DcpColorParams, s: doc.DevelopSettings) {
+    let basic_on = s.is_section_enabled(.Basic)
+    let prof_on = s.is_section_enabled(.Profile)
+    let cal_on = s.is_section_enabled(.Calibration)
+    let opt_on = s.is_section_enabled(.Optics)
+    let cal = if cal_on { calibration_matrix(s.cal_r, s.cal_g, s.cal_b) } else { MAT3_ID_F64 }
+    let user_ev = if basic_on { sanitize_f32(s.exposure) } else { 0.0f32 }
+    let ev = clamp_f32_safe(sanitize_f32(p.baseline_ev) + user_ev, -16.0f32, 16.0f32)
+    let p_amt = if prof_on { clamp_f32_safe(sanitize_f32_or(s.profile_amount, 100.0f32) * 0.01f32, 0.0f32, 2.0f32) } else { 0.0f32 }
+    let lv_amt = if opt_on { clamp_f32_safe(sanitize_f32_or(s.lens_vig_amt, 100.0f32) * 0.01f32, 0.0f32, 2.0f32) } else { 0.0f32 }
+    let mv = if opt_on { clamp_f32_safe(sanitize_f32(s.manual_vig), -100.0f32, 100.0f32) * 0.01f32 } else { 0.0f32 }
+    let flags = p.flags | (if std.f32.abs(mv) > 1.0e-5f32 { DCP_FLAG_HAS_VIG } else { 0u32 })
+    push_vec4u(mut b, p.w, p.h, flags, p.hsm_encoding)
+    push_vec4u(mut b, p.hsm_dims[0], p.hsm_dims[1], p.hsm_dims[2], 0u32)
+    push_mat3_rows(mut b, if mat3_is_finite(p.cam_to_romm) { p.cam_to_romm } else { MAT3_ID_F64 })
+    push_mat3_rows(mut b, cal)
+    push_vec4f(mut b,
+        std.f32.exp2(ev), p_amt,
+        if cal_on { clamp_f32_safe(sanitize_f32(s.cal_shadow_tint), -100.0f32, 100.0f32) * 0.01f32 } else { 0.0f32 },
+        lv_amt)
+    push_vec4f(mut b, p.vig_k[0], p.vig_k[1], p.vig_k[2], p.vig_k[3])
+    push_vec4f(mut b, p.vig_k[4], sanitize_f32_or(p.vig_cx, 0.5f32), sanitize_f32_or(p.vig_cy, 0.5f32), mv)
+    push_vec4f(mut b, p.tile_x.to_f32(), p.tile_y.to_f32(), std.f32.max(p.full_w.to_f32(), 1.0f32), std.f32.max(p.full_h.to_f32(), 1.0f32))
+    push_vec4f(mut b, p.poly[0], p.poly[1], p.poly[2], p.poly[3])
+    push_vec4f(mut b, p.gtm_weights[0], p.gtm_weights[1], p.gtm_weights[2], clamp01_f32(sanitize_f32_or(s.manual_vig_mid, 50.0f32) * 0.01f32))
+}
+
+pub fn pack_nr_defringe_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32, s: doc.DevelopSettings,
+    noise_s: f32 = 0.0002f32, noise_o: f32 = 0.00002f32,
+    preview_scale: f32 = 1.0f32, preview_mask: bool = false,
+) {
+    let det_on = s.is_section_enabled(.Detail)
+    let opt_on = s.is_section_enabled(.Optics)
+    let la = if det_on { clamp01_f32(sanitize_f32(s.nr_luma) * 0.01f32) } else { 0.0f32 }
+    let ca = if det_on { clamp01_f32(sanitize_f32(s.nr_color) * 0.01f32) } else { 0.0f32 }
+    let pa = if opt_on { clamp01_f32(sanitize_f32(s.defringe_purple) * 0.05f32) } else { 0.0f32 }
+    let ga = if opt_on { clamp01_f32(sanitize_f32(s.defringe_green) * 0.05f32) } else { 0.0f32 }
+    let flags = (if la > 0.0f32 { NR_FLAG_LUMA } else { 0u32 })
+        | (if ca > 0.0f32 { NR_FLAG_COLOR } else { 0u32 })
+        | (if pa > 0.0f32 || ga > 0.0f32 { NR_FLAG_DEFRINGE } else { 0u32 })
+        | (if preview_mask { NR_FLAG_PREVIEW_MASK } else { 0u32 })
+    let ev = clamp_f32_safe(sanitize_f32(s.exposure), -10.0f32, 10.0f32)
+    // Map canonical UI 0..100 defringe hue sliders into purple [230, 350] and green [65, 165] deg.
+    let p_lo = 230.0f32 + clamp01_f32(sanitize_f32_or(s.defringe_purple_hue[0], 30.0f32) * 0.01f32) * 120.0f32
+    let p_hi = 230.0f32 + clamp01_f32(sanitize_f32_or(s.defringe_purple_hue[1], 70.0f32) * 0.01f32) * 120.0f32
+    let g_lo = 65.0f32 + clamp01_f32(sanitize_f32_or(s.defringe_green_hue[0], 40.0f32) * 0.01f32) * 100.0f32
+    let g_hi = 65.0f32 + clamp01_f32(sanitize_f32_or(s.defringe_green_hue[1], 60.0f32) * 0.01f32) * 100.0f32
+    push_vec4u(mut b, w, h, flags, 0u32)
+    push_vec4f(mut b, la, clamp01_f32(sanitize_f32_or(s.nr_luma_detail, 50.0f32) * 0.01f32),
+        clamp01_f32(sanitize_f32(s.nr_luma_contrast) * 0.01f32), clamp_f32_safe(sanitize_f32_or(preview_scale, 1.0f32), 0.125f32, 1.0f32))
+    push_vec4f(mut b, ca, clamp01_f32(sanitize_f32_or(s.nr_color_detail, 50.0f32) * 0.01f32),
+        clamp01_f32(sanitize_f32_or(s.nr_color_smooth, 50.0f32) * 0.01f32), std.f32.exp2(ev))
+    push_vec4f(mut b, std.f32.max(sanitize_f32(noise_s), 0.0f32), std.f32.max(sanitize_f32(noise_o), 0.0f32), pa, ga)
+    push_vec4f(mut b, std.f32.min(p_lo, p_hi), std.f32.max(p_lo, p_hi), std.f32.min(g_lo, g_hi), std.f32.max(g_lo, g_hi))
+}
+
+pub fn pack_dehaze_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32, mode: u32, radius: u32, flags: u32,
+    src_w: u32, src_h: u32, amount_ui: f32, airlight: [f32; 3] = [0.85f32, 0.88f32, 0.92f32],
+    top_thresh: f32 = 0.7f32,
+    tile_x: u32 = 0u32,
+    tile_y: u32 = 0u32,
+) {
+    let amt = clamp_f32_safe(sanitize_f32(amount_ui) * 0.01f32, -1.0f32, 1.0f32)
+    let r = if radius > 64u32 { 64u32 } else if radius == 0u32 { 1u32 } else { radius }
+    let phase = (tile_x & 3u32) | ((tile_y & 3u32) << 2u32)
+    push_vec4u(mut b, w, h, mode, r)
+    push_vec4u(mut b, flags, src_w, src_h, phase)
+    push_vec4f(mut b, amt, 0.95f32 * std.f32.abs(amt), 0.001f32, 0.1f32)
+    push_vec4f(mut b,
+        std.f32.max(sanitize_f32_or(airlight[0], 0.85f32), 0.05f32),
+        std.f32.max(sanitize_f32_or(airlight[1], 0.88f32), 0.05f32),
+        std.f32.max(sanitize_f32_or(airlight[2], 0.92f32), 0.05f32),
+        clamp01_f32(sanitize_f32_or(top_thresh, 0.7f32)))
+}
+
+/// Canonical Local Laplacian Filter parameters (shared by CPU reference and WGSL).
+@derive(Eq, Show)
+pub struct LlfParams {
+    pub sigma_r: f64 = 0.18
+    /// `[-0.6, +1.2]`; guarantees `dr/di > 0` everywhere.
+    pub clarity_gain: f64 = 0.0
+    /// `[0.35, 1.4]` edge slope for upper-half (`g0 > 0.5`).
+    pub beta_hi: f64 = 1.0
+    /// `[0.35, 1.4]` edge slope for lower-half (`g0 < 0.5`).
+    pub beta_sh: f64 = 1.0
+    pub highlights: f64 = 0.0
+    pub shadows: f64 = 0.0
+    pub whites: f64 = 0.0
+    pub blacks: f64 = 0.0
+    pub contrast: f64 = 0.0
+    pub texture: f64 = 0.0
+    pub hdr: bool = false
+}
+
+pub fn llf_params_from_settings(s: doc.DevelopSettings) -> LlfParams {
+    if !s.is_section_enabled(.Basic) { return LlfParams { hdr: s.hdr_mode } }
+    let hi = clamp_f64_safe(sanitize_f32(s.highlights).to_f64() * 0.01, -1.0, 1.0)
+    let sh = clamp_f64_safe(sanitize_f32(s.shadows).to_f64() * 0.01, -1.0, 1.0)
+    let wh = clamp_f64_safe(sanitize_f32(s.whites).to_f64() * 0.01, -1.0, 1.0)
+    let bl = clamp_f64_safe(sanitize_f32(s.blacks).to_f64() * 0.01, -1.0, 1.0)
+    let ct = clamp_f64_safe(sanitize_f32(s.contrast).to_f64() * 0.01, -1.0, 1.0)
+    let cl = clamp_f64_safe(sanitize_f32(s.clarity).to_f64() * 0.01, -1.0, 1.0)
+    let tx = clamp_f64_safe(sanitize_f32(s.texture).to_f64() * 0.01, -1.0, 1.0)
+    let c_gain = if cl >= 0.0 { cl * 1.2 } else { cl * 0.6 }
+    // Negative highlights / positive shadows compress large-scale edges (`beta < 1`).
+    let beta_hi = clamp_f64_safe(1.0 + hi * 0.45, 0.35, 1.4)
+    let beta_sh = clamp_f64_safe(1.0 - sh * 0.45, 0.35, 1.4)
+    LlfParams {
+        sigma_r: 0.18,
+        clarity_gain: clamp_f64_safe(c_gain, -0.6, 1.2),
+        beta_hi,
+        beta_sh,
+        highlights: hi,
+        shadows: sh,
+        whites: wh,
+        blacks: bl,
+        contrast: ct,
+        texture: tx,
+        hdr: s.hdr_mode,
+    }
+}
+
+/// Scale-selective band gain `w_l` for LLF level `l` (Texture on `l in {1, 2}`,
+/// Clarity already in `r(i; g0)` with gentle mid-band emphasis on `l in {2, 3, 4}`).
+pub fn llf_band_weight(level: u32, p: LlfParams) -> f64 {
+    let w = 1.0
+    if level == 2u32 || level == 3u32 || level == 4u32 {
+        w += p.clarity_gain * 0.15
+    }
+    clamp_f64_safe(w, 0.25, 2.0)
+}
+
+pub fn pack_llf_ubo(
+    mut b: std.bytes.Bytes,
+    dst_w: u32, dst_h: u32, src_w: u32, src_h: u32,
+    level: u32, num_levels: u32, k_slices: u32, flags: u32,
+    coarse: IntRect, p: LlfParams,
+) {
+    let f = flags | (if p.hdr { LLF_FLAG_HDR } else { 0u32 })
+    let ks = if k_slices == 12u32 { 12u32 } else { 8u32 }
+    push_vec4u(mut b, dst_w, dst_h, src_w, src_h)
+    push_vec4u(mut b, level, num_levels, ks, f)
+    push_vec4u(mut b, coarse.x, coarse.y, coarse.w, coarse.h)
+    push_vec4f(mut b,
+        clamp_f64_safe(p.sigma_r, 0.01, 0.9).to_f32(),
+        clamp_f64_safe(p.clarity_gain, -0.6, 1.2).to_f32(),
+        clamp_f64_safe(p.beta_hi, 0.35, 1.4).to_f32(),
+        clamp_f64_safe(p.beta_sh, 0.35, 1.4).to_f32())
+    push_vec4f(mut b, p.highlights.to_f32(), p.shadows.to_f32(), p.whites.to_f32(), p.blacks.to_f32())
+    push_vec4f(mut b, p.contrast.to_f32(), p.texture.to_f32(), llf_band_weight(level, p).to_f32(), shaper_span_ev(p.hdr).to_f32())
+}
+
+@inline
+priv fn push_wheel(mut b: std.bytes.Bytes, w: doc.ColorWheel) {
+    let h_rad = (std.f64.rem_euclid(sanitize_f32(w.hue).to_f64(), 360.0) * geom.DEG_TO_RAD).to_f32()
+    let sat = clamp01_f32(sanitize_f32(w.sat) * 0.01f32)
+    let lum = clamp_f32_safe(sanitize_f32(w.lum) * 0.01f32, -1.0f32, 1.0f32)
+    push_vec4f(mut b, h_rad, sat, lum, 0.0f32)
+}
+
+pub fn pack_color_grade_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32, s: doc.DevelopSettings,
+    extra_flags: u32 = 0u32,
+    look_dims: [u32; 3] = [0u32; 3],
+    prof_tone_method: u32 = 0u32,
+) {
+    let prof_on = s.is_section_enabled(.Profile)
+    let basic_on = s.is_section_enabled(.Basic)
+    let curve_on = s.is_section_enabled(.ToneCurve)
+    let mix_on = s.is_section_enabled(.ColorMixer)
+    let gr_on = s.is_section_enabled(.ColorGrading)
+    let look = if prof_on { builtin_profile_look(s.profile_id) } else { BuiltinProfileLook {} }
+    let p_amt = if prof_on { clamp_f32_safe(sanitize_f32_or(s.profile_amount, 100.0f32) * 0.01f32, 0.0f32, 2.0f32) } else { 0.0f32 }
+    let is_bw = s.bw_mode || (prof_on && look.mono)
+    let pt_n = if mix_on {
+        if s.point_colors.len() > MAX_POINT_COLORS.to_u64() { MAX_POINT_COLORS } else { s.point_colors.len().to_u32() }
+    } else { 0u32 }
+    let flags = extra_flags
+        | (if is_bw { CG_FLAG_BW_MODE } else { 0u32 })
+        | (if s.hdr_mode { CG_FLAG_HDR_MODE } else { 0u32 })
+        | (if curve_on { CG_FLAG_EN_CURVE } else { 0u32 })
+        | (if mix_on { CG_FLAG_EN_MIXER } else { 0u32 })
+        | (if gr_on { CG_FLAG_EN_GRADE } else { 0u32 })
+    let hr_lin = if s.hdr_mode { std.f32.exp2(clamp_f32_safe(sanitize_f32_or(s.headroom, 2.0f32), 0.0f32, 10.0f32)) } else { 1.0f32 }
+    let s0 = clamp_f32_safe(sanitize_f32_or(s.curve.splits[0], 25.0f32) * 0.01f32, 0.05f32, 0.85f32)
+    let s1 = clamp_f32_safe(sanitize_f32_or(s.curve.splits[1], 50.0f32) * 0.01f32, s0 + 0.05f32, 0.90f32)
+    let s2 = clamp_f32_safe(sanitize_f32_or(s.curve.splits[2], 75.0f32) * 0.01f32, s1 + 0.05f32, 0.95f32)
+
+    push_vec4u(mut b, w, h, flags, pt_n)
+    push_vec4u(mut b, look_dims[0], look_dims[1], look_dims[2], if prof_tone_method > 2u32 { 0u32 } else { prof_tone_method })
+    push_vec4f(mut b, p_amt, look.contrast, look.saturation, look.vibrance)
+    push_vec4f(mut b, look.shoulder, look.toe, hr_lin, clamp01_f32(sanitize_f32_or(s.curve.refine_sat, 100.0f32) * 0.01f32))
+    push_vec4f(mut b,
+        clamp_f32_safe(sanitize_f32(s.curve.shadows) * 0.01f32, -1.0f32, 1.0f32),
+        clamp_f32_safe(sanitize_f32(s.curve.darks) * 0.01f32, -1.0f32, 1.0f32),
+        clamp_f32_safe(sanitize_f32(s.curve.lights) * 0.01f32, -1.0f32, 1.0f32),
+        clamp_f32_safe(sanitize_f32(s.curve.highlights) * 0.01f32, -1.0f32, 1.0f32))
+    push_vec4f(mut b, s0, s1, s2, 0.0f32)
+    push_vec4f(mut b,
+        if basic_on { clamp_f32_safe(sanitize_f32(s.vibrance) * 0.01f32, -1.0f32, 1.0f32) } else { 0.0f32 },
+        if basic_on { clamp_f32_safe(sanitize_f32(s.saturation) * 0.01f32, -1.0f32, 1.0f32) } else { 0.0f32 },
+        clamp01_f32(sanitize_f32_or(s.grade_blending, 50.0f32) * 0.01f32),
+        clamp_f32_safe(sanitize_f32(s.grade_balance) * 0.01f32, -1.0f32, 1.0f32))
+    // 8-band HSL + B&W mixer (8 vec4f).
+    push_vec4f(mut b, s.hsl_h[0] * 0.01f32, s.hsl_h[1] * 0.01f32, s.hsl_h[2] * 0.01f32, s.hsl_h[3] * 0.01f32)
+    push_vec4f(mut b, s.hsl_h[4] * 0.01f32, s.hsl_h[5] * 0.01f32, s.hsl_h[6] * 0.01f32, s.hsl_h[7] * 0.01f32)
+    push_vec4f(mut b, s.hsl_s[0] * 0.01f32, s.hsl_s[1] * 0.01f32, s.hsl_s[2] * 0.01f32, s.hsl_s[3] * 0.01f32)
+    push_vec4f(mut b, s.hsl_s[4] * 0.01f32, s.hsl_s[5] * 0.01f32, s.hsl_s[6] * 0.01f32, s.hsl_s[7] * 0.01f32)
+    push_vec4f(mut b, s.hsl_l[0] * 0.01f32, s.hsl_l[1] * 0.01f32, s.hsl_l[2] * 0.01f32, s.hsl_l[3] * 0.01f32)
+    push_vec4f(mut b, s.hsl_l[4] * 0.01f32, s.hsl_l[5] * 0.01f32, s.hsl_l[6] * 0.01f32, s.hsl_l[7] * 0.01f32)
+    push_vec4f(mut b, s.bw_mix[0] * 0.01f32, s.bw_mix[1] * 0.01f32, s.bw_mix[2] * 0.01f32, s.bw_mix[3] * 0.01f32)
+    push_vec4f(mut b, s.bw_mix[4] * 0.01f32, s.bw_mix[5] * 0.01f32, s.bw_mix[6] * 0.01f32, s.bw_mix[7] * 0.01f32)
+    // 3-way + Global color grading wheels + 1 reserved vec4f.
+    push_wheel(mut b, s.grade_sh)
+    push_wheel(mut b, s.grade_mid)
+    push_wheel(mut b, s.grade_hi)
+    push_wheel(mut b, s.grade_global)
+    push_vec4f(mut b, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // 8 x (19-float PointColorSwatch + variance) = 8 x 5 vec4f = 640 B.
+    for i in 0u32..MAX_POINT_COLORS {
+        if i < pt_n {
+            let sw = s.point_colors[i.to_u64()]
+            push_vec4f(mut b, sw.src_hue, sw.src_sat, sw.src_lum, clamp01_f32(sanitize_f32_or(sw.range_amount, 0.5f32)))
+            push_vec4f(mut b, sw.hue_shift, sw.sat_scale, sw.lum_scale, clamp_f32_safe(sanitize_f32(sw.variance), -1.0f32, 1.0f32))
+            push_vec4f(mut b, sw.hue_range[0], sw.hue_range[1], sw.hue_range[2], sw.hue_range[3])
+            push_vec4f(mut b, sw.sat_range[0], sw.sat_range[1], sw.sat_range[2], sw.sat_range[3])
+            push_vec4f(mut b, sw.lum_range[0], sw.lum_range[1], sw.lum_range[2], sw.lum_range[3])
+        } else {
+            for _k in 0u64..5u64 { push_vec4f(mut b, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+        }
+    }
+}
+
+pub fn pack_sharpen_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32, s: doc.DevelopSettings,
+    preview_scale: f32 = 1.0f32, flags: u32 = 0u32,
+) {
+    let on = s.is_section_enabled(.Detail)
+    let amt = if on { clamp_f32_safe(sanitize_f32(s.sharp_amount) * 0.01f32, 0.0f32, 1.5f32) } else { 0.0f32 }
+    let rad = clamp_f32_safe(sanitize_f32_or(s.sharp_radius, 1.0f32), 0.5f32, 3.0f32)
+    let det = clamp01_f32(sanitize_f32_or(s.sharp_detail, 25.0f32) * 0.01f32)
+    let msk = clamp01_f32(sanitize_f32(s.sharp_mask) * 0.01f32)
+    push_vec4u(mut b, w, h, flags, 0u32)
+    push_vec4f(mut b, amt, rad, det, msk)
+    push_vec4f(mut b, clamp_f32_safe(sanitize_f32_or(preview_scale, 1.0f32), 0.125f32, 1.0f32), 0.35f32, 0.0f32, 0.0f32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct WarpPackOptions {
+    pub tile_ox: u32 = 0u32
+    pub tile_oy: u32 = 0u32
+    pub src_tile_x: u32 = 0u32
+    pub src_tile_y: u32 = 0u32
+    pub lanczos3: bool = false
+    pub clamp_border: bool = false
+}
+
+pub fn pack_warp_geom_ubo(
+    mut b: std.bytes.Bytes,
+    dst_w: u32, dst_h: u32, src_w: u32, src_h: u32,
+    tf: CoordTransform, dist: LensDistortion,
+    options: WarpPackOptions = WarpPackOptions {},
+) {
+    let has_dist = !dist.is_identity()
+    let has_tca = std.f64.abs(dist.tca_r[0] - 1.0) > 1.0e-9 || std.f64.abs(dist.tca_r[1]) > 1.0e-9 || std.f64.abs(dist.tca_r[2]) > 1.0e-9
+        || std.f64.abs(dist.tca_b[0] - 1.0) > 1.0e-9 || std.f64.abs(dist.tca_b[1]) > 1.0e-9 || std.f64.abs(dist.tca_b[2]) > 1.0e-9
+    let flags = (if options.lanczos3 { WG_FLAG_LANCZOS3 } else { 0u32 })
+        | (if dist.fisheye { WG_FLAG_FISHEYE } else { 0u32 })
+        | (if has_dist { WG_FLAG_HAS_DIST } else { 0u32 })
+        | (if has_tca { WG_FLAG_HAS_TCA } else { 0u32 })
+        | (if options.clamp_border { WG_FLAG_CLAMP_BORDER } else { 0u32 })
+    push_vec4u(mut b, dst_w, dst_h, src_w, src_h)
+    push_vec4u(mut b, flags, options.tile_ox, options.tile_oy, 0u32)
+    push_mat3_rows(mut b, if mat3_is_finite(tf.out_to_sensor) { tf.out_to_sensor } else { MAT3_ID_F64 })
+    push_vec4f(mut b, std.f32.max(tf.out_w.to_f32(), 1.0f32), std.f32.max(tf.out_h.to_f32(), 1.0f32), options.src_tile_x.to_f32(), options.src_tile_y.to_f32())
+    push_vec4f(mut b, std.f32.max(tf.sensor_w.to_f32(), 1.0f32), std.f32.max(tf.sensor_h.to_f32(), 1.0f32),
+        clamp_f64_safe(sanitize_f64_or(dist.fx, 1.0), 0.05, 100.0).to_f32(),
+        clamp_f64_safe(sanitize_f64_or(dist.fy, 1.0), 0.05, 100.0).to_f32())
+    push_vec4f(mut b, dist.k1.to_f32(), dist.k2.to_f32(), dist.k3.to_f32(), dist.p1.to_f32())
+    push_vec4f(mut b, dist.p2.to_f32(), sanitize_f64_or(dist.cx, 0.5).to_f32(), sanitize_f64_or(dist.cy, 0.5).to_f32(), 0.0f32)
+    push_vec4f(mut b, sanitize_f64_or(dist.tca_r[0], 1.0).to_f32(), dist.tca_r[1].to_f32(), sanitize_f64_or(dist.tca_b[0], 1.0).to_f32(), dist.tca_b[1].to_f32())
+    push_vec4f(mut b, dist.tca_r[2].to_f32(), dist.tca_b[2].to_f32(), 0.0f32, 0.0f32)
+}
+
+pub fn pack_finish_out_ubo(
+    mut b: std.bytes.Bytes,
+    w: u32, h: u32, s: doc.DevelopSettings, spec: OutputSpec,
+    tile_x: u32 = 0u32, tile_y: u32 = 0u32, full_w: u32 = 0u32, full_h: u32 = 0u32,
+) {
+    let fx_on = s.is_section_enabled(.Effects)
+    let va = if fx_on { clamp_f32_safe(sanitize_f32(s.vig_amount) * 0.01f32, -1.0f32, 1.0f32) } else { 0.0f32 }
+    let ga = if fx_on { clamp01_f32(sanitize_f32(s.grain_amount) * 0.01f32) } else { 0.0f32 }
+    let has_sr = spec.hdr_mode && spec.sdr_preview && !spec.sdr_rendition.is_default()
+    let flags = (if spec.hdr_mode { FO_FLAG_HDR } else { 0u32 })
+        | (if spec.sdr_preview { FO_FLAG_SDR_PREVIEW } else { 0u32 })
+        | (if spec.dither_8bit { FO_FLAG_DITHER_8BIT } else { 0u32 })
+        | (if spec.visualize_hdr { FO_FLAG_VIS_HDR } else { 0u32 })
+        | (if spec.clip_warn { FO_FLAG_CLIP_WARN } else { 0u32 })
+        | (if spec.premul_out { FO_FLAG_PREMUL_OUT } else { 0u32 })
+        | (if std.f32.abs(va) > 1.0e-5f32 { FO_FLAG_HAS_VIG } else { 0u32 })
+        | (if ga > 1.0e-5f32 { FO_FLAG_HAS_GRAIN } else { 0u32 })
+        | (if has_sr { FO_FLAG_HAS_SDR_REND } else { 0u32 })
+    let fw = std.f32.max((if full_w == 0u32 { w } else { full_w }).to_f32(), 1.0f32)
+    let fh = std.f32.max((if full_h == 0u32 { h } else { full_h }).to_f32(), 1.0f32)
+    let ht_ev = if spec.hdr_mode && !spec.sdr_preview { clamp_f32_safe(spec.target_headroom_ev, 0.0f32, 10.0f32) } else { 0.0f32 }
+    let hs_ev = clamp_f32_safe(std.f32.max(spec.src_headroom_ev, ht_ev), 0.0f32, 10.0f32)
+    let ht = std.f32.exp2(ht_ev)
+    let hs = std.f32.exp2(hs_ev)
+    let lw = target_luma_weights(spec.color_space)
+    let sdr_w = clamp_f32_safe(sanitize_f32_or(spec.sdr_white_nits, cms.DEFAULT_SDR_WHITE_NITS), 10.0f32, 10000.0f32)
+    let hlg_p = clamp_f32_safe(sanitize_f32_or(spec.hlg_peak_nits, cms.DEFAULT_HLG_PEAK_NITS), 100.0f32, 10000.0f32)
+    let hlg_g = cms.hlg_gamma(hlg_p.to_f64()).to_f32()
+    let sr = spec.sdr_rendition
+
+    push_vec4u(mut b, w, h, transfer_for_color_space(spec.color_space).to_u32(), flags)
+    push_vec4u(mut b, s.vig_style.to_u8().to_u32(), s.grain_seed, tile_x, tile_y)
+    push_vec4f(mut b, fw, fh, std.f32.min(fw, fh), 0.0f32)
+    push_vec4f(mut b, va,
+        clamp01_f32(sanitize_f32_or(s.vig_mid, 50.0f32) * 0.01f32),
+        clamp_f32_safe(sanitize_f32(s.vig_round) * 0.01f32, -1.0f32, 1.0f32),
+        clamp01_f32(sanitize_f32_or(s.vig_feather, 50.0f32) * 0.01f32))
+    push_vec4f(mut b,
+        clamp01_f32(sanitize_f32(s.vig_highlights) * 0.01f32),
+        ga,
+        clamp01_f32(sanitize_f32_or(s.grain_size, 25.0f32) * 0.01f32),
+        clamp01_f32(sanitize_f32_or(s.grain_rough, 50.0f32) * 0.01f32))
+    push_mat3_rows(mut b, from_romm_matrix_f64(spec.color_space))
+    push_vec4f(mut b, lw[0].to_f32(), lw[1].to_f32(), lw[2].to_f32(), 0.0f32)
+    push_vec4f(mut b, hs, ht, clamp_f32_safe(spec.knee, 0.0f32, ht), clamp01_f32(spec.highlight_desat))
+    push_vec4f(mut b, sdr_w, hlg_p, hlg_g, 0.0f32)
+    push_vec4f(mut b, sr.brightness * 0.01f32, sr.contrast * 0.01f32, sr.highlights * 0.01f32, sr.shadows * 0.01f32)
+    push_vec4f(mut b, sr.whites * 0.01f32, sr.blend * 0.01f32, sr.clarity * 0.01f32, 0.0f32)
+}
+
+pub fn pack_hist_reduce_ubo(mut b: std.bytes.Bytes, w: u32, h: u32, mode: u32, hdr: bool, max_val: f32 = 1.0f32) {
+    push_vec4u(mut b, w, h, mode, if hdr { 1u32 } else { 0u32 })
+    push_vec4f(mut b, shaper_span_ev(hdr).to_f32(), std.f32.max(sanitize_f32_or(max_val, 1.0f32), 1.0e-3f32), 0.0f32, 0.0f32)
+}
+
+// ============================================================================
+// Tone-curve LUT baker (Fritsch-Butland monotone cubic Hermite -> 1024x1 f16)
+// ============================================================================
+
+/// Evaluates a 1D point curve via Fritsch-Butland monotone cubic Hermite
+/// interpolation (identity when `< 2` finite points; linear-tangent above `1.0`).
+pub fn eval_tone_curve_1d(pts: [doc.CurvePt], x_in: f64) -> f64 {
+    let x = sanitize_f64(x_in)
+    if pts.is_empty() { return std.f64.max(0.0, x) }
+    // Collect finite points sorted by x (insertion sort; curves are tiny, typically <= 32 pts).
+    let xs: Vec<f64> = Vec.with_capacity(pts.len())
+    let ys: Vec<f64> = Vec.with_capacity(pts.len())
+    for i in 0u64..pts.len() {
+        let px = pts[i].x.to_f64()
+        let py = pts[i].y.to_f64()
+        if is_non_finite_f64(px) || is_non_finite_f64(py) { continue }
+        let cx = clamp01_f64(px)
+        let cy = clamp01_f64(py)
+        let pos = xs.len()
+        while pos > 0u64 && xs[pos - 1u64] > cx { pos -= 1u64 }
+        if pos > 0u64 && std.f64.abs(xs[pos - 1u64] - cx) < 1.0e-6 {
+            ys[pos - 1u64] = cy
+        } else {
+            xs.push(cx)
+            ys.push(cy)
+            let k = xs.len() - 1u64
+            while k > pos {
+                xs[k] = xs[k - 1u64]
+                ys[k] = ys[k - 1u64]
+                k -= 1u64
+            }
+            xs[pos] = cx
+            ys[pos] = cy
+        }
+    }
+    let n = xs.len()
+    if n == 0u64 { return std.f64.max(0.0, x) }
+    if n == 1u64 { return ys[0u64] }
+    if x <= xs[0u64] { return ys[0u64] }
+    if x >= xs[n - 1u64] {
+        if x <= 1.0 { return ys[n - 1u64] }
+        let dx = std.f64.max(xs[n - 1u64] - xs[n - 2u64], 1.0e-6)
+        let slope = clamp_f64_safe((ys[n - 1u64] - ys[n - 2u64]) / dx, 0.0, 4.0)
+        return ys[n - 1u64] + slope * (x - xs[n - 1u64])
+    }
+    let seg = 0u64
+    while seg + 1u64 < n - 1u64 && xs[seg + 1u64] < x { seg += 1u64 }
+    let h = std.f64.max(xs[seg + 1u64] - xs[seg], 1.0e-9)
+    let d_cur = (ys[seg + 1u64] - ys[seg]) / h
+    let m0 = if seg == 0u64 {
+        d_cur
+    } else {
+        let hp = std.f64.max(xs[seg] - xs[seg - 1u64], 1.0e-9)
+        let dp = (ys[seg] - ys[seg - 1u64]) / hp
+        fb_tangent(dp, d_cur, hp, h)
+    }
+    let m1 = if seg + 2u64 >= n {
+        d_cur
+    } else {
+        let hn = std.f64.max(xs[seg + 2u64] - xs[seg + 1u64], 1.0e-9)
+        let dn = (ys[seg + 2u64] - ys[seg + 1u64]) / hn
+        fb_tangent(d_cur, dn, h, hn)
+    }
+    let t = (x - xs[seg]) / h
+    let t2 = t * t
+    let t3 = t2 * t
+    let v = (2.0 * t3 - 3.0 * t2 + 1.0) * ys[seg]
+        + (t3 - 2.0 * t2 + t) * h * m0
+        + (-2.0 * t3 + 3.0 * t2) * ys[seg + 1u64]
+        + (t3 - t2) * h * m1
+    clamp01_f64(v)
+}
+
+@inline
+priv fn fb_tangent(d0: f64, d1: f64, h0: f64, h1: f64) -> f64 {
+    if d0 * d1 <= 0.0 { return 0.0 }
+    let w1 = 2.0 * h1 + h0
+    let w2 = h1 + 2.0 * h0
+    let denom = w1 / d0 + w2 / d1
+    if std.f64.abs(denom) < 1.0e-12 { 0.0 } else { (w1 + w2) / denom }
+}
+
+/// Evaluates the 4-zone `C^2` raised-cosine parametric tone curve on `[0, 1]`.
+pub fn eval_parametric_curve(curve: doc.ToneCurve, x_in: f64) -> f64 {
+    let x = clamp01_f64(x_in)
+    let sh = clamp_f64_safe(sanitize_f32(curve.shadows).to_f64() * 0.01, -1.0, 1.0)
+    let dk = clamp_f64_safe(sanitize_f32(curve.darks).to_f64() * 0.01, -1.0, 1.0)
+    let lt = clamp_f64_safe(sanitize_f32(curve.lights).to_f64() * 0.01, -1.0, 1.0)
+    let hi = clamp_f64_safe(sanitize_f32(curve.highlights).to_f64() * 0.01, -1.0, 1.0)
+    if sh == 0.0 && dk == 0.0 && lt == 0.0 && hi == 0.0 { return x }
+    let s0 = clamp_f64_safe(sanitize_f32_or(curve.splits[0], 25.0f32).to_f64() * 0.01, 0.05, 0.85)
+    let s1 = clamp_f64_safe(sanitize_f32_or(curve.splits[1], 50.0f32).to_f64() * 0.01, s0 + 0.05, 0.90)
+    let s2 = clamp_f64_safe(sanitize_f32_or(curve.splits[2], 75.0f32).to_f64() * 0.01, s1 + 0.05, 0.95)
+    let w_sh = raised_bell(x, 0.0, 0.5 * s0, s1)
+    let w_dk = raised_bell(x, 0.0, 0.5 * (s0 + s1), s2)
+    let w_lt = raised_bell(x, s0, 0.5 * (s1 + s2), 1.0)
+    let w_hi = raised_bell(x, s1, 0.5 * (s2 + 1.0), 1.0)
+    let delta = 0.16 * (sh * w_sh + dk * w_dk + lt * w_lt + hi * w_hi)
+    clamp01_f64(x + delta)
+}
+
+@inline
+priv fn raised_bell(x: f64, lo: f64, mid: f64, hi: f64) -> f64 {
+    if x <= lo || x >= hi { return 0.0 }
+    let t = if x < mid {
+        (x - lo) / std.f64.max(mid - lo, 1.0e-6)
+    } else {
+        (hi - x) / std.f64.max(hi - mid, 1.0e-6)
+    }
+    let c = 0.5 - 0.5 * std.f64.cos(clamp01_f64(t) * geom.PI)
+    c * c
+}
+
+/// Bakes `doc.ToneCurve` point curves `(R, G, B, RGB_master)` into a `1024 x 1`
+/// `rgba16float` byte buffer (`8192` bytes, using `photo.f32_to_f16_finite`).
+pub fn bake_curve_lut_rgba16f(curve: doc.ToneCurve) -> Vec<u8> {
+    let n = CURVE_LUT_LEN.to_u64()
+    let out = std.bytes.Bytes.with_capacity(n * 8u64)
+    let inv = 1.0 / (n - 1u64).to_f64()
+    for i in 0u64..n {
+        let x = i.to_f64() * inv
+        let r = eval_tone_curve_1d(curve.r.view_of(), x).to_f32()
+        let g = eval_tone_curve_1d(curve.g.view_of(), x).to_f32()
+        let bl = eval_tone_curve_1d(curve.b.view_of(), x).to_f32()
+        let m = eval_tone_curve_1d(curve.rgb.view_of(), x).to_f32()
+        out.push_u16_le(photo.f32_to_f16_finite(r))
+        out.push_u16_le(photo.f32_to_f16_finite(g))
+        out.push_u16_le(photo.f32_to_f16_finite(bl))
+        out.push_u16_le(photo.f32_to_f16_finite(m))
+    }
+    out.into_vec()
+}
+
+// ============================================================================
+// Compact reference CPU evaluator (LLF, tone, color, tile parity, Auto Tone)
+// ============================================================================
+
+/// Exact `exp(-2.0)` used to offset the LLF edge branch at `|i - g0| = sigma_r`.
+pub const EXP_NEG_2: f64 = 0.1353352832366127
+
+/// Local Laplacian remapping curve `r(i; g0)` in log2-shaper `[0, 1]` space.
+/// Strictly monotone (`dr/di > 0` for `clarity_gain in [-0.6, 1.2]`, `beta > 0`)
+/// and **continuous across `|i - g0| = sigma_r`** (edge branch is offset by the
+/// exact detail value `sigma_r * (1 + c * exp(-2))` at `sigma_r`, per C-m6).
+@inline
+pub fn llf_remap(i_val: f64, g0: f64, sigma_r: f64, clarity_gain: f64, beta: f64) -> f64 {
+    let iv = sanitize_f64(i_val)
+    let g = sanitize_f64(g0)
+    let sr = clamp_f64_safe(sanitize_f64_or(sigma_r, 0.18), 1.0e-4, 1.0)
+    let c = clamp_f64_safe(sanitize_f64(clarity_gain), -0.6, 1.2)
+    let bt = clamp_f64_safe(sanitize_f64_or(beta, 1.0), 0.35, 1.4)
+    let diff = iv - g
+    let ad = std.f64.abs(diff)
+    if ad <= sr {
+        let d = diff / sr
+        g + diff * (1.0 + c * exp_f64(-2.0 * d * d))
+    } else {
+        let sgn = if diff >= 0.0 { 1.0 } else { -1.0 }
+        let detail_at_sr = sr * (1.0 + c * EXP_NEG_2)
+        g + sgn * (bt * (ad - sr) + detail_at_sr)
+    }
+}
+
+/// Global coarse-residual `Highlights`/`Shadows` tone curve `T_hs(g)` in shaper `[0, 1]`.
+@inline
+pub fn llf_residual_tone(g: f64, highlights: f64, shadows: f64) -> f64 {
+    let x = clamp01_f64(g)
+    let w_sh = (1.0 - smoothstep_f64(0.15, 0.65, x)) * smoothstep_f64(0.0, 0.12, x)
+    let w_hi = smoothstep_f64(0.35, 0.85, x) * (1.0 - 0.35 * smoothstep_f64(0.92, 1.0, x))
+    clamp01_f64(x + 0.14 * shadows * w_sh + 0.14 * highlights * w_hi)
+}
+
+/// `Whites`/`Blacks` `C^2` Hermite endpoint remap + `Contrast` pivoted at `0.18` middle gray.
+@inline
+pub fn llf_finish_luma(u_in: f64, p: LlfParams) -> f64 {
+    let u = clamp01_f64(u_in)
+    let w_bl = 1.0 - smoothstep_f64(0.0, 0.45, u)
+    let w_wh = smoothstep_f64(0.55, 1.0, u)
+    let u1 = clamp01_f64(u + 0.12 * p.blacks * w_bl * w_bl + 0.12 * p.whites * w_wh * w_wh)
+    if std.f64.abs(p.contrast) < 1.0e-9 { return u1 }
+    let piv = log2_shaper_encode(MID_GRAY_LINEAR, p.hdr)
+    let d = u1 - piv
+    let k = 1.0 + p.contrast * 0.65
+    let u2 = if p.contrast >= 0.0 {
+        piv + 0.5 * tanh_f64(2.0 * k * d) / std.f64.max(tanh_f64(k), 1.0e-6)
+    } else {
+        piv + d * k
+    }
+    clamp01_f64(u2)
+}
+
+@inline
+priv fn pyr_at(buf: [f32], w: u32, h: u32, x: i64, y: i64) -> f64 {
+    let cx = if x < 0i64 { 0u64 } else if x >= w.to_i64() { (w - 1u32).to_u64() } else { x.to_u64() }
+    let cy = if y < 0i64 { 0u64 } else if y >= h.to_i64() { (h - 1u32).to_u64() } else { y.to_u64() }
+    buf[cy * w.to_u64() + cx].to_f64()
+}
+
+/// 5-tap `[1, 4, 6, 4, 1] / 16` Burt-Adelson Gaussian downsample (matches WGSL `LlfDown`).
+priv fn pyr_down(src: [f32], sw: u32, sh: u32) -> (Vec<f32>, u32, u32) {
+    let dw = (sw + 1u32) / 2u32
+    let dh = (sh + 1u32) / 2u32
+    let wt: [f64; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+    let tmp: Vec<f32> = Vec.with_capacity(dw.to_u64() * sh.to_u64())
+    for y in 0u32..sh {
+        let yi = y.to_i64()
+        for x in 0u32..dw {
+            let x2 = (x * 2u32).to_i64()
+            let acc = wt[0] * pyr_at(src, sw, sh, x2 - 2i64, yi)
+                + wt[1] * pyr_at(src, sw, sh, x2 - 1i64, yi)
+                + wt[2] * pyr_at(src, sw, sh, x2, yi)
+                + wt[3] * pyr_at(src, sw, sh, x2 + 1i64, yi)
+                + wt[4] * pyr_at(src, sw, sh, x2 + 2i64, yi)
+            tmp.push(acc.to_f32())
+        }
+    }
+    let dst: Vec<f32> = Vec.with_capacity(dw.to_u64() * dh.to_u64())
+    let tv = tmp.view_of()
+    for y in 0u32..dh {
+        let y2 = (y * 2u32).to_i64()
+        for x in 0u32..dw {
+            let xi = x.to_i64()
+            let acc = wt[0] * pyr_at(tv, dw, sh, xi, y2 - 2i64)
+                + wt[1] * pyr_at(tv, dw, sh, xi, y2 - 1i64)
+                + wt[2] * pyr_at(tv, dw, sh, xi, y2)
+                + wt[3] * pyr_at(tv, dw, sh, xi, y2 + 1i64)
+                + wt[4] * pyr_at(tv, dw, sh, xi, y2 + 2i64)
+            dst.push(acc.to_f32())
+        }
+    }
+    (dst, dw, dh)
+}
+
+/// 5-tap `[1, 4, 6, 4, 1] / 8` Burt-Adelson upsample at a single fine pixel `(x, y)`.
+@inline
+priv fn pyr_up_sample(src: [f32], cw: u32, ch: u32, x: u32, y: u32) -> f64 {
+    let kx = (x / 2u32).to_i64()
+    let ky = (y / 2u32).to_i64()
+    let ex = (x & 1u32) == 0u32
+    let ey = (y & 1u32) == 0u32
+    if ey {
+        0.125 * pyr_up_row(src, cw, ch, kx, ex, ky - 1i64)
+            + 0.75 * pyr_up_row(src, cw, ch, kx, ex, ky)
+            + 0.125 * pyr_up_row(src, cw, ch, kx, ex, ky + 1i64)
+    } else {
+        0.5 * pyr_up_row(src, cw, ch, kx, ex, ky)
+            + 0.5 * pyr_up_row(src, cw, ch, kx, ex, ky + 1i64)
+    }
+}
+
+@inline
+priv fn pyr_up_row(src: [f32], cw: u32, ch: u32, kx: i64, ex: bool, ry: i64) -> f64 {
+    if ex {
+        0.125 * pyr_at(src, cw, ch, kx - 1i64, ry)
+            + 0.75 * pyr_at(src, cw, ch, kx, ry)
+            + 0.125 * pyr_at(src, cw, ch, kx + 1i64, ry)
+    } else {
+        0.5 * pyr_at(src, cw, ch, kx, ry) + 0.5 * pyr_at(src, cw, ch, kx + 1i64, ry)
+    }
+}
+
+priv fn llf_run_pyramid(
+    shaper_in: [f32], w: u32, h: u32, p: LlfParams,
+    levels: u32, k_slices: u32,
+    stitch_o: [f32], stitch_w: u32, stitch_h: u32, stitch_ox: u32, stitch_oy: u32,
+    stop_at_level: u32,
+) -> (Vec<f32>, u32, u32) {
+    let lv_n = if levels < 1u32 { 1u32 } else if levels > 9u32 { 9u32 } else { levels }
+    let ks = if k_slices < 2u32 { 2u32 } else if k_slices > 16u32 { 16u32 } else { k_slices }
+    let g_pyr: Vec<Vec<f32>> = Vec.with_capacity(lv_n.to_u64())
+    let ws: Vec<u32> = Vec.with_capacity(lv_n.to_u64())
+    let hs: Vec<u32> = Vec.with_capacity(lv_n.to_u64())
+    let g0: Vec<f32> = Vec.with_capacity(shaper_in.len())
+    for i in 0u64..shaper_in.len() { g0.push(clamp01_f32(shaper_in[i])) }
+    g_pyr.push(g0); ws.push(w); hs.push(h)
+    for l in 1u32..lv_n {
+        let li = (l - 1u32).to_u64()
+        let (dn, dw, dh) = pyr_down(g_pyr[li].view_of(), ws[li], hs[li])
+        g_pyr.push(dn); ws.push(dw); hs.push(dh)
+    }
+    // Remapped Gaussian pyramids stored as `r_pyr[k * lv_n + l]`.
+    let r_pyr: Vec<Vec<f32>> = Vec.with_capacity((ks * lv_n).to_u64())
+    for k in 0u32..ks {
+        let gamma = k.to_f64() / (ks - 1u32).to_f64()
+        let beta = if gamma >= 0.5 { p.beta_hi } else { p.beta_sh }
+        let r0: Vec<f32> = Vec.with_capacity(shaper_in.len())
+        for i in 0u64..shaper_in.len() {
+            r0.push(llf_remap(g_pyr[0u64][i].to_f64(), gamma, p.sigma_r, p.clarity_gain, beta).to_f32())
+        }
+        r_pyr.push(r0)
+        for l in 1u32..lv_n {
+            let prev_idx = (k * lv_n + l - 1u32).to_u64()
+            let li = (l - 1u32).to_u64()
+            let (dn, _dw, _dh) = pyr_down(r_pyr[prev_idx].view_of(), ws[li], hs[li])
+            r_pyr.push(dn)
+        }
+    }
+    // Coarsest level O_{lv_n - 1}.
+    let top = (lv_n - 1u32).to_u64()
+    let tw = ws[top]; let th = hs[top]
+    let cur_o: Vec<f32> = Vec.with_capacity(tw.to_u64() * th.to_u64())
+    if !stitch_o.is_empty() {
+        for y in 0u32..th {
+            for x in 0u32..tw {
+                cur_o.push(pyr_at(stitch_o, stitch_w, stitch_h, (stitch_ox + x).to_i64(), (stitch_oy + y).to_i64()).to_f32())
+            }
+        }
+    } else {
+        for i in 0u64..g_pyr[top].len() {
+            cur_o.push(llf_residual_tone(g_pyr[top][i].to_f64(), p.highlights, p.shadows).to_f32())
+        }
+    }
+    let cur_w = tw; let cur_h = th
+    let l_cur = lv_n - 1u32
+    while l_cur > stop_at_level {
+        let l = l_cur - 1u32
+        let li = l.to_u64()
+        let fw = ws[li]; let fh = hs[li]
+        let bw = llf_band_weight(l, p)
+        let is_tex = l == 1u32 || l == 2u32
+        let next_o: Vec<f32> = Vec.with_capacity(fw.to_u64() * fh.to_u64())
+        let gv = g_pyr[li].view_of()
+        let ov = cur_o.view_of()
+        for y in 0u32..fh {
+            for x in 0u32..fw {
+                let idx = y.to_u64() * fw.to_u64() + x.to_u64()
+                let g = clamp01_f64(gv[idx].to_f64())
+                let kf = g * (ks - 1u32).to_f64()
+                let k0 = std.f64.floor(kf).to_u32()
+                let k0c = if k0 >= ks - 1u32 { ks - 2u32 } else { k0 }
+                let k1c = k0c + 1u32
+                let t = clamp01_f64(kf - k0c.to_f64())
+                let i0 = (k0c * lv_n + l).to_u64()
+                let i1 = (k1c * lv_n + l).to_u64()
+                let lap0 = r_pyr[i0][idx].to_f64() - pyr_up_sample(r_pyr[i0 + 1u64].view_of(), cur_w, cur_h, x, y)
+                let lap1 = r_pyr[i1][idx].to_f64() - pyr_up_sample(r_pyr[i1 + 1u64].view_of(), cur_w, cur_h, x, y)
+                let lap = (lap0 + (lap1 - lap0) * t) * bw
+                if is_tex && std.f64.abs(p.texture) > 1.0e-9 {
+                    lap = lap + p.texture * 0.06 * tanh_f64(lap / 0.06)
+                }
+                let up_o = pyr_up_sample(ov, cur_w, cur_h, x, y)
+                next_o.push((up_o + lap).to_f32())
+            }
+        }
+        cur_o = next_o; cur_w = fw; cur_h = fh
+        l_cur = l
+    }
+    (cur_o, cur_w, cur_h)
+}
+
+/// Reference full-frame Fast Local Laplacian on linear luminance `luma` (`w * h`).
+pub fn llf_eval_luma(luma: [f32], w: u32, h: u32, p: LlfParams, levels: u32 = 6u32, k_slices: u32 = 8u32) -> Vec<f32> {
+    let n = w.to_u64() * h.to_u64()
+    if n == 0u64 || luma.len() < n { return [] }
+    let sh: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n { sh.push(log2_shaper_encode_f32(luma[i], p.hdr)) }
+    let empty: Vec<f32> = []
+    let (o0, _ow, _oh) = llf_run_pyramid(sh.view_of(), w, h, p, levels, k_slices, empty.view_of(), 0u32, 0u32, 0u32, 0u32, 0u32)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(log2_shaper_decode(llf_finish_luma(o0[i].to_f64(), p), p.hdr).to_f32())
+    }
+    out
+}
+
+/// Reference tiled Fast Local Laplacian stitching each `core + halo` tile's
+/// `l = 0..2` onto the globally computed `1/8`-res `O_3` (`levels >= 4`).
+pub fn llf_eval_luma_tiled(
+    luma: [f32], w: u32, h: u32, p: LlfParams,
+    levels: u32 = 6u32, k_slices: u32 = 8u32,
+    core: u32 = 1024u32, halo: u32 = 128u32,
+) -> Vec<f32> {
+    let n = w.to_u64() * h.to_u64()
+    if n == 0u64 || luma.len() < n { return [] }
+    if levels <= GLOBAL_COARSE_LEVEL { return llf_eval_luma(luma, w, h, p, levels, k_slices) }
+    let sh: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n { sh.push(log2_shaper_encode_f32(luma[i], p.hdr)) }
+    // Pass A: global 1/8-res O_3 (levels 3..levels-1).
+    let empty: Vec<f32> = []
+    let (o3, o3w, o3h) = llf_run_pyramid(sh.view_of(), w, h, p, levels, k_slices, empty.view_of(), 0u32, 0u32, 0u32, 0u32, GLOBAL_COARSE_LEVEL)
+    // Pass B: streaming 8-px-aligned tiles (l = 0..3, stitching O_3).
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(0.0f32) }
+    let tiles = plan_tiles(w, h, core, halo, GLOBAL_COARSE_DIV, 2u32)
+    for ti in 0u64..tiles.len() {
+        let t = tiles[ti].clone()
+        let pw = t.padded.w; let ph = t.padded.h
+        let sub: Vec<f32> = Vec.with_capacity(pw.to_u64() * ph.to_u64())
+        for y in 0u32..ph {
+            let gy = (t.padded.y + y).to_u64()
+            for x in 0u32..pw {
+                sub.push(sh[gy * w.to_u64() + (t.padded.x + x).to_u64()])
+            }
+        }
+        let (to0, _tw, _th) = llf_run_pyramid(
+            sub.view_of(), pw, ph, p, GLOBAL_COARSE_LEVEL + 1u32, k_slices,
+            o3.view_of(), o3w, o3h, t.padded.x / GLOBAL_COARSE_DIV, t.padded.y / GLOBAL_COARSE_DIV, 0u32,
+        )
+        for y in 0u32..t.core.h {
+            let sy = (t.core_in_padded_y + y).to_u64()
+            let dy = (t.core.y + y).to_u64()
+            for x in 0u32..t.core.w {
+                let v = to0[sy * pw.to_u64() + (t.core_in_padded_x + x).to_u64()].to_f64()
+                out[dy * w.to_u64() + (t.core.x + x).to_u64()] = log2_shaper_decode(llf_finish_luma(v, p), p.hdr).to_f32()
+            }
+        }
+    }
+    out
+}
+
+/// Partition-of-unity `cos^2` weights over the 8 canonical Color Mixer hue bands
+/// `(0, 30, 60, 120, 180, 240, 280, 320)` degrees (`sum == 1.0`).
+pub fn eval_hsl_band_weights(hue_deg: f64) -> [f64; 8] {
+    let centers: [f64; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0]
+    let h = std.f64.rem_euclid(sanitize_f64(hue_deg), 360.0)
+    let w: [f64; 8] = [0.0f64; 8]
+    for i in 0u64..8u64 {
+        let j = (i + 1u64) % 8u64
+        let c0 = centers[i]
+        let c1 = if j == 0u64 { 360.0 } else { centers[j] }
+        if h >= c0 && h < c1 {
+            let t = (h - c0) / (c1 - c0)
+            let cs = std.f64.cos(t * geom.PI * 0.5)
+            let w0 = cs * cs
+            w[i] = w0
+            w[j] = 1.0 - w0
+            return w
+        }
+    }
+    w[0u64] = 1.0
+    w
+}
+
+@inline
+priv fn trap_weight(x: f64, r: [f32; 4], range_amt: f64) -> f64 {
+    let lo_n = sanitize_f32(r[0]).to_f64()
+    let lo_f = sanitize_f32(r[1]).to_f64()
+    let hi_f = sanitize_f32(r[2]).to_f64()
+    let hi_n = sanitize_f32(r[3]).to_f64()
+    if hi_n <= lo_n + 1.0e-6 { return 1.0 }
+    let mid = 0.5 * (lo_f + hi_f)
+    let sc = 0.35 + 1.3 * clamp01_f64(range_amt)
+    let a = mid + (lo_n - mid) * sc
+    let b = mid + (lo_f - mid) * sc
+    let c = mid + (hi_f - mid) * sc
+    let d = mid + (hi_n - mid) * sc
+    smoothstep_f64(a, b, x) * (1.0 - smoothstep_f64(c, d, x))
+}
+
+/// Evaluates the 3D trapezoidal smoothstep weight for a 19-float `PointColorSwatch`
+/// (`h` in `[0, 1]` or `[0, 6]` normalized to `[0, 1]` by caller; `s, l` in `[0, 1]`).
+pub fn eval_point_color_weight(sw: doc.PointColorSwatch, h01: f64, s01: f64, l01: f64) -> f64 {
+    let ra = clamp01_f64(sanitize_f32_or(sw.range_amount, 0.5f32).to_f64())
+    let h0 = sanitize_f32(sw.src_hue).to_f64()
+    let dh = std.f64.rem_euclid(h01 - h0 + 0.5, 1.0) - 0.5
+    let wh = trap_weight(h0 + dh, sw.hue_range, ra)
+    let ws = trap_weight(s01, sw.sat_range, ra)
+    let wl = trap_weight(l01, sw.lum_range, ra)
+    clamp01_f64(wh * ws * wl)
+}
+
+/// Compact reference evaluator for `D7-D11` (`ColorGrade`) on a single Linear ROMM RGB pixel.
+pub fn eval_color_pixel(romm_in: [f32; 3], s: doc.DevelopSettings) -> [f32; 3] {
+    let c: [f64; 3] = [
+        std.f64.max(0.0, sanitize_f32(romm_in[0]).to_f64()),
+        std.f64.max(0.0, sanitize_f32(romm_in[1]).to_f64()),
+        std.f64.max(0.0, sanitize_f32(romm_in[2]).to_f64()),
+    ]
+    let prof_on = s.is_section_enabled(.Profile)
+    let look = if prof_on { builtin_profile_look(s.profile_id) } else { BuiltinProfileLook {} }
+    let p_amt = if prof_on { clamp_f64_safe(sanitize_f32_or(s.profile_amount, 100.0f32).to_f64() * 0.01, 0.0, 2.0) } else { 0.0 }
+
+    // D8: Parametric + point curve in ROMM-1.8 encoded domain.
+    if s.is_section_enabled(.ToneCurve) && !s.curve.is_default() {
+        let e = [cms.romm_encode(c[0]), cms.romm_encode(c[1]), cms.romm_encode(c[2])]
+        let er = eval_tone_curve_1d(s.curve.r.view_of(), eval_tone_curve_1d(s.curve.rgb.view_of(), eval_parametric_curve(s.curve, e[0])))
+        let eg = eval_tone_curve_1d(s.curve.g.view_of(), eval_tone_curve_1d(s.curve.rgb.view_of(), eval_parametric_curve(s.curve, e[1])))
+        let eb = eval_tone_curve_1d(s.curve.b.view_of(), eval_tone_curve_1d(s.curve.rgb.view_of(), eval_parametric_curve(s.curve, e[2])))
+        c = [cms.romm_decode(er), cms.romm_decode(eg), cms.romm_decode(eb)]
+    }
+
+    // D9: 8-band HSL / B&W + Point Color.
+    let is_bw = s.bw_mode || (prof_on && look.mono)
+    if s.is_section_enabled(.ColorMixer) || is_bw {
+        let hsv = rgb_to_hsv(c)
+        let bw = eval_hsl_band_weights(hsv[0])
+        if is_bw {
+            let y = luma_romm_f64(c)
+            let mix_g = 0.0
+            for i in 0u64..8u64 {
+                mix_g += bw[i] * (1.0 + clamp_f64_safe(sanitize_f32(s.bw_mix[i]).to_f64() * 0.01, -1.0, 1.0))
+            }
+            let yb = std.f64.max(0.0, y * (1.0 + (mix_g - 1.0) * hsv[1]))
+            c = [yb, yb, yb]
+        } else {
+            let dh = 0.0; let ds = 0.0; let dl = 0.0
+            for i in 0u64..8u64 {
+                dh += bw[i] * clamp_f64_safe(sanitize_f32(s.hsl_h[i]).to_f64() * 0.01, -1.0, 1.0) * 30.0
+                ds += bw[i] * clamp_f64_safe(sanitize_f32(s.hsl_s[i]).to_f64() * 0.01, -1.0, 1.0)
+                dl += bw[i] * clamp_f64_safe(sanitize_f32(s.hsl_l[i]).to_f64() * 0.01, -1.0, 1.0) * 0.5
+            }
+            let nh = std.f64.rem_euclid(hsv[0] + dh, 360.0)
+            let ns = clamp01_f64(hsv[1] * (1.0 + ds))
+            let nv = std.f64.max(0.0, hsv[2] * (1.0 + dl * hsv[1]))
+            let pt_n = if s.point_colors.len() > 8u64 { 8u64 } else { s.point_colors.len() }
+            for i in 0u64..pt_n {
+                let sw = s.point_colors[i]
+                let h01 = nh / 360.0
+                let l01 = clamp01_f64(cms.romm_encode(nv))
+                let w = eval_point_color_weight(sw, h01, ns, l01)
+                if w > 1.0e-6 {
+                    let vf = std.f64.exp2(clamp_f64_safe(sanitize_f32(sw.variance).to_f64(), -1.0, 1.0))
+                    let h0 = sanitize_f32(sw.src_hue).to_f64()
+                    let dhw = std.f64.rem_euclid(h01 - h0 + 0.5, 1.0) - 0.5
+                    let th = std.f64.rem_euclid(h0 + sanitize_f32(sw.hue_shift).to_f64() + dhw * vf, 1.0) * 360.0
+                    let ts = clamp01_f64(sanitize_f32(sw.src_sat).to_f64() + sanitize_f32(sw.sat_scale).to_f64() + (ns - sanitize_f32(sw.src_sat).to_f64()) * vf)
+                    let tl = clamp01_f64(sanitize_f32(sw.src_lum).to_f64() + sanitize_f32(sw.lum_scale).to_f64() + (l01 - sanitize_f32(sw.src_lum).to_f64()) * vf)
+                    let d_ang = std.f64.rem_euclid(th - nh + 180.0, 360.0) - 180.0
+                    nh = std.f64.rem_euclid(nh + d_ang * w, 360.0)
+                    ns = ns + (ts - ns) * w
+                    nv = nv + (cms.romm_decode(tl) - nv) * w
+                }
+            }
+            c = hsv_to_rgb([nh, ns, nv])
+        }
+    }
+
+    // D10 + D11: 3-way Grading + Vibrance/Saturation in Oklab/Oklch.
+    let lab = romm_to_oklab(c)
+    if s.is_section_enabled(.ColorGrading) {
+        let bal = clamp_f64_safe(sanitize_f32(s.grade_balance).to_f64() * 0.01, -1.0, 1.0)
+        let bld = clamp01_f64(sanitize_f32_or(s.grade_blending, 50.0f32).to_f64() * 0.01)
+        let piv = clamp_f64_safe(0.5 * std.f64.exp2(-bal), 0.15, 0.85)
+        let sig = 0.12 + 0.35 * bld
+        let l = clamp01_f64(lab[0])
+        let ws = 1.0 - smoothstep_f64(piv - sig, piv + sig * 0.25, l)
+        let wh = smoothstep_f64(piv - sig * 0.25, piv + sig, l)
+        let wm = std.f64.max(0.0, 1.0 - ws - wh) + 0.25 * bld
+        let wn = 1.0 / std.f64.max(ws + wm + wh, 1.0e-6)
+        lab = apply_wheel_oklab(lab, s.grade_sh, ws * wn)
+        lab = apply_wheel_oklab(lab, s.grade_mid, wm * wn)
+        lab = apply_wheel_oklab(lab, s.grade_hi, wh * wn)
+        lab = apply_wheel_oklab(lab, s.grade_global, 1.0)
+    }
+    let vib = (if s.is_section_enabled(.Basic) { clamp_f64_safe(sanitize_f32(s.vibrance).to_f64() * 0.01, -1.0, 1.0) } else { 0.0 })
+        + look.vibrance.to_f64() * p_amt
+    let sat = (if s.is_section_enabled(.Basic) { clamp_f64_safe(sanitize_f32(s.saturation).to_f64() * 0.01, -1.0, 1.0) } else { 0.0 })
+        + look.saturation.to_f64() * p_amt
+    if !is_bw && (std.f64.abs(vib) > 1.0e-9 || std.f64.abs(sat) > 1.0e-9) {
+        let lch = oklab_to_oklch(lab)
+        let skin = smoothstep_f64(25.0, 40.0, lch[2]) * (1.0 - smoothstep_f64(60.0, 75.0, lch[2]))
+        let vf = 1.0 + vib * (1.0 - smoothstep_f64(0.05, 0.30, lch[1])) * (1.0 - 0.55 * skin)
+        let sf = std.f64.max(0.0, 1.0 + sat)
+        lab = oklch_to_oklab([lch[0], std.f64.max(0.0, lch[1] * vf * sf), lch[2]])
+    }
+    let out = soft_gamut_compress_neg(oklab_to_romm(lab), ROMM_LUMA_F64)
+    [sanitize_f16_range(out[0].to_f32()), sanitize_f16_range(out[1].to_f32()), sanitize_f16_range(out[2].to_f32())]
+}
+
+@inline
+priv fn apply_wheel_oklab(lab: [f64; 3], w: doc.ColorWheel, wt: f64) -> [f64; 3] {
+    let sat = clamp01_f64(sanitize_f32(w.sat).to_f64() * 0.01)
+    let lum = clamp_f64_safe(sanitize_f32(w.lum).to_f64() * 0.01, -1.0, 1.0)
+    if sat == 0.0 && lum == 0.0 { return lab }
+    let (sn, cs) = std.f64.sin_cos(sanitize_f32(w.hue).to_f64() * geom.DEG_TO_RAD)
+    let amp = sat * 0.08 * wt
+    [std.f64.max(0.0, lab[0] + lum * 0.12 * wt), lab[1] + cs * amp, lab[2] + sn * amp]
+}
+
+/// Compact point-op reference for `AdjustKind.RawDevelop = 95` (`C3b -> D2 -> D7-D11 -> D17`).
+pub fn eval_raw_develop_pixel(
+    rgba: [f32; 4],
+    src_cs: doc.ColorSpace,
+    premul: bool,
+    s: doc.DevelopSettings,
+    out_spec: OutputSpec,
+) -> [f32; 4] {
+    let inp = input_to_romm_rgba(rgba, src_cs, premul, s.temp, s.tint, out_spec.sdr_white_nits, out_spec.hlg_peak_nits)
+    let ev = if s.is_section_enabled(.Basic) { std.f32.exp2(clamp_f32_safe(sanitize_f32(s.exposure), -10.0f32, 10.0f32)) } else { 1.0f32 }
+    let cal = if s.is_section_enabled(.Calibration) { mat3_f64_to_f32(calibration_matrix(s.cal_r, s.cal_g, s.cal_b)) } else { MAT3_ID_F32 }
+    let cc = mat3_f32_vec(cal, [inp[0] * ev, inp[1] * ev, inp[2] * ev])
+    let graded = eval_color_pixel(cc, s)
+    let out = apply_output_transform(graded, out_spec)
+    let a = inp[3]
+    if out_spec.premul_out {
+        [out[0] * a, out[1] * a, out[2] * a, a]
+    } else {
+        [out[0], out[1], out[2], a]
+    }
+}
+
+/// Deterministic Auto Tone result from a 256-bin log2-shaper luminance histogram.
+@derive(Copy, Eq, Show)
+pub struct AutoToneResult {
+    pub exposure: f32 = 0.0
+    pub contrast: f32 = 0.0
+    pub highlights: f32 = 0.0
+    pub shadows: f32 = 0.0
+    pub whites: f32 = 0.0
+    pub blacks: f32 = 0.0
+    pub vibrance: f32 = 0.0
+}
+
+priv fn hist_quantile(hist: [u32], total: u64, q: f64) -> f64 {
+    if total == 0u64 || hist.is_empty() { return 0.5 }
+    let target = clamp01_f64(q) * total.to_f64()
+    let acc: u64 = 0u64
+    let n = hist.len()
+    for i in 0u64..n {
+        acc += hist[i].to_u64()
+        if acc.to_f64() >= target {
+            return (i.to_f64() + 0.5) / n.to_f64()
+        }
+    }
+    1.0
+}
+
+pub fn auto_tone_from_luma_hist(hist: [u32], hdr: bool = false) -> AutoToneResult {
+    let total: u64 = 0u64
+    for i in 0u64..hist.len() { total = std.u64.saturating_add(total, hist[i].to_u64()) }
+    if total == 0u64 { return AutoToneResult {} }
+    let p001 = log2_shaper_decode(hist_quantile(hist, total, 0.001), hdr)
+    let p10 = log2_shaper_decode(hist_quantile(hist, total, 0.10), hdr)
+    let p50 = log2_shaper_decode(hist_quantile(hist, total, 0.50), hdr)
+    let p90 = log2_shaper_decode(hist_quantile(hist, total, 0.90), hdr)
+    let p999 = log2_shaper_decode(hist_quantile(hist, total, 0.999), hdr)
+    let ev = clamp_f64_safe(0.65 * std.f64.log2(MID_GRAY_LINEAR / std.f64.max(p50, SHAPER_FLOOR)), -2.5, 2.5)
+    let gain = std.f64.exp2(ev)
+    let spread = std.f64.log2(std.f64.max(p90, SHAPER_FLOOR) / std.f64.max(p10, SHAPER_FLOOR))
+    AutoToneResult {
+        exposure: ev.to_f32(),
+        contrast: clamp_f64_safe((4.0 - spread) * 8.0, -25.0, 25.0).to_f32(),
+        highlights: clamp_f64_safe((0.85 - p90 * gain) * 60.0, -70.0, 30.0).to_f32(),
+        shadows: clamp_f64_safe((0.06 - p10 * gain) * 400.0, -30.0, 70.0).to_f32(),
+        whites: clamp_f64_safe((0.98 - p999 * gain) * 50.0, -50.0, 50.0).to_f32(),
+        blacks: clamp_f64_safe((0.005 - p001 * gain) * 600.0, -50.0, 50.0).to_f32(),
+        vibrance: 8.0f32,
+    }
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "develop.graph CK_* op-38 layouts and strict flag validation" {
+    let ids = all_compute_layouts()
+    for i in 0u64..4u64 {
+        let es = compute_layout_entries(ids[i])
+        assert validate_compute_layout(es.view_of())
+    }
+    // Reject W2.7 forbidden flag combinations.
+    assert !validate_compute_layout([ComputeLayoutEntry { binding: 0u8, kind: BIND_BUF, flags: LAYOUT_UNIFORM | LAYOUT_READ_ONLY }])
+    assert !validate_compute_layout([ComputeLayoutEntry { binding: 0u8, kind: BIND_BUF, flags: LAYOUT_READ_WRITE }])
+    assert !validate_compute_layout([ComputeLayoutEntry { binding: 0u8, kind: BIND_STORAGE_TEX, sample_or_fmt: FMT_R32F, flags: LAYOUT_READ_ONLY | LAYOUT_READ_WRITE }])
+    assert !validate_compute_layout([ComputeLayoutEntry { binding: 0u8, kind: BIND_STORAGE_TEX, sample_or_fmt: FMT_RGBA16F, flags: LAYOUT_READ_WRITE }])
+    assert !validate_compute_layout([ComputeLayoutEntry { binding: 0u8, kind: BIND_STORAGE_TEX, sample_or_fmt: FMT_R16U, flags: 0u8 }])
+    assert !validate_compute_layout([ComputeLayoutEntry { binding: 0u8, kind: BIND_STORAGE_TEX, sample_or_fmt: FMT_DEPTH24PLUS, flags: 0u8 }])
+    assert !validate_compute_layout([ComputeLayoutEntry { binding: 0u8, kind: BIND_SAMPLER, flags: 1u8 }])
+    assert !validate_compute_layout([ComputeLayoutEntry { binding: 0u8, kind: BIND_UBO_RING, flags: 2u8 }])
+    // Dispatch overflow is rejected, never silently clamped.
+    assert dispatch_groups(16u32 * 65536u32, 16u32, 1u32, [16u32, 16u32, 1u32], 65535u32) is .None
+    assert dispatch_groups(1024u32, 1024u32, 1u32, [16u32, 16u32, 1u32], 65535u32) == .Some([64u32, 64u32, 1u32])
+}
+
+test "develop.graph std140 UBO sizes, alignment, and NaN/Inf sanitization" {
+    let qnan = std.f32.from_bits(0x7fc0_0001u32)
+    let pinf = std.f32.from_bits(0x7f80_0000u32)
+    let s = doc.DevelopSettings.for_raw()
+    s.exposure = qnan
+    s.vibrance = pinf
+    s.point_colors.push(doc.PointColorSwatch {
+        src_hue: 0.2f32, src_sat: qnan, src_lum: 0.5f32,
+        hue_shift: 0.05f32, sat_scale: 0.1f32, lum_scale: -0.1f32,
+        range_amount: 0.5f32,
+        hue_range: [0.1f32, 0.15f32, 0.25f32, 0.3f32],
+        sat_range: [0.1f32, 0.2f32, 0.8f32, 0.9f32],
+        lum_range: [0.0f32, 0.1f32, 0.9f32, 1.0f32],
+        variance: 0.25f32,
+    })
+
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    let o0 = align_ubo_ring(mut b); pack_raw_prep_ubo(mut b, RawPrepParams {}); assert b.len() - o0.to_u64() == UBO_RAW_PREP.to_u64()
+    let o1 = align_ubo_ring(mut b); pack_raw_ca_nr_ubo(mut b, 64u32, 64u32, 0u32, 0u32, 0u32, 3u32, 0u32, 0u32, 64u32, 64u32, qnan, 0.0f32, 50.0f32, 0.0f32, 0.0f32); assert b.len() - o1.to_u64() == UBO_RAW_CA_NR.to_u64()
+    let o2 = align_ubo_ring(mut b); pack_hl_recon_ubo(mut b, 64u32, 64u32, 0u32, 0u32, 0u32, .Opposed, 0u32, 0u32, [2.0f32, 1.0f32, 1.6f32], 0.995f32, [0.0f32; 3], [0.0f32; 3]); assert b.len() - o2.to_u64() == UBO_HL_RECON.to_u64()
+    let o3 = align_ubo_ring(mut b); pack_demosaic_ubo(mut b, 64u32, 64u32, 64u32, 64u32, 0u32, 0u32, 0u32, 0u32); assert b.len() - o3.to_u64() == UBO_DEMOSAIC.to_u64()
+    let o4 = align_ubo_ring(mut b); pack_input_romm_ubo(mut b, 64u32, 64u32, .Srgb, true, s); assert b.len() - o4.to_u64() == UBO_INPUT_ROMM.to_u64()
+    let o5 = align_ubo_ring(mut b); pack_dcp_color_ubo(mut b, DcpColorParams {}, s); assert b.len() - o5.to_u64() == UBO_DCP_COLOR.to_u64()
+    let o6 = align_ubo_ring(mut b); pack_nr_defringe_ubo(mut b, 64u32, 64u32, s); assert b.len() - o6.to_u64() == UBO_NR_DEFRINGE.to_u64()
+    let o7 = align_ubo_ring(mut b); pack_dehaze_ubo(mut b, 64u32, 64u32, 0u32, 4u32, 0u32, 64u32, 64u32, 40.0f32); assert b.len() - o7.to_u64() == UBO_DEHAZE.to_u64()
+    let o8 = align_ubo_ring(mut b); pack_llf_ubo(mut b, 64u32, 64u32, 128u32, 128u32, 1u32, 7u32, 8u32, 0u32, IntRect {}, llf_params_from_settings(s)); assert b.len() - o8.to_u64() == UBO_LLF.to_u64()
+    let o9 = align_ubo_ring(mut b); pack_color_grade_ubo(mut b, 64u32, 64u32, s); assert b.len() - o9.to_u64() == UBO_COLOR_GRADE.to_u64()
+    let o10 = align_ubo_ring(mut b); pack_sharpen_ubo(mut b, 64u32, 64u32, s); assert b.len() - o10.to_u64() == UBO_SHARPEN.to_u64()
+    let o11 = align_ubo_ring(mut b); pack_warp_geom_ubo(mut b, 64u32, 64u32, 64u32, 64u32, CoordTransform {}, LensDistortion {}); assert b.len() - o11.to_u64() == UBO_WARP_GEOM.to_u64()
+    let o12 = align_ubo_ring(mut b); pack_finish_out_ubo(mut b, 64u32, 64u32, s, OutputSpec.sdr(.Srgb)); assert b.len() - o12.to_u64() == UBO_FINISH_OUT.to_u64()
+    let o13 = align_ubo_ring(mut b); pack_hist_reduce_ubo(mut b, 64u32, 64u32, 0u32, false); assert b.len() - o13.to_u64() == UBO_HIST_REDUCE.to_u64()
+
+    // Every aligned offset is a multiple of 256, and every kernel UBO is a multiple of 16.
+    assert (o1 % 256u32) == 0u32 && (o9 % 256u32) == 0u32 && (o13 % 256u32) == 0u32
+    let ks = all_kernels()
+    for i in 0u64..26u64 {
+        assert (ks[i].ubo_bytes() % 16u32) == 0u32
+    }
+    // Verify no NaN/Inf float word leaked into ColorGrade's float region (bytes 32..960).
+    let view = b.view_of()
+    let off = o9.to_u64() + 32u64
+    while off < o9.to_u64() + UBO_COLOR_GRADE.to_u64() {
+        let word = std.bytes.load_u32_le(view, off)
+        assert (word & F32_EXP_MASK) != F32_EXP_MASK
+        off += 4u64
+    }
+    // Curve LUT is exact 1024 x 1 rgba16float = 8192 bytes.
+    let lut = bake_curve_lut_rgba16f(s.curve)
+    assert lut.len() == 8192u64
+}
+
+test "develop.graph dirty-stage invalidation and RawDevelop (95) C3b entry" {
+    assert doc.AdjustKind.RawDevelop.to_u32() == 95u32
+    assert RAW_DEVELOP_ADJUST_ID == 95u32
+
+    let a = doc.DevelopSettings.for_raw()
+    assert dirty_between(a, a).is_empty()
+
+    // Scrubbing Exposure never re-demosaics.
+    let b = a.clone()
+    b.exposure = 1.25f32
+    let d_ev = dirty_between(a, b)
+    assert d_ev.earliest() == .Some(.DcpColor)
+    assert !d_ev.has(.RawPrep) && !d_ev.has(.Demosaic)
+    let p_ev = plan_passes(PlanRequest {
+        entry: .RawCfa, src_w: 1024u32, src_h: 768u32,
+        dirty: d_ev, cache: CacheState { has_demosaic: true, has_pre_tone: true },
+    }, b)
+    assert p_ev.used_demosaic_cache && !p_ev.has_stage(.Demosaic) && p_ev.has_stage(.DcpColor)
+
+    // WB drag skips R5-R6; WB settle with > 0.05 gain shift & clipped highlights re-runs from HlRecon.
+    let c = a.clone()
+    c.temp = 7500.0f32
+    assert dirty_between(a, c, DirtyOptions { wb_gain_delta: 0.25, wb_dragging: true, has_clipped_hl: true }).earliest() == .Some(.DcpColor)
+    assert dirty_between(a, c, DirtyOptions { wb_gain_delta: 0.02, wb_dragging: false, has_clipped_hl: true }).earliest() == .Some(.DcpColor)
+    assert dirty_between(a, c, DirtyOptions { wb_gain_delta: 0.25, wb_dragging: false, has_clipped_hl: true }).earliest() == .Some(.HlRecon)
+
+    // Sparse DevDelta dirty mapping + demosaic substitution + Inpaint/Dehaze planning.
+    let dd = doc.DevDelta.new()
+    dd.set_num(doc.DP_VIG_AMOUNT, -25.0)
+    assert dirty_from_delta(dd).earliest() == .Some(.FinishOut)
+    let dm_s = a.clone()
+    dm_s.demosaic = .Detail
+    dm_s.highlight_mode = .Inpaint
+    dm_s.dehaze = 35.0f32
+    let p_dm = plan_passes(PlanRequest { entry: .RawCfa, src_w: 256u32, src_h: 256u32 }, dm_s)
+    assert p_dm.demosaic_substituted && p_dm.effective_demosaic is .Balanced
+    assert p_dm.has_kernel(.HlInpaintPyr) && p_dm.has_kernel(.DehazeAirlight) && p_dm.has_kernel(.DehazeApply)
+    assert p_dm.has_kernel(.DemosaicGbtfDir) && p_dm.has_kernel(.DemosaicGbtfGreen) && p_dm.has_kernel(.DemosaicGbtfColor)
+
+    // Scrubbing HSL skips R0-R8, DcpColor, NrDefringe, and LLF.
+    let h = a.clone()
+    h.hsl_s[0u64] = 30.0f32
+    let d_hsl = dirty_between(a, h)
+    assert d_hsl.earliest() == .Some(.ColorGrade)
+    let p_hsl = plan_passes(PlanRequest {
+        entry: .RawCfa, src_w: 512u32, src_h: 512u32,
+        dirty: d_hsl, cache: CacheState { has_demosaic: true, has_pre_tone: true },
+    }, h)
+    assert p_hsl.used_pre_tone_cache && !p_hsl.has_stage(.NrDefringe) && !p_hsl.has_stage(.DcpColor)
+
+    // C-M9 stage order: MaskGeom < NrDefringe < LlfTone < MaskRange.
+    assert DevStage.MaskGeom.index() < DevStage.NrDefringe.index()
+    assert DevStage.LlfTone.index() < DevStage.MaskRange.index()
+
+    // RawDevelop (95) enters C3b and strictly skips R0-R8.
+    let rs = doc.DevelopSettings.for_rendered()
+    rs.profile_id = doc.DEV_PROFILE_NEUTRAL.clone()
+    assert plan_raw_develop_filter(.Exposure, 64u32, 64u32, rs) is .None
+    let .Some(fp) = plan_raw_develop_filter(.RawDevelop, 256u32, 256u32, rs) else { assert false; return }
+    assert fp.has_kernel(.InputToRomm)
+    assert !fp.has_stage(.RawPrep) && !fp.has_stage(.RawCaNr) && !fp.has_stage(.HlRecon)
+    assert !fp.has_stage(.Demosaic) && !fp.has_stage(.DcpColor)
+    assert fp.passes[0u64].kernel is .InputToRomm
+
+    // RawDevelop neutral pixel preserves RGB & alpha cleanly.
+    let px = eval_raw_develop_pixel([0.4f32, 0.2f32, 0.1f32, 0.5f32], .Srgb, true, rs, OutputSpec.sdr(.Srgb))
+    assert px[3] == 0.5f32
+    assert std.f32.abs(px[0] - 0.8f32) < 1.0e-3f32
+    assert std.f32.abs(px[1] - 0.4f32) < 1.0e-3f32
+    assert std.f32.abs(px[2] - 0.2f32) < 1.0e-3f32
+
+    // 61 MP tiled export plan stays well under 260 MB peak VRAM estimate.
+    let ep = plan_tiled_export(.RawCfa, 9504u32, 6336u32, 1u8, a)
+    assert ep.coarse_w == 1188u32 && ep.coarse_h == 792u32
+    assert ep.tiles.len() == 70u64 && ep.k_slices == 12u32
+    assert ep.est_peak_vram_bytes < 260u64 * 1024u64 * 1024u64
+}
+
+test "develop.graph LLF continuity at sigma_r, monotonicity, and tiled-vs-untiled parity" {
+    let sr = 0.18
+    let g0 = 0.5
+    let gains: [f64; 4] = [-0.6, 0.0, 0.6, 1.2]
+    let betas: [f64; 3] = [0.35, 1.0, 1.4]
+    let eps = 1.0e-11
+    for gi in 0u64..4u64 {
+        for bi in 0u64..3u64 {
+            let c = gains[gi]; let bt = betas[bi]
+            // Positive & negative sigma_r boundary left/right limits match.
+            let lp = llf_remap(g0 + sr - eps, g0, sr, c, bt)
+            let rp = llf_remap(g0 + sr + eps, g0, sr, c, bt)
+            let ln = llf_remap(g0 - sr - eps, g0, sr, c, bt)
+            let rn = llf_remap(g0 - sr + eps, g0, sr, c, bt)
+            assert std.f64.abs(rp - lp) < 1.0e-9
+            assert std.f64.abs(rn - ln) < 1.0e-9
+            // Strictly monotone across [0, 1].
+            let prev = llf_remap(0.0, g0, sr, c, bt)
+            for k in 1u64..201u64 {
+                let x = k.to_f64() / 200.0
+                let cur = llf_remap(x, g0, sr, c, bt)
+                assert cur > prev
+                prev = cur
+            }
+        }
+    }
+
+    // Tiled-vs-untiled LLF parity with 1/8-res global O_3 stitch (step edge + ramp + texture).
+    let w = 160u32; let h = 128u32
+    let img: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let base = if x < 80u32 { 0.03 } else { 1.4 }
+            let wave = 0.02 * std.f64.sin(x.to_f64() * 0.35) * std.f64.cos(y.to_f64() * 0.25)
+            let v = std.f64.max(0.0, base + wave + (y.to_f64() / h.to_f64()) * 0.15)
+            img.push(v.to_f32())
+        }
+    }
+    let s = doc.DevelopSettings.for_raw()
+    s.highlights = -60.0f32; s.shadows = 55.0f32; s.clarity = 45.0f32
+    s.texture = 35.0f32; s.whites = 20.0f32; s.blacks = -15.0f32; s.contrast = 20.0f32
+    let p = llf_params_from_settings(s)
+    let full = llf_eval_luma(img.view_of(), w, h, p, 5u32, 8u32)
+    let tiled = llf_eval_luma_tiled(img.view_of(), w, h, p, 5u32, 8u32, 64u32, 48u32)
+    assert full.len() == tiled.len()
+    let max_err = 0.0f32
+    for i in 0u64..full.len() {
+        let e = std.f32.abs(full[i] - tiled[i])
+        if e > max_err { max_err = e }
+    }
+    assert max_err < (1.0f32 / 1024.0f32)
+
+    // 8-band HSL weights form a strict partition of unity.
+    for deg in 0u32..360u32 {
+        let bw = eval_hsl_band_weights(deg.to_f64() + 0.37)
+        let sum = 0.0
+        for i in 0u64..8u64 { assert bw[i] >= 0.0; sum += bw[i] }
+        assert std.f64.abs(sum - 1.0) < 1.0e-12
+    }
+
+    // Tone curve monotonicity (Fritsch-Butland).
+    let pts: [doc.CurvePt; 4] = [
+        doc.CurvePt { x: 0.0f32, y: 0.0f32 },
+        doc.CurvePt { x: 0.25f32, y: 0.15f32 },
+        doc.CurvePt { x: 0.75f32, y: 0.88f32 },
+        doc.CurvePt { x: 1.0f32, y: 1.0f32 },
+    ]
+    let py = eval_tone_curve_1d(pts, 0.0)
+    for k in 1u64..101u64 {
+        let cy = eval_tone_curve_1d(pts, k.to_f64() * 0.01)
+        assert cy >= py - 1.0e-12
+        py = cy
+    }
+}

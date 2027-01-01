@@ -1,0 +1,3491 @@
+/// Clean-room streaming TIFF 6.0 and BigTIFF (LE & BE) reader and writer over
+/// `worker_proto.ByteStore`, built directly on `pkg/tiff_ifd.IfdWalker` (no
+/// second IFD walker), `pkg/codec_io` (LZW, PackBits, zlib, predictors 2/3,
+/// binary16), and `pkg/codec_psd` (tags `0x8649` / `34377` and `0x935C` /
+/// `37724` layered TIFF with per-block `8BIM`/`MIB8` and BE pixel samples per
+/// B-C6).
+namespace codec_raster
+
+// Additional TIFF 6.0 / TN3 tag IDs beyond `tiff_ifd.TAG_*`.
+pub const TIFF_TAG_FILL_ORDER: u16 = 266u16
+pub const TIFF_TAG_X_RESOLUTION: u16 = 282u16
+pub const TIFF_TAG_Y_RESOLUTION: u16 = 283u16
+pub const TIFF_TAG_RESOLUTION_UNIT: u16 = 296u16
+pub const TIFF_TAG_COLOR_MAP: u16 = 320u16
+pub const TIFF_TAG_INK_SET: u16 = 332u16
+pub const TIFF_TAG_JPEG_TABLES: u16 = 347u16
+pub const TIFF_TAG_YCBCR_COEFFS: u16 = 529u16
+pub const TIFF_TAG_YCBCR_SUBSAMPLING: u16 = 530u16
+pub const TIFF_TAG_YCBCR_POSITIONING: u16 = 531u16
+pub const TIFF_TAG_REF_BLACK_WHITE: u16 = 532u16
+pub const TIFF_TAG_IPTC: u16 = 33_723u16
+pub const TIFF_TAG_IMAGE_RESOURCES: u16 = 34_377u16 // 0x8649 (always BE)
+pub const TIFF_TAG_IMAGE_SOURCE_DATA: u16 = 37_724u16 // 0x935C (layered TIFF)
+
+// Mandatory 36-byte (35 ASCII + NUL) TIFF TN3 tag 37724 wire-format headers.
+priv const TF_37724_V1: str = "Adobe Photoshop Document Data Block"
+priv const TF_37724_V2: str = "Adobe Photoshop Document Data V0002"
+pub const TIFF_37724_HEADER_LEN: u64 = 36u64
+priv const TF_AUTO_BIGTIFF_BYTES: u64 = 3_758_096_384u64 // 3.5 GiB
+priv const TF_CLASSIC_MAX_U32: u64 = 0xFFFF_FFFFu64
+
+// TIFF field type codes for the writer.
+priv const TF_TY_BYTE: u16 = 1u16
+priv const TF_TY_ASCII: u16 = 2u16
+priv const TF_TY_SHORT: u16 = 3u16
+priv const TF_TY_LONG: u16 = 4u16
+priv const TF_TY_RATIONAL: u16 = 5u16
+priv const TF_TY_UNDEFINED: u16 = 7u16
+priv const TF_TY_LONG8: u16 = 16u16
+
+// ---------------------------------------------------------------------------
+// Public enums, metadata, and options
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum TiffCompression {
+    None
+    Lzw
+    OldJpeg
+    Jpeg
+    Deflate
+    DeflateLegacy
+    PackBits
+    Other { pub code: u16 }
+}
+
+pub fn TiffCompression.from_u16(v: u16) -> TiffCompression {
+    match v {
+        1u16 => .None
+        5u16 => .Lzw
+        6u16 => .OldJpeg
+        7u16 => .Jpeg
+        8u16 => .Deflate
+        32946u16 => .DeflateLegacy
+        32773u16 => .PackBits
+        _ => .Other { code: v }
+    }
+}
+
+pub fn TiffCompression.to_u16(c: TiffCompression) -> u16 {
+    match c {
+        .None => 1u16
+        .Lzw => 5u16
+        .OldJpeg => 6u16
+        .Jpeg => 7u16
+        .Deflate => 8u16
+        .DeflateLegacy => 32946u16
+        .PackBits => 32773u16
+        .Other { code } => code
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TiffPhotometric {
+    WhiteIsZero
+    BlackIsZero
+    Rgb
+    Palette
+    TransparencyMask
+    Separated
+    YCbCr
+    CieLab
+    IccLab
+    Other { pub code: u16 }
+}
+
+pub fn TiffPhotometric.from_u16(v: u16) -> TiffPhotometric {
+    match v {
+        0u16 => .WhiteIsZero
+        1u16 => .BlackIsZero
+        2u16 => .Rgb
+        3u16 => .Palette
+        4u16 => .TransparencyMask
+        5u16 => .Separated
+        6u16 => .YCbCr
+        8u16 => .CieLab
+        9u16 => .IccLab
+        _ => .Other { code: v }
+    }
+}
+
+pub fn TiffPhotometric.to_u16(p: TiffPhotometric) -> u16 {
+    match p {
+        .WhiteIsZero => 0u16
+        .BlackIsZero => 1u16
+        .Rgb => 2u16
+        .Palette => 3u16
+        .TransparencyMask => 4u16
+        .Separated => 5u16
+        .YCbCr => 6u16
+        .CieLab => 8u16
+        .IccLab => 9u16
+        .Other { code } => code
+    }
+}
+
+pub fn TiffPhotometric.base_samples(p: TiffPhotometric) -> u16 {
+    match p {
+        .WhiteIsZero | .BlackIsZero | .Palette | .TransparencyMask => 1u16
+        .Rgb | .YCbCr | .CieLab | .IccLab => 3u16
+        .Separated => 4u16
+        .Other { code: _ } => 1u16
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TiffSampleFormat {
+    Uint
+    Int
+    Float
+    Untyped
+}
+
+pub fn TiffSampleFormat.from_u16(v: u16) -> Option<TiffSampleFormat> {
+    match v {
+        1u16 => .Some(.Uint)
+        2u16 => .Some(.Int)
+        3u16 => .Some(.Float)
+        4u16 => .Some(.Untyped)
+        _ => .None
+    }
+}
+
+@inline
+pub fn TiffSampleFormat.to_u16(s: TiffSampleFormat) -> u16 {
+    match s { .Uint => 1u16, .Int => 2u16, .Float => 3u16, .Untyped => 4u16 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TiffPredictor {
+    None
+    Horizontal
+    FloatingPoint
+}
+
+pub fn TiffPredictor.from_u16(v: u16) -> Option<TiffPredictor> {
+    match v {
+        1u16 => .Some(.None)
+        2u16 => .Some(.Horizontal)
+        3u16 => .Some(.FloatingPoint)
+        _ => .None
+    }
+}
+
+@inline
+pub fn TiffPredictor.to_u16(p: TiffPredictor) -> u16 {
+    match p { .None => 1u16, .Horizontal => 2u16, .FloatingPoint => 3u16 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TiffPlanarConfig {
+    Chunky
+    Planar
+}
+
+@derive(Copy, Eq, Show)
+pub enum TiffExtraSample {
+    Unspecified
+    AssociatedAlpha
+    UnassociatedAlpha
+}
+
+pub fn TiffExtraSample.from_u16(v: u16) -> TiffExtraSample {
+    match v {
+        1u16 => .AssociatedAlpha
+        2u16 => .UnassociatedAlpha
+        _ => .Unspecified
+    }
+}
+
+@inline
+pub fn TiffExtraSample.to_u16(e: TiffExtraSample) -> u16 {
+    match e { .Unspecified => 0u16, .AssociatedAlpha => 1u16, .UnassociatedAlpha => 2u16 }
+}
+
+/// Metadata and strip/tile layout of one root TIFF IFD (page).
+@derive(Eq)
+pub struct TiffPage {
+    pub page_index: u32 = 0u32
+    pub ifd_index: u32 = 0u32
+    pub ifd_offset: u64 = 0u64
+    pub new_subfile_type: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub bits_per_sample: u16 = 1u16
+    pub samples_per_pixel: u16 = 1u16
+    pub sample_format: TiffSampleFormat = .Uint
+    pub compression: TiffCompression = .None
+    pub photometric: TiffPhotometric = .BlackIsZero
+    pub fill_order: u16 = 1u16
+    pub planar_config: TiffPlanarConfig = .Chunky
+    pub predictor: TiffPredictor = .None
+    pub orientation: u16 = 1u16
+    pub ink_set: u16 = 1u16
+    pub extra_samples: Vec<TiffExtraSample> = []
+    pub is_tiled: bool = false
+    pub rows_per_strip: u32 = 0u32
+    pub tile_width: u32 = 0u32
+    pub tile_length: u32 = 0u32
+    pub offsets: Vec<u64> = []
+    pub byte_counts: Vec<u64> = []
+    /// Planar `R || G || B` `u16` color map (`3 * 2^bps` entries) for `Palette`.
+    pub color_map: Vec<u16> = []
+    pub ycbcr_subsampling: [u16; 2] = [2u16, 2u16]
+    pub ycbcr_coeffs: [f64; 3] = [0.299, 0.587, 0.114]
+    pub ref_black_white: Option<[f64; 6]> = .None
+    pub x_resolution: Option<tiff_ifd.Rational> = .None
+    pub y_resolution: Option<tiff_ifd.Rational> = .None
+    /// `1` = none, `2` = inch, `3` = centimeter.
+    pub resolution_unit: u16 = 2u16
+    pub software: str = ""
+    // Raw metadata spans / sub-IFD offsets.
+    pub icc_span: Option<ByteSpan> = .None
+    pub xmp_span: Option<ByteSpan> = .None
+    pub iptc_span: Option<ByteSpan> = .None
+    pub jpeg_tables_span: Option<ByteSpan> = .None
+    pub image_resources_span: Option<ByteSpan> = .None
+    pub image_source_data_span: Option<ByteSpan> = .None
+    pub exif_ifd_offset: Option<u64> = .None
+    pub exif_ifd_span: Option<ByteSpan> = .None
+    pub gps_ifd_offset: Option<u64> = .None
+    pub sub_ifd_indices: Vec<u32> = []
+    pub issues: Vec<doc.ImportIssue> = []
+}
+
+@inline
+pub fn TiffPage.has_layers(p: TiffPage) -> bool {
+    p.image_source_data_span is .Some(sp) && sp.len >= TIFF_37724_HEADER_LEN
+}
+
+@derive(Copy, Eq, Show)
+pub struct TiffSurfaceLayout {
+    pub fmt: doc.PixelFormat
+    pub alpha_fmt: Option<doc.PixelFormat>
+    pub alpha_sample: Option<u64>
+    pub alpha_is_assoc: bool
+    pub alpha_mode: doc.AlphaMode
+}
+
+@derive(Eq)
+pub struct TiffDocument {
+    pub file_bytes: u64 = 0u64
+    pub order: codec_io.ByteOrder = .Little
+    pub is_bigtiff: bool = false
+    pub pages: Vec<TiffPage> = []
+    pub issues: Vec<doc.ImportIssue> = []
+}
+
+@derive(Eq, Show)
+pub struct TiffReadOptions {
+    pub limits: codec_io.CodecLimits = codec_io.CodecLimits {}
+    pub decode_limits: doc.DecodeLimits = doc.DecodeLimits {}
+    pub float_sanitize: codec_psd.FloatSanitize = .ZeroNonFinite
+    /// Unpremultiply `ExtraSamples = 1` (associated alpha) to straight alpha.
+    pub unpremultiply_assoc_alpha: bool = true
+    /// Treat `ExtraSamples = 0` (unspecified) as straight alpha when no 1/2 exists.
+    pub treat_unspecified_as_alpha: bool = false
+    /// Expand `Palette` pages to `Rgba8` (instead of `Indexed8`).
+    pub expand_palette: bool = false
+    /// Reject overlapping tag value spans and tag values overlapping an IFD.
+    /// Defaults to `false` so real-world camera TIFFs with oversized vendor tags
+    /// (e.g. PrintIM) or shared tag offsets open; IFD cycles, IFD-IFD overlap,
+    /// and out-of-bounds checks remain strictly enforced.
+    pub strict_value_overlap: bool = false
+    pub follow_exif: bool = true
+    pub bdt_codec: photo.BdtCodec = .Lz4Block
+    pub emit_default_solid_tiles: bool = true
+    pub band_ram_bytes: u64 = DEFAULT_BAND_RAM_BYTES
+}
+
+pub fn TiffReadOptions.browser() -> TiffReadOptions {
+    TiffReadOptions {
+        limits: codec_io.CodecLimits.browser(),
+        decode_limits: doc.DecodeLimits.web(),
+    }
+}
+
+pub fn TiffReadOptions.desktop() -> TiffReadOptions {
+    TiffReadOptions {
+        limits: codec_io.CodecLimits.desktop(),
+        decode_limits: doc.DecodeLimits.desktop(),
+    }
+}
+
+/// Exact unpacked chunky native-LE sample buffer for one TIFF page (0 LSB for
+/// 1/8/16/32-bit uint, 8/16/32-bit int, and 16/32/64-bit float).
+@derive(Eq)
+pub struct TiffRawImage {
+    pub width: u32
+    pub height: u32
+    pub bits_per_sample: u16
+    pub samples_per_pixel: u16
+    pub sample_format: TiffSampleFormat = .Uint
+    pub photometric: TiffPhotometric = .Rgb
+    pub extra_samples: Vec<TiffExtraSample> = []
+    pub ink_set: u16 = 1u16
+    pub color_map: Vec<u16> = []
+    pub data: Vec<u8>
+    pub icc: Vec<u8> = []
+    pub xmp: Vec<u8> = []
+    pub iptc: Vec<u8> = []
+    pub orientation: u16 = 1u16
+    pub x_resolution: Option<tiff_ifd.Rational> = .None
+    pub y_resolution: Option<tiff_ifd.Rational> = .None
+    pub resolution_unit: u16 = 2u16
+}
+
+/// Spec for streaming a `BDT2` surface from `TileSource` into one TIFF page.
+@derive(Eq, Show)
+pub struct TiffTilePageSpec {
+    pub surface_tag: u32
+    pub alpha_surface_tag: u32 = 0u32
+    pub width: u32
+    pub height: u32
+    pub fmt: doc.PixelFormat
+    pub include_alpha: bool = true
+    pub alpha_is_assoc: bool = false
+    /// Optional override (e.g. `.CieLab` vs `.IccLab` for `Lab8`/`Lab16U`, or
+    /// `.WhiteIsZero` vs `.BlackIsZero` for `Bitmap1`/`Gray*`).
+    pub photometric: Option<TiffPhotometric> = .None
+    pub color_map: Vec<u16> = []
+    pub icc: Vec<u8> = []
+    pub xmp: Vec<u8> = []
+    pub iptc: Vec<u8> = []
+    pub orientation: u16 = 1u16
+    pub x_resolution: Option<tiff_ifd.Rational> = .None
+    pub y_resolution: Option<tiff_ifd.Rational> = .None
+    pub resolution_unit: u16 = 2u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct TiffWriteOptions {
+    pub byte_order: codec_io.ByteOrder = .Little
+    pub bigtiff: bool = false
+    pub auto_bigtiff: bool = true
+    pub compression: TiffCompression = .Deflate
+    pub predictor: TiffPredictor = .None
+    pub planar_config: TiffPlanarConfig = .Chunky
+    /// When `.Some((tw, th))`, write tiled TIFF; otherwise stripped.
+    pub tile_size: Option<(u32, u32)> = .None
+    /// Rows per strip when stripped (`0` = auto, targeting ~64 rows).
+    pub rows_per_strip: u32 = 0u32
+    pub zlib_level: u8 = 6u8
+    pub icc_policy: doc.EmbedPolicy = .EmbedIfUsed
+    pub max_icc_bytes: u64 = 16_777_216u64
+    pub max_file_bytes: u64 = 0u64
+    /// Emit `0x8649` (`34377`) image resources in `write_layered_tiff`.
+    pub write_image_resources: bool = true
+    /// When `false` (default), float (`SampleFormat.Float`) TIFF writes refuse to
+    /// mislabel linear-light RGB/Gray pixels with a non-linear TRC ICC profile:
+    /// known primaries (`srgb`, `display-p3`, `romm-rgb`, `rec2020`, gray) are
+    /// replaced with their linear-TRC counterpart, and unrecognized non-linear
+    /// profiles are omitted. Callers should pass `linear-*` ICC bytes directly.
+    pub allow_nonlinear_float_icc: bool = false
+}
+
+/// Default options for layered TIFF export (big-endian `MM` per `04` §5.1).
+pub fn TiffWriteOptions.layered_default() -> TiffWriteOptions {
+    TiffWriteOptions { byte_order: .Big, compression: .Deflate }
+}
+
+priv fn tf_mat_close(a: [f64; 9], b: [f64; 9]) -> bool {
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if std.f64.abs(a[i] - b[i]) > 0.005 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `icc` parses as an RGB or Gray ICC profile whose neutral
+/// mid-gray (`0.5`) tone-response curve is non-linear (e.g. sRGB or gamma 2.2).
+pub fn icc_has_nonlinear_trc(icc: [u8]) -> bool {
+    if icc.len() < 132u64 { return false }
+    let .Ok(p) = cms.parse_icc(icc, cms.ParseOpts {}) else { return false }
+    let is_rgb = p.header.data_space is .Rgb
+    let is_gray = p.header.data_space is .Gray
+    if !is_rgb && !is_gray { return false }
+    let .Some(lin) = cms.builtin_profile("linear-srgb") else { return false }
+    let .Ok(xf) = cms.Transform.new(p, lin, cms.TransformOpts { intent: 1u8, bpc: false }) else { return false }
+    let inp: [f64; 8] = if is_rgb {
+        [0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]
+    } else {
+        [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+    let out = xf.eval_one(inp)
+    std.f64.abs(out[0] - 0.5) > 0.02 || std.f64.abs(out[1] - 0.5) > 0.02 || std.f64.abs(out[2] - 0.5) > 0.02
+}
+
+/// Guards float TIFF ICC embedding (D-2): returns `.None` when `icc` may be
+/// embedded unchanged (already linear, non-RGB/Gray, or unparseable), or
+/// `.Some(bytes)` containing the matching linear-TRC builtin profile (or empty
+/// `Vec` to omit an unrecognized non-linear profile rather than mislabel linear
+/// float pixels).
+pub fn tiff_linearize_float_icc(icc: [u8]) -> Option<Vec<u8>> {
+    if !icc_has_nonlinear_trc(icc) { return .None }
+    let .Ok(p) = cms.parse_icc(icc, cms.ParseOpts {}) else { return .None }
+    if p.header.data_space is .Gray {
+        return .Some(cms.write_gray_profile(1.0, 0u8, false, "Bleed Linear Gray"))
+    }
+    if p.rgb_to_pcs is .Some(mat) {
+        let cands: [str; 4] = ["linear-srgb", "linear-display-p3", "linear-romm-rgb", "linear-rec2020"]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            if cms.builtin_profile(cands[i]) is .Some(bp) {
+                if bp.rgb_to_pcs is .Some(bm) && tf_mat_close(mat, bm) {
+                    return .Some(cms.write_rgb_profile(cands[i], false, .None))
+                }
+            }
+            i += 1u64
+        }
+    }
+    .Some([])
+}
+
+// ---------------------------------------------------------------------------
+// IFD walking via `pkg/tiff_ifd` (zero duplicate IFD walker)
+// ---------------------------------------------------------------------------
+
+priv fn tf_walk_ifds(
+    file_id: u32,
+    file_len: u64,
+    options: TiffReadOptions,
+) -> Result<tiff_ifd.TiffDoc, Error> needs { worker_proto.ByteStore } {
+    let lim = options.limits
+    let tlim = tiff_ifd.TiffLimits {
+        max_ifds: lim.max_tiff_ifds,
+        max_depth: 4u32,
+        max_entries_per_ifd: lim.max_tiff_tags_per_ifd,
+        max_total_entries: cr_min_u64(lim.max_tiff_ifds.to_u64() * lim.max_tiff_tags_per_ifd.to_u64(), 262_144u64).to_u32(),
+        max_subifds_per_tag: lim.max_tiff_ifds,
+        max_ifd_read_bytes: cr_min_u64(lim.max_meta_ram_bytes, 16_777_216u64),
+        max_value_bytes: lim.max_file_bytes,
+        max_total_value_bytes: lim.max_file_bytes,
+        follow_next: true,
+        follow_sub_ifds: true,
+        follow_exif: options.follow_exif,
+        follow_gps: options.follow_exif,
+        follow_interop: false,
+        follow_extra_profiles: false,
+        reject_value_ifd_overlap: options.strict_value_overlap,
+        reject_value_overlap: options.strict_value_overlap,
+        reject_duplicate_tags: false,
+        strict_types: false,
+        allow_empty: false,
+        magic: tiff_ifd.MagicPolicy.tiff_only(),
+    }
+    let w = tiff_ifd.IfdWalker.new(file_len, tlim)
+    let max_steps = (tlim.max_ifds.to_u64() + 1u64) * 16u64 + 64u64
+    let buf: Vec<u8> = []
+    let steps: u64 = 0u64
+    while steps < max_steps {
+        steps += 1u64
+        match w.step() {
+            .NeedRead { offset, len } => {
+                let _ = cr_check_range(offset, len, file_len, "tiff.truncated", "TIFF IFD read out of bounds")?
+                if len > tlim.max_ifd_read_bytes {
+                    return .Err(Error.limit("tiff.ifd_too_large", "TIFF IFD read exceeds limit"))
+                }
+                std.Vec.resize_u8(mut buf, len, 0u8)
+                if len > 0u64 {
+                    let dst = buf.slice_mut(0u64, len)
+                    cr_read_exact(file_id, offset, mut dst, "reading TIFF IFD")?
+                }
+                match w.feed(offset, buf.view_of()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(Error.from_tiff(e))
+                }
+            }
+            .Done => {
+                return match w.finish() {
+                    .Ok(d) => .Ok(move d)
+                    .Err(e) => .Err(Error.from_tiff(e))
+                }
+            }
+            .Failed { err } => return .Err(Error.from_tiff(err))
+        }
+    }
+    .Err(Error.limit("tiff.too_many_ifds", "TIFF IFD walker step limit exceeded"))
+}
+
+priv fn tf_read_entry_bytes(
+    file_id: u32,
+    file_len: u64,
+    e: tiff_ifd.IfdEntry,
+    max_bytes: u64,
+) -> Result<Vec<u8>, Error> needs { worker_proto.ByteStore } {
+    match e.span() {
+        .UnknownType => .Err(Error.malformed("tiff.unknown_type", "unknown TIFF tag field type"))
+        .Inline { len, bytes } => {
+            let n = len.to_u64()
+            if n > max_bytes { return .Err(Error.limit("tiff.value_too_large", "TIFF tag value exceeds limit")) }
+            .Ok(cr_copy_slice(bytes[0u64..n]))
+        }
+        .Offset { offset, len } => {
+            cr_read_vec(file_id, offset, len, file_len, max_bytes, "tiff.value_too_large", "reading TIFF tag value")
+        }
+    }
+}
+
+priv fn tf_read_u64_vec(
+    file_id: u32,
+    file_len: u64,
+    order: tiff_ifd.ByteOrder,
+    e: tiff_ifd.IfdEntry,
+    max_count: u64,
+) -> Result<Vec<u64>, Error> needs { worker_proto.ByteStore } {
+    if e.count > max_count {
+        return .Err(Error.limit("tiff.tag_count", "TIFF tag element count exceeds limit"))
+    }
+    let raw = tf_read_entry_bytes(file_id, file_len, e, cr_mul(max_count, 8u64, "TIFF tag bytes overflow")?)?
+    match tiff_ifd.decode_u64_vec(order, e, raw.view_of(), max_count) {
+        .Ok(v) => .Ok(move v)
+        .Err(err) => .Err(Error.from_tiff(err))
+    }
+}
+
+priv fn tf_read_u64_one(
+    file_id: u32,
+    file_len: u64,
+    order: tiff_ifd.ByteOrder,
+    e: tiff_ifd.IfdEntry,
+) -> Result<u64, Error> needs { worker_proto.ByteStore } {
+    let v = tf_read_u64_vec(file_id, file_len, order, e, 1u64)?
+    if v.is_empty() { return .Err(Error.malformed("tiff.empty_tag", "expected 1-element TIFF tag")) }
+    .Ok(v[0])
+}
+
+priv fn tf_read_rationals(
+    file_id: u32,
+    file_len: u64,
+    order: tiff_ifd.ByteOrder,
+    e: tiff_ifd.IfdEntry,
+    max_count: u64,
+) -> Result<Vec<tiff_ifd.Rational>, Error> needs { worker_proto.ByteStore } {
+    if e.count > max_count {
+        return .Err(Error.limit("tiff.tag_count", "TIFF rational count exceeds limit"))
+    }
+    let raw = tf_read_entry_bytes(file_id, file_len, e, max_count * 8u64)?
+    match tiff_ifd.decode_rationals(order, e, raw.view_of(), max_count) {
+        .Ok(v) => .Ok(move v)
+        .Err(err) => .Err(Error.from_tiff(err))
+    }
+}
+
+priv fn tf_find_entry_span(ifd: tiff_ifd.Ifd, is_big: bool, tag: u16) -> Option<ByteSpan> {
+    let i: u64 = 0u64
+    while i < ifd.entries.len() {
+        let e = ifd.entries[i]
+        if e.tag == tag {
+            return match e.span() {
+                .Offset { offset, len } => .Some(ByteSpan { offset, len })
+                .Inline { len, bytes: _ } => {
+                    let base = if is_big {
+                        ifd.offset + 8u64 + i * 20u64 + 12u64
+                    } else {
+                        ifd.offset + 2u64 + i * 12u64 + 8u64
+                    }
+                    .Some(ByteSpan { offset: base, len: len.to_u64() })
+                }
+                .UnknownType => .None
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Inspects a TIFF 6.0 or BigTIFF file's root IFDs (pages) and metadata spans
+/// without reading pixel strips/tiles or decoding `37724` layers.
+pub fn inspect_tiff(
+    file_id: u32,
+    options: TiffReadOptions,
+) -> Result<TiffDocument, Error> needs { worker_proto.ByteStore } {
+    let lim = options.limits
+    let file_len = cr_store_size(file_id, lim.max_file_bytes)?
+    let raw_doc = tf_walk_ifds(file_id, file_len, options)?
+    let tord = raw_doc.header.order
+    let order = cr_to_io_order(tord)
+    let is_big = raw_doc.header.is_big()
+    let roots = raw_doc.root_ifds()
+    let tdoc = TiffDocument { file_bytes: file_len, order, is_bigtiff: is_big }
+
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let ifd_idx = roots[ri]
+        let ifd = raw_doc.ifds[ifd_idx.to_u64()]
+        let page = TiffPage {
+            page_index: ri.to_u32(),
+            ifd_index: ifd_idx,
+            ifd_offset: ifd.offset,
+            sub_ifd_indices: raw_doc.sub_ifds_of(ifd_idx),
+        }
+        if ifd.find(tiff_ifd.TAG_NEW_SUBFILE_TYPE) is .Some(e) {
+            page.new_subfile_type = (tf_read_u64_one(file_id, file_len, tord, e)? & 0xFFFF_FFFFu64).to_u32()
+        }
+        let .Some(we) = ifd.find(tiff_ifd.TAG_IMAGE_WIDTH) else {
+            return .Err(Error.malformed("tiff.missing_width", "TIFF IFD missing ImageWidth"))
+        }
+        let .Some(he) = ifd.find(tiff_ifd.TAG_IMAGE_LENGTH) else {
+            return .Err(Error.malformed("tiff.missing_length", "TIFF IFD missing ImageLength"))
+        }
+        let w = tf_read_u64_one(file_id, file_len, tord, we)?
+        let h = tf_read_u64_one(file_id, file_len, tord, he)?
+        let _ = cr_check_dims(w, h, lim, false, "tiff.dims")?
+        page.width = w.to_u32()
+        page.height = h.to_u32()
+
+        if ifd.find(tiff_ifd.TAG_SAMPLES_PER_PIXEL) is .Some(e) {
+            let spp = tf_read_u64_one(file_id, file_len, tord, e)?
+            if spp == 0u64 || spp > lim.max_channels_with_masks.to_u64() {
+                return .Err(Error.limit("tiff.bad_spp", "TIFF SamplesPerPixel out of range"))
+            }
+            page.samples_per_pixel = spp.to_u16()
+        }
+        if ifd.find(tiff_ifd.TAG_BITS_PER_SAMPLE) is .Some(e) {
+            let bps_v = tf_read_u64_vec(file_id, file_len, tord, e, lim.max_channels_with_masks.to_u64())?
+            if bps_v.is_empty() { return .Err(Error.malformed("tiff.bad_bps", "empty BitsPerSample")) }
+            let b0 = bps_v[0]
+            let k: u64 = 1u64
+            while k < bps_v.len() {
+                if bps_v[k] != b0 {
+                    return .Err(Error.unsupported("tiff.mixed_bps", "non-uniform TIFF BitsPerSample is not supported"))
+                }
+                k += 1u64
+            }
+            if b0 != 1u64 && b0 != 8u64 && b0 != 16u64 && b0 != 32u64 && b0 != 64u64 {
+                return .Err(Error.unsupported("tiff.bad_bps", "unsupported TIFF BitsPerSample"))
+            }
+            if bps_v.len() == 1u64 && page.samples_per_pixel > 1u16 {
+                push_issue(mut page.issues, .Warning, "tiff.bps_broadcast", "258")
+            }
+            page.bits_per_sample = b0.to_u16()
+        }
+        if ifd.find(tiff_ifd.TAG_SAMPLE_FORMAT) is .Some(e) {
+            let sf_v = tf_read_u64_vec(file_id, file_len, tord, e, lim.max_channels_with_masks.to_u64())?
+            if !sf_v.is_empty() {
+                let .Some(sf0) = TiffSampleFormat.from_u16((sf_v[0] & 0xFFFFu64).to_u16()) else {
+                    return .Err(Error.unsupported("tiff.bad_sample_format", "unsupported TIFF SampleFormat"))
+                }
+                let k: u64 = 1u64
+                while k < sf_v.len() {
+                    if sf_v[k] != sf_v[0] {
+                        return .Err(Error.unsupported("tiff.mixed_sample_format", "non-uniform TIFF SampleFormat"))
+                    }
+                    k += 1u64
+                }
+                if sf0 is .Untyped {
+                    push_issue(mut page.issues, .Warning, "tiff.untyped_samples", "339")
+                }
+                page.sample_format = sf0
+            }
+        }
+        if ifd.find(tiff_ifd.TAG_COMPRESSION) is .Some(e) {
+            let c = tf_read_u64_one(file_id, file_len, tord, e)?
+            if c > 0xFFFFu64 { return .Err(Error.malformed("tiff.bad_compression", "invalid Compression tag")) }
+            page.compression = TiffCompression.from_u16(c.to_u16())
+        }
+        if ifd.find(tiff_ifd.TAG_PHOTOMETRIC) is .Some(e) {
+            let pm = tf_read_u64_one(file_id, file_len, tord, e)?
+            if pm > 0xFFFFu64 { return .Err(Error.malformed("tiff.bad_photometric", "invalid Photometric tag")) }
+            page.photometric = TiffPhotometric.from_u16(pm.to_u16())
+        } else if page.samples_per_pixel == 1u16 {
+            page.photometric = if ifd.find(TIFF_TAG_COLOR_MAP) is .Some(_) { .Palette } else { .BlackIsZero }
+            push_issue(mut page.issues, .Warning, "tiff.missing_photometric", "262")
+        } else {
+            return .Err(Error.malformed("tiff.missing_photometric", "TIFF IFD missing PhotometricInterpretation"))
+        }
+        if ifd.find(TIFF_TAG_FILL_ORDER) is .Some(e) {
+            let fo = tf_read_u64_one(file_id, file_len, tord, e)?
+            if fo != 1u64 && fo != 2u64 { return .Err(Error.malformed("tiff.bad_fill_order", "invalid FillOrder")) }
+            page.fill_order = fo.to_u16()
+        }
+        if ifd.find(tiff_ifd.TAG_PLANAR_CONFIG) is .Some(e) {
+            let pc = tf_read_u64_one(file_id, file_len, tord, e)?
+            if pc == 1u64 { page.planar_config = .Chunky }
+            else if pc == 2u64 { page.planar_config = .Planar }
+            else { return .Err(Error.malformed("tiff.bad_planar", "invalid PlanarConfiguration")) }
+        }
+        if ifd.find(tiff_ifd.TAG_PREDICTOR) is .Some(e) {
+            let pr = tf_read_u64_one(file_id, file_len, tord, e)?
+            let .Some(pred) = TiffPredictor.from_u16((pr & 0xFFFFu64).to_u16()) else {
+                return .Err(Error.unsupported("tiff.bad_predictor", "unsupported TIFF Predictor"))
+            }
+            page.predictor = pred
+        }
+        if ifd.find(tiff_ifd.TAG_ORIENTATION) is .Some(e) {
+            let ov = tf_read_u64_one(file_id, file_len, tord, e)?
+            if ov >= 1u64 && ov <= 8u64 { page.orientation = ov.to_u16() }
+        }
+        if ifd.find(TIFF_TAG_INK_SET) is .Some(e) {
+            page.ink_set = (tf_read_u64_one(file_id, file_len, tord, e)? & 0xFFFFu64).to_u16()
+        }
+        if ifd.find(tiff_ifd.TAG_EXTRA_SAMPLES) is .Some(e) {
+            let ev = tf_read_u64_vec(file_id, file_len, tord, e, lim.max_channels_with_masks.to_u64())?
+            let k: u64 = 0u64
+            while k < ev.len() {
+                page.extra_samples.push(TiffExtraSample.from_u16((ev[k] & 0xFFFFu64).to_u16()))
+                k += 1u64
+            }
+        }
+        if ifd.find(TIFF_TAG_COLOR_MAP) is .Some(e) {
+            let max_cm = 3u64 * 65_536u64
+            let cm = tf_read_u64_vec(file_id, file_len, tord, e, max_cm)?
+            let out_cm: Vec<u16> = Vec.with_capacity(cm.len())
+            let k: u64 = 0u64
+            while k < cm.len() { out_cm.push((cm[k] & 0xFFFFu64).to_u16()); k += 1u64 }
+            page.color_map = move out_cm
+        }
+        if ifd.find(TIFF_TAG_YCBCR_SUBSAMPLING) is .Some(e) {
+            let ys = tf_read_u64_vec(file_id, file_len, tord, e, 2u64)?
+            if ys.len() == 2u64 && ys[0] >= 1u64 && ys[0] <= 4u64 && ys[1] >= 1u64 && ys[1] <= 4u64 {
+                page.ycbcr_subsampling = [ys[0].to_u16(), ys[1].to_u16()]
+            }
+        }
+        if ifd.find(TIFF_TAG_YCBCR_COEFFS) is .Some(e) {
+            if tf_read_rationals(file_id, file_len, tord, e, 3u64) is .Ok(rs) && rs.len() == 3u64 {
+                if rs[0].den != 0u32 && rs[1].den != 0u32 && rs[2].den != 0u32 {
+                    page.ycbcr_coeffs = [
+                        rs[0].num.to_f64() / rs[0].den.to_f64(),
+                        rs[1].num.to_f64() / rs[1].den.to_f64(),
+                        rs[2].num.to_f64() / rs[2].den.to_f64(),
+                    ]
+                }
+            }
+        }
+        if ifd.find(TIFF_TAG_REF_BLACK_WHITE) is .Some(e) {
+            if tf_read_rationals(file_id, file_len, tord, e, 6u64) is .Ok(rs) && rs.len() == 6u64 {
+                let ok = true
+                let arr: [f64; 6] = [0.0; 6]
+                let k: u64 = 0u64
+                while k < 6u64 {
+                    if rs[k].den == 0u32 { ok = false; break }
+                    arr[k] = rs[k].num.to_f64() / rs[k].den.to_f64()
+                    k += 1u64
+                }
+                if ok { page.ref_black_white = .Some(arr) }
+            }
+        }
+        if ifd.find(TIFF_TAG_X_RESOLUTION) is .Some(e) {
+            if tf_read_rationals(file_id, file_len, tord, e, 1u64) is .Ok(rs) && !rs.is_empty() {
+                page.x_resolution = .Some(rs[0])
+            }
+        }
+        if ifd.find(TIFF_TAG_Y_RESOLUTION) is .Some(e) {
+            if tf_read_rationals(file_id, file_len, tord, e, 1u64) is .Ok(rs) && !rs.is_empty() {
+                page.y_resolution = .Some(rs[0])
+            }
+        }
+        if ifd.find(TIFF_TAG_RESOLUTION_UNIT) is .Some(e) {
+            page.resolution_unit = (tf_read_u64_one(file_id, file_len, tord, e)? & 0xFFFFu64).to_u16()
+        }
+        if ifd.find(tiff_ifd.TAG_SOFTWARE) is .Some(e) && e.byte_len <= 1024u64 {
+            if tf_read_entry_bytes(file_id, file_len, e, 1024u64) is .Ok(sb) {
+                if tiff_ifd.decode_ascii(e, sb.view_of(), 1024u64) is .Ok(s) {
+                    page.software = move s
+                }
+            }
+        }
+
+        // Metadata spans.
+        page.icc_span = tf_find_entry_span(ifd, is_big, tiff_ifd.TAG_ICC_PROFILE)
+        page.xmp_span = tf_find_entry_span(ifd, is_big, tiff_ifd.TAG_XMP)
+        page.iptc_span = tf_find_entry_span(ifd, is_big, TIFF_TAG_IPTC)
+        page.jpeg_tables_span = tf_find_entry_span(ifd, is_big, TIFF_TAG_JPEG_TABLES)
+        page.image_resources_span = tf_find_entry_span(ifd, is_big, TIFF_TAG_IMAGE_RESOURCES)
+        page.image_source_data_span = tf_find_entry_span(ifd, is_big, tiff_ifd.TAG_IMAGE_SOURCE_DATA)
+        if ifd.find(tiff_ifd.TAG_EXIF_IFD) is .Some(e) {
+            if tf_read_u64_one(file_id, file_len, tord, e) is .Ok(eo) {
+                page.exif_ifd_offset = .Some(eo)
+                let kids = raw_doc.children_of(ifd_idx)
+                let ki: u64 = 0u64
+                while ki < kids.len() {
+                    let kid = raw_doc.ifds[kids[ki].to_u64()]
+                    if kid.kind is .Exif && kid.offset == eo {
+                        page.exif_ifd_span = .Some(ByteSpan { offset: kid.offset, len: kid.end_offset - kid.offset })
+                        break
+                    }
+                    ki += 1u64
+                }
+            }
+        }
+        if ifd.find(tiff_ifd.TAG_GPS_IFD) is .Some(e) {
+            if tf_read_u64_one(file_id, file_len, tord, e) is .Ok(go) {
+                page.gps_ifd_offset = .Some(go)
+            }
+        }
+
+        // Layout: tiled vs stripped.
+        let max_units = lim.max_tiff_strips.to_u64()
+        let planes: u64 = if page.planar_config is .Planar && page.samples_per_pixel > 1u16 {
+            page.samples_per_pixel.to_u64()
+        } else { 1u64 }
+        // Pre-TIFF-6.0 tiled files may set TileWidth/TileLength (322/323) while
+        // storing tile offsets and byte counts in StripOffsets/StripByteCounts.
+        let tile_off_entry = ifd.find(tiff_ifd.TAG_TILE_OFFSETS)
+        let legacy_tiled = tile_off_entry is .None
+            && ifd.find(tiff_ifd.TAG_TILE_WIDTH) is .Some(_)
+            && ifd.find(tiff_ifd.TAG_TILE_LENGTH) is .Some(_)
+            && ifd.find(tiff_ifd.TAG_STRIP_OFFSETS) is .Some(_)
+            && ifd.find(tiff_ifd.TAG_STRIP_BYTE_COUNTS) is .Some(_)
+        if tile_off_entry is .Some(_) || legacy_tiled {
+            let toe_opt = if legacy_tiled { ifd.find(tiff_ifd.TAG_STRIP_OFFSETS) } else { tile_off_entry }
+            let .Some(toe) = toe_opt else {
+                return .Err(Error.malformed("tiff.missing_data", "tiled TIFF missing TileOffsets"))
+            }
+            let .Some(twe) = ifd.find(tiff_ifd.TAG_TILE_WIDTH) else {
+                return .Err(Error.malformed("tiff.missing_tile_dim", "tiled TIFF missing TileWidth"))
+            }
+            let .Some(tle) = ifd.find(tiff_ifd.TAG_TILE_LENGTH) else {
+                return .Err(Error.malformed("tiff.missing_tile_dim", "tiled TIFF missing TileLength"))
+            }
+            let tbc_opt = if legacy_tiled { ifd.find(tiff_ifd.TAG_STRIP_BYTE_COUNTS) } else { ifd.find(tiff_ifd.TAG_TILE_BYTE_COUNTS) }
+            let .Some(tbce) = tbc_opt else {
+                return .Err(Error.malformed("tiff.missing_tile_counts", "tiled TIFF missing TileByteCounts"))
+            }
+            let tw = tf_read_u64_one(file_id, file_len, tord, twe)?
+            let tl = tf_read_u64_one(file_id, file_len, tord, tle)?
+            if tw == 0u64 || tl == 0u64 || tw > lim.max_dim.to_u64() || tl > lim.max_dim.to_u64() {
+                return .Err(Error.malformed("tiff.bad_tile_dim", "invalid TIFF tile dimensions"))
+            }
+            let ntx = cr_ceil_div_u64(w, tw)
+            let nty = cr_ceil_div_u64(h, tl)
+            let expect = cr_mul(cr_mul(ntx, nty, "TIFF tile count overflow")?, planes, "TIFF planar tile overflow")?
+            if expect > max_units {
+                return .Err(Error.limit("tiff.too_many_tiles", "TIFF tile count exceeds limit"))
+            }
+            let offs = tf_read_u64_vec(file_id, file_len, tord, toe, max_units)?
+            let bcs = tf_read_u64_vec(file_id, file_len, tord, tbce, max_units)?
+            if offs.len() < expect || bcs.len() < expect {
+                return .Err(Error.malformed("tiff.tile_count", "TileOffsets/TileByteCounts shorter than expected"))
+            }
+            page.is_tiled = true
+            page.tile_width = tw.to_u32()
+            page.tile_length = tl.to_u32()
+            page.offsets = move offs
+            page.byte_counts = move bcs
+            if legacy_tiled {
+                push_issue(mut page.issues, .Warning, "tiff.legacy_tile_tags", "273")
+            }
+        } else if ifd.find(tiff_ifd.TAG_STRIP_OFFSETS) is .Some(soe) {
+            let rps: u64 = if ifd.find(tiff_ifd.TAG_ROWS_PER_STRIP) is .Some(re) {
+                let rv = tf_read_u64_one(file_id, file_len, tord, re)?
+                if rv == 0u64 { return .Err(Error.malformed("tiff.bad_rps", "RowsPerStrip must be non-zero")) }
+                cr_min_u64(rv, h)
+            } else { h }
+            let spp_strips = cr_ceil_div_u64(h, rps)
+            let expect = cr_mul(spp_strips, planes, "TIFF strip count overflow")?
+            if expect > max_units {
+                return .Err(Error.limit("tiff.too_many_strips", "TIFF strip count exceeds limit"))
+            }
+            let offs = tf_read_u64_vec(file_id, file_len, tord, soe, max_units)?
+            if offs.len() < expect {
+                return .Err(Error.malformed("tiff.strip_count", "StripOffsets shorter than expected"))
+            }
+            let bcs: Vec<u64> = if ifd.find(tiff_ifd.TAG_STRIP_BYTE_COUNTS) is .Some(sbce) {
+                let v = tf_read_u64_vec(file_id, file_len, tord, sbce, max_units)?
+                if v.len() < expect {
+                    return .Err(Error.malformed("tiff.strip_count", "StripByteCounts shorter than expected"))
+                }
+                v
+            } else if expect == 1u64 && page.compression is .None {
+                let unit_spp = if planes > 1u64 { 1u64 } else { page.samples_per_pixel.to_u64() }
+                let rb = tf_row_bytes(w, unit_spp, page.bits_per_sample)?
+                let nb = cr_mul(rb, h, "TIFF strip size overflow")?
+                [nb]
+            } else {
+                return .Err(Error.malformed("tiff.missing_strip_counts", "TIFF IFD missing StripByteCounts"))
+            }
+            page.is_tiled = false
+            page.rows_per_strip = rps.to_u32()
+            page.offsets = move offs
+            page.byte_counts = move bcs
+        } else {
+            return .Err(Error.malformed("tiff.missing_data", "TIFF IFD missing StripOffsets and TileOffsets"))
+        }
+
+        // Validate every strip/tile span lies inside the file.
+        let ui: u64 = 0u64
+        while ui < page.offsets.len() && ui < page.byte_counts.len() {
+            let bc = page.byte_counts[ui]
+            if bc > 0u64 {
+                let _ = cr_check_range(page.offsets[ui], bc, file_len, "tiff.truncated", "TIFF strip/tile exceeds file length")?
+            }
+            ui += 1u64
+        }
+        if page.sample_format is .Float && page.bits_per_sample == 64u16 {
+            push_issue(mut page.issues, .Approx, "tiff.f64_to_f32", "258")
+        } else if !(page.sample_format is .Float) && page.bits_per_sample == 32u16 {
+            push_issue(mut page.issues, .Approx, "tiff.u32_to_f32", "258")
+        }
+        if page.sample_format is .Int {
+            push_issue(mut page.issues, .Approx, "tiff.signed_normalized", "339")
+        }
+        if page.photometric is .YCbCr {
+            push_issue(mut page.issues, .Approx, "tiff.ycbcr_to_rgb", "262")
+        }
+        tdoc.pages.push(move page)
+        ri += 1u64
+    }
+    .Ok(move tdoc)
+}
+
+// ---------------------------------------------------------------------------
+// Strip/tile decompression, predictors, endianness, and planar interleaving
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn tf_row_bytes(w: u64, spp: u64, bps: u16) -> Result<u64, Error> {
+    if bps == 1u16 {
+        let bits = cr_mul(w, spp, "TIFF 1-bit row overflow")?
+        .Ok(cr_add(bits, 7u64, "TIFF 1-bit row overflow")? / 8u64)
+    } else {
+        cr_mul(cr_mul(w, spp, "TIFF row sample overflow")?, (bps / 8u16).to_u64(), "TIFF row bytes overflow")
+    }
+}
+
+@overflow(wrap)
+priv fn tf_unpredict_u64_row(mut row: [u8], stride: u64, order: codec_io.ByteOrder) {
+    let step = stride * 8u64
+    let i = step
+    while i + 8u64 <= row.len() {
+        let prev = order.load_u64(row, i - step)
+        let cur = order.load_u64(row, i)
+        order.store_u64(mut row, i, cur + prev)
+        i += 8u64
+    }
+}
+
+@overflow(wrap)
+priv fn tf_predict_u64_row(mut row: [u8], stride: u64, order: codec_io.ByteOrder) {
+    let step = stride * 8u64
+    if row.len() < step + 8u64 { return }
+    let i = row.len() - 8u64
+    while i >= step {
+        let prev = order.load_u64(row, i - step)
+        let cur = order.load_u64(row, i)
+        order.store_u64(mut row, i, cur - prev)
+        if i < step + 8u64 { break }
+        i -= 8u64
+    }
+}
+
+priv fn tf_apply_unpredict(
+    mut buf: Vec<u8>,
+    w: u64,
+    h: u64,
+    stride: u64,
+    bps: u16,
+    pred: TiffPredictor,
+    order: codec_io.ByteOrder,
+) -> Result<(), Error> {
+    if pred is .None { return .Ok(()) }
+    let rb = tf_row_bytes(w, stride, bps)?
+    if pred is .Horizontal {
+        let y: u64 = 0u64
+        while y < h {
+            let sl = buf.slice_mut(y * rb, (y + 1u64) * rb)
+            let res: Result<(), str> = match bps {
+                8u16 => codec_io.unpredict_u8_row(mut sl, stride)
+                16u16 => codec_io.unpredict_u16_row(mut sl, stride, order)
+                32u16 => codec_io.unpredict_u32_row(mut sl, stride, order)
+                64u16 => { tf_unpredict_u64_row(mut sl, stride, order); .Ok(()) }
+                _ => return .Err(Error.unsupported("tiff.bad_predictor", "horizontal predictor unsupported for 1-bit"))
+            }
+            if res is .Err(msg) { return .Err(Error.malformed("tiff.predictor", msg)) }
+            y += 1u64
+        }
+        return .Ok(())
+    }
+    // Predictor 3: TIFF TN3 floating-point byte-shuffle + delta.
+    if bps != 16u16 && bps != 32u16 && bps != 64u16 {
+        return .Err(Error.unsupported("tiff.bad_predictor", "floating-point predictor requires 16/32/64-bit samples"))
+    }
+    let bps_b = (bps / 8u16).to_u64()
+    let scratch = Vec.zeroed_u8(rb)
+    let y: u64 = 0u64
+    while y < h {
+        let src = buf.slice_mut(y * rb, (y + 1u64) * rb)
+        let dst = scratch.view_of_mut()
+        match codec_io.unpredict_fp_row(mut src, w, stride, bps_b, mut dst, order) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(Error.malformed("tiff.predictor", msg))
+        }
+        buf.copy_from_slice(y * rb, scratch.view_of(), 0u64, rb)
+        y += 1u64
+    }
+    .Ok(())
+}
+
+priv fn tf_apply_predict(
+    mut buf: Vec<u8>,
+    w: u64,
+    h: u64,
+    stride: u64,
+    bps: u16,
+    pred: TiffPredictor,
+    order: codec_io.ByteOrder,
+) -> Result<(), Error> {
+    if pred is .None { return .Ok(()) }
+    let rb = tf_row_bytes(w, stride, bps)?
+    if pred is .Horizontal {
+        let y: u64 = 0u64
+        while y < h {
+            let sl = buf.slice_mut(y * rb, (y + 1u64) * rb)
+            let res: Result<(), str> = match bps {
+                8u16 => codec_io.predict_u8_row(mut sl, stride)
+                16u16 => codec_io.predict_u16_row(mut sl, stride, order)
+                32u16 => codec_io.predict_u32_row(mut sl, stride, order)
+                64u16 => { tf_predict_u64_row(mut sl, stride, order); .Ok(()) }
+                _ => return .Err(Error.unsupported("tiff.bad_predictor", "horizontal predictor unsupported for 1-bit"))
+            }
+            if res is .Err(msg) { return .Err(Error.malformed("tiff.predictor", msg)) }
+            y += 1u64
+        }
+        return .Ok(())
+    }
+    if bps != 16u16 && bps != 32u16 && bps != 64u16 {
+        return .Err(Error.unsupported("tiff.bad_predictor", "floating-point predictor requires 16/32/64-bit samples"))
+    }
+    let bps_b = (bps / 8u16).to_u64()
+    let scratch = Vec.zeroed_u8(rb)
+    let y: u64 = 0u64
+    while y < h {
+        let dst = scratch.view_of_mut()
+        match codec_io.predict_fp_row(buf.view_range(y * rb, (y + 1u64) * rb), w, stride, bps_b, order, mut dst) {
+            .Ok(()) => {}
+            .Err(msg) => return .Err(Error.malformed("tiff.predictor", msg))
+        }
+        buf.copy_from_slice(y * rb, scratch.view_of(), 0u64, rb)
+        y += 1u64
+    }
+    .Ok(())
+}
+
+priv fn tf_swap_endian_inplace(mut buf: Vec<u8>, bps: u16) {
+    if bps == 16u16 {
+        let i: u64 = 0u64
+        while i + 2u64 <= buf.len() {
+            let t = buf[i]; buf[i] = buf[i + 1u64]; buf[i + 1u64] = t
+            i += 2u64
+        }
+    } else if bps == 32u16 {
+        let i: u64 = 0u64
+        while i + 4u64 <= buf.len() {
+            let t0 = buf[i]; buf[i] = buf[i + 3u64]; buf[i + 3u64] = t0
+            let t1 = buf[i + 1u64]; buf[i + 1u64] = buf[i + 2u64]; buf[i + 2u64] = t1
+            i += 4u64
+        }
+    } else if bps == 64u16 {
+        let i: u64 = 0u64
+        while i + 8u64 <= buf.len() {
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let t = buf[i + k]; buf[i + k] = buf[i + 7u64 - k]; buf[i + 7u64 - k] = t
+                k += 1u64
+            }
+            i += 8u64
+        }
+    }
+}
+
+priv fn tf_decode_one_unit(
+    file_id: u32,
+    file_len: u64,
+    order: codec_io.ByteOrder,
+    page: TiffPage,
+    unit_idx: u64,
+    chunk_w: u64,
+    chunk_h: u64,
+    unit_spp: u64,
+    jpeg_tables: [u8],
+    limits: codec_io.CodecLimits,
+) -> Result<Vec<u8>, Error> needs { worker_proto.ByteStore } {
+    let off = page.offsets[unit_idx]
+    let bc = page.byte_counts[unit_idx]
+    let is_sub_ycbcr = page.photometric is .YCbCr
+        && !(page.compression is .Jpeg)
+        && page.bits_per_sample == 8u16
+        && unit_spp == 3u64
+        && (page.ycbcr_subsampling[0] > 1u16 || page.ycbcr_subsampling[1] > 1u16)
+
+    let rb = tf_row_bytes(chunk_w, unit_spp, page.bits_per_sample)?
+    let full_expected = cr_mul(rb, chunk_h, "TIFF unit size overflow")?
+    let expected = if is_sub_ycbcr {
+        let hs = page.ycbcr_subsampling[0].to_u64()
+        let vs = page.ycbcr_subsampling[1].to_u64()
+        let cx = cr_ceil_div_u64(chunk_w, hs)
+        let cy = cr_ceil_div_u64(chunk_h, vs)
+        cr_mul(cr_mul(cx, cy, "TIFF YCbCr cells overflow")?, hs * vs + 2u64, "TIFF YCbCr bytes overflow")?
+    } else {
+        full_expected
+    }
+    if full_expected > limits.max_band_ram_bytes || expected > limits.max_band_ram_bytes {
+        return .Err(Error.limit("tiff.chunk_too_large", "TIFF strip/tile exceeds band RAM limit"))
+    }
+    // Sparse TIFF convention: offset == 0 and byte_count == 0 denotes an
+    // unwritten zero-filled strip or tile (e.g. omitted planar extra sample).
+    if off == 0u64 && bc == 0u64 {
+        match page.compression {
+            .None | .Lzw | .Deflate | .DeflateLegacy | .PackBits => return .Ok(Vec.zeroed_u8(full_expected))
+            .Jpeg => {
+                if page.bits_per_sample != 8u16 {
+                    return .Err(Error.unsupported("tiff.jpeg_depth", "only 8-bit JPEG-in-TIFF is supported"))
+                }
+                return .Ok(Vec.zeroed_u8(full_expected))
+            }
+            .OldJpeg => return .Err(Error.unsupported("tiff.old_jpeg_unsupported", "obsolete TIFF compression 6 (old-style JPEG) is not supported"))
+            _ => return .Err(Error.unsupported("tiff.compression_unsupported", "unsupported TIFF compression"))
+        }
+    }
+    let packed = cr_read_vec(file_id, off, bc, file_len, limits.max_band_ram_bytes, "tiff.chunk_too_large", "reading TIFF strip/tile")?
+    let rev = page.fill_order == 2u16
+
+    if page.compression is .Jpeg {
+        if page.bits_per_sample != 8u16 {
+            return .Err(Error.unsupported("tiff.jpeg_depth", "only 8-bit JPEG-in-TIFF is supported"))
+        }
+        let jraw = decode_jpeg_raw(packed.view_of(), jpeg_tables, limits)?
+        if jraw.num_components.to_u64() != unit_spp {
+            return .Err(Error.malformed("tiff.jpeg_components", "JPEG-in-TIFF component count mismatch"))
+        }
+        if jraw.width.to_u64() < chunk_w || jraw.height.to_u64() < chunk_h {
+            return .Err(Error.truncated("tiff.jpeg_dims", "JPEG-in-TIFF strip/tile smaller than expected"))
+        }
+        if jraw.width.to_u64() == chunk_w && jraw.height.to_u64() == chunk_h {
+            return .Ok(move jraw.data)
+        }
+        let out = Vec.zeroed_u8(full_expected)
+        let jrb = jraw.width.to_u64() * unit_spp
+        let y: u64 = 0u64
+        while y < chunk_h {
+            out.copy_from_slice(y * rb, jraw.data.view_of(), y * jrb, rb)
+            y += 1u64
+        }
+        return .Ok(move out)
+    }
+
+    let raw: Vec<u8> = match page.compression {
+        .None => {
+            if packed.len() < expected {
+                return .Err(Error.truncated("tiff.strip_short", "uncompressed TIFF strip/tile shorter than expected"))
+            }
+            let v = if packed.len() == expected { move packed } else { cr_copy_slice(packed.view_range(0u64, expected)) }
+            if rev {
+                let i: u64 = 0u64
+                while i < v.len() { v[i] = codec_io.reverse_byte_bits(v[i]); i += 1u64 }
+            }
+            v
+        }
+        .Lzw => {
+            // Some writers pad a short final strip to a full RowsPerStrip block
+            // (notably subsampled YCbCr). Keep output strictly bounded to one
+            // full strip and max_band_ram_bytes, then trim to `expected`.
+            let lzw_cap = expected
+            let rps = page.rows_per_strip.to_u64()
+            if !page.is_tiled && rps > chunk_h {
+                let full_strip = if is_sub_ycbcr {
+                    let hs = page.ycbcr_subsampling[0].to_u64()
+                    let vs = page.ycbcr_subsampling[1].to_u64()
+                    let cx = cr_ceil_div_u64(chunk_w, hs)
+                    let cy = cr_ceil_div_u64(rps, vs)
+                    std.u64.saturating_mul(std.u64.saturating_mul(cx, cy), hs * vs + 2u64)
+                } else {
+                    std.u64.saturating_mul(rb, rps)
+                }
+                lzw_cap = cr_min_u64(full_strip, limits.max_band_ram_bytes)
+            }
+            let lopts = codec_io.LzwDecodeOptions.known_size(lzw_cap, 1u8)
+            lopts.reverse_input_bytes = rev
+            lopts.max_codes = limits.max_lzw_codes
+            let v = match codec_io.lzw_decode_bounded(packed.view_of(), lopts, false) {
+                .Ok(b) => b
+                .Err(e) => return .Err(Error.from_lzw(e, "tiff.lzw"))
+            }
+            if v.len() < expected {
+                return .Err(Error.truncated("tiff.lzw_short", "TIFF LZW output length mismatch"))
+            }
+            if v.len() > expected {
+                std.Vec.resize_u8(mut v, expected, 0u8)
+            }
+            v
+        }
+        .Deflate | .DeflateLegacy => {
+            if rev {
+                let i: u64 = 0u64
+                while i < packed.len() { packed[i] = codec_io.reverse_byte_bits(packed[i]); i += 1u64 }
+            }
+            cr_zlib_decode_exact(packed.view_of(), expected, limits.max_zlib_blocks, "tiff.deflate")?
+        }
+        .PackBits => {
+            if rev {
+                let i: u64 = 0u64
+                while i < packed.len() { packed[i] = codec_io.reverse_byte_bits(packed[i]); i += 1u64 }
+            }
+            match codec_io.packbits_decode_exact(packed.view_of(), expected) {
+                .Ok(b) => b
+                .Err(msg) => return .Err(Error.compression("tiff.packbits", msg))
+            }
+        }
+        .OldJpeg => return .Err(Error.unsupported("tiff.old_jpeg_unsupported", "obsolete TIFF compression 6 (old-style JPEG) is not supported"))
+        _ => return .Err(Error.unsupported("tiff.compression_unsupported", "unsupported TIFF compression"))
+    }
+
+    if is_sub_ycbcr {
+        let hs = page.ycbcr_subsampling[0].to_u64()
+        let vs = page.ycbcr_subsampling[1].to_u64()
+        let cx = cr_ceil_div_u64(chunk_w, hs)
+        let cell_sz = hs * vs + 2u64
+        let out = Vec.zeroed_u8(full_expected)
+        let y: u64 = 0u64
+        while y < chunk_h {
+            let cy_i = y / vs; let ly = y % vs
+            let x: u64 = 0u64
+            while x < chunk_w {
+                let cx_i = x / hs; let lx = x % hs
+                let base = (cy_i * cx + cx_i) * cell_sz
+                let di = (y * chunk_w + x) * 3u64
+                out[di] = raw[base + ly * hs + lx]
+                out[di + 1u64] = raw[base + hs * vs]
+                out[di + 2u64] = raw[base + hs * vs + 1u64]
+                x += 1u64
+            }
+            y += 1u64
+        }
+        return .Ok(move out)
+    }
+
+    tf_apply_unpredict(mut raw, chunk_w, chunk_h, unit_spp, page.bits_per_sample, page.predictor, order)?
+    if order is .Big && page.bits_per_sample >= 16u16 {
+        tf_swap_endian_inplace(mut raw, page.bits_per_sample)
+    }
+    .Ok(move raw)
+}
+
+/// Decodes one strip or tile (interleaving planes if `PlanarConfig == Planar`)
+/// into native-LE chunky bytes.
+priv fn tf_decode_chunk_chunky(
+    file_id: u32,
+    tdoc: TiffDocument,
+    page: TiffPage,
+    base_idx: u64,
+    units_per_plane: u64,
+    chunk_w: u64,
+    chunk_h: u64,
+    jpeg_tables: [u8],
+    limits: codec_io.CodecLimits,
+) -> Result<Vec<u8>, Error> needs { worker_proto.ByteStore } {
+    let spp = page.samples_per_pixel.to_u64()
+    if !(page.planar_config is .Planar) || spp == 1u64 {
+        return tf_decode_one_unit(file_id, tdoc.file_bytes, tdoc.order, page, base_idx, chunk_w, chunk_h, spp, jpeg_tables, limits)
+    }
+    if page.bits_per_sample == 1u16 {
+        return .Err(Error.unsupported("tiff.planar_1bit", "planar multi-sample 1-bit TIFF is not supported"))
+    }
+    let bps_b = (page.bits_per_sample / 8u16).to_u64()
+    let px = cr_mul(chunk_w, chunk_h, "TIFF chunk px overflow")?
+    let total = cr_mul(px, spp * bps_b, "TIFF chunk bytes overflow")?
+    if total > limits.max_band_ram_bytes {
+        return .Err(Error.limit("tiff.chunk_too_large", "TIFF interleaved chunk exceeds band RAM limit"))
+    }
+    let out = Vec.zeroed_u8(total)
+    let p: u64 = 0u64
+    while p < spp {
+        let pl = tf_decode_one_unit(file_id, tdoc.file_bytes, tdoc.order, page, p * units_per_plane + base_idx, chunk_w, chunk_h, 1u64, jpeg_tables, limits)?
+        let i: u64 = 0u64
+        while i < px {
+            let di = (i * spp + p) * bps_b
+            let si = i * bps_b
+            let k: u64 = 0u64
+            while k < bps_b { out[di + k] = pl[si + k]; k += 1u64 }
+            i += 1u64
+        }
+        p += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn tf_load_jpeg_tables(file_id: u32, tdoc: TiffDocument, page: TiffPage, limits: codec_io.CodecLimits) -> Result<Vec<u8>, Error> needs { worker_proto.ByteStore } {
+    if !(page.compression is .Jpeg) { return .Ok([]) }
+    let .Some(sp) = page.jpeg_tables_span else { return .Ok([]) }
+    cr_read_vec(file_id, sp.offset, sp.len, tdoc.file_bytes, cr_min_u64(limits.max_meta_ram_bytes, 1_048_576u64), "tiff.jpeg_tables", "reading JPEGTables")
+}
+
+// ---------------------------------------------------------------------------
+// Raw lossless page reader
+// ---------------------------------------------------------------------------
+
+/// Decodes one TIFF page into an exact native-LE chunky `TiffRawImage` (0 LSB
+/// for 1/8/16/32-bit uint, 8/16/32-bit int, and 16/32/64-bit float).
+pub fn read_tiff_page_raw(
+    file_id: u32,
+    tdoc: TiffDocument,
+    page_idx: u64,
+    options: TiffReadOptions,
+) -> Result<TiffRawImage, Error> needs { worker_proto.ByteStore } {
+    if page_idx >= tdoc.pages.len() {
+        return .Err(Error.malformed("tiff.bad_page", "TIFF page index out of range"))
+    }
+    let page = tdoc.pages[page_idx]
+    let w = page.width.to_u64(); let h = page.height.to_u64()
+    let _ = cr_check_dims(w, h, options.limits, true, "tiff.dims")?
+    let spp = page.samples_per_pixel.to_u64()
+    if page.bits_per_sample == 1u16 && spp != 1u64 {
+        return .Err(Error.unsupported("tiff.1bit_spp", "1-bit TIFF must have SamplesPerPixel == 1"))
+    }
+    let rb = tf_row_bytes(w, spp, page.bits_per_sample)?
+    let total = cr_mul(rb, h, "TIFF raw size overflow")?
+    if total > options.limits.max_working_set_bytes {
+        return .Err(Error.limit("tiff.too_large", "decoded TIFF page exceeds working-set limit"))
+    }
+    let jtbl = tf_load_jpeg_tables(file_id, tdoc, page, options.limits)?
+    let out = Vec.zeroed_u8(total)
+
+    if page.is_tiled {
+        let tw = page.tile_width.to_u64(); let tl = page.tile_length.to_u64()
+        let ntx = cr_ceil_div_u64(w, tw); let nty = cr_ceil_div_u64(h, tl)
+        let upp = ntx * nty
+        let trb = tf_row_bytes(tw, spp, page.bits_per_sample)?
+        let ty: u64 = 0u64
+        while ty < nty {
+            let y0 = ty * tl; let ch_h = cr_min_u64(tl, h - y0)
+            let tx: u64 = 0u64
+            while tx < ntx {
+                let x0 = tx * tw; let cw = cr_min_u64(tw, w - x0)
+                let tile = tf_decode_chunk_chunky(file_id, tdoc, page, ty * ntx + tx, upp, tw, tl, jtbl.view_of(), options.limits)?
+                if page.bits_per_sample == 1u16 {
+                    let r: u64 = 0u64
+                    while r < ch_h {
+                        let c: u64 = 0u64
+                        while c < cw {
+                            let bit = (tile[r * trb + (c >> 3u64)] >> (7u64 - (c & 7u64)).to_u8()) & 1u8
+                            let dx = x0 + c
+                            let di = (y0 + r) * rb + (dx >> 3u64)
+                            let mask = 1u8 << (7u64 - (dx & 7u64)).to_u8()
+                            if bit != 0u8 { out[di] = out[di] | mask }
+                            c += 1u64
+                        }
+                        r += 1u64
+                    }
+                } else {
+                    let bpp = spp * (page.bits_per_sample / 8u16).to_u64()
+                    let nb = cw * bpp
+                    let r: u64 = 0u64
+                    while r < ch_h {
+                        out.copy_from_slice((y0 + r) * rb + x0 * bpp, tile.view_of(), r * trb, nb)
+                        r += 1u64
+                    }
+                }
+                tx += 1u64
+            }
+            ty += 1u64
+        }
+    } else {
+        let rps = page.rows_per_strip.to_u64()
+        let nstrips = cr_ceil_div_u64(h, rps)
+        let si: u64 = 0u64
+        while si < nstrips {
+            let y0 = si * rps
+            let sh = cr_min_u64(rps, h - y0)
+            let strip = tf_decode_chunk_chunky(file_id, tdoc, page, si, nstrips, w, sh, jtbl.view_of(), options.limits)?
+            out.copy_from_slice(y0 * rb, strip.view_of(), 0u64, sh * rb)
+            si += 1u64
+        }
+    }
+
+    let icc = match page.icc_span {
+        .Some(sp) => cr_read_vec(file_id, sp.offset, sp.len, tdoc.file_bytes, options.limits.max_icc_bytes, "tiff.icc_too_large", "reading TIFF ICC")?
+        .None => []
+    }
+    let xmp = match page.xmp_span {
+        .Some(sp) => cr_read_vec(file_id, sp.offset, sp.len, tdoc.file_bytes, options.limits.max_xmp_bytes, "tiff.xmp_too_large", "reading TIFF XMP")?
+        .None => []
+    }
+    let iptc = match page.iptc_span {
+        .Some(sp) => cr_read_vec(file_id, sp.offset, sp.len, tdoc.file_bytes, options.limits.max_meta_ram_bytes, "tiff.iptc_too_large", "reading TIFF IPTC")?
+        .None => []
+    }
+    .Ok(TiffRawImage {
+        width: page.width,
+        height: page.height,
+        bits_per_sample: page.bits_per_sample,
+        samples_per_pixel: page.samples_per_pixel,
+        sample_format: page.sample_format,
+        photometric: page.photometric,
+        extra_samples: page.extra_samples.clone(),
+        ink_set: page.ink_set,
+        color_map: page.color_map.clone(),
+        data: move out,
+        icc: move icc,
+        xmp: move xmp,
+        iptc: move iptc,
+        orientation: page.orientation,
+        x_resolution: page.x_resolution,
+        y_resolution: page.y_resolution,
+        resolution_unit: page.resolution_unit,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Streaming BDT2 TileSink page decoder
+// ---------------------------------------------------------------------------
+
+/// Resolves the canonical `doc.PixelFormat` and optional alpha plane for a page.
+pub fn TiffPage.surface_layout(page: TiffPage, options: TiffReadOptions) -> Result<TiffSurfaceLayout, Error> {
+    let base = page.photometric.base_samples().to_u64()
+    let spp = page.samples_per_pixel.to_u64()
+    if spp < base {
+        return .Err(Error.malformed("tiff.bad_spp", "SamplesPerPixel smaller than Photometric requires"))
+    }
+    let bps = page.bits_per_sample
+    let sf = page.sample_format
+    if sf is .Float && bps != 16u16 && bps != 32u16 && bps != 64u16 {
+        return .Err(Error.unsupported("tiff.bad_float_bps", "float TIFF requires 16, 32, or 64 bits"))
+    }
+    if !(sf is .Float) && bps == 64u16 {
+        return .Err(Error.unsupported("tiff.bad_int64", "64-bit integer TIFF is not supported for BDT2 tiles"))
+    }
+    // Locate first alpha sample among extra samples.
+    let alpha_sample: Option<u64> = .None
+    let alpha_assoc = false
+    let ei: u64 = 0u64
+    while base + ei < spp {
+        let kind: TiffExtraSample = if ei < page.extra_samples.len() { page.extra_samples[ei] } else { .Unspecified }
+        if kind is .AssociatedAlpha {
+            alpha_sample = .Some(base + ei); alpha_assoc = true; break
+        }
+        if kind is .UnassociatedAlpha {
+            alpha_sample = .Some(base + ei); alpha_assoc = false; break
+        }
+        ei += 1u64
+    }
+    if alpha_sample is .None && options.treat_unspecified_as_alpha && spp > base {
+        alpha_sample = .Some(base); alpha_assoc = false
+    }
+
+    let is_f = sf is .Float
+    let fmt: doc.PixelFormat = match page.photometric {
+        .WhiteIsZero | .BlackIsZero | .TransparencyMask => {
+            if bps == 1u16 { .Bitmap1 }
+            else if is_f && bps == 16u16 { .Gray16F }
+            else if is_f || bps == 32u16 { .Gray32F }
+            else if bps == 16u16 { .Gray16U }
+            else { .Gray8 }
+        }
+        .Rgb => {
+            if is_f && bps == 16u16 { .Rgba16F }
+            else if is_f || bps == 32u16 { .Rgba32F }
+            else if bps == 16u16 { .Rgba16U }
+            else if bps == 8u16 { .Rgba8 }
+            else { return .Err(Error.unsupported("tiff.bad_bps", "unsupported RGB TIFF bit depth")) }
+        }
+        .Palette => {
+            if bps != 8u16 && bps != 1u16 {
+                return .Err(Error.unsupported("tiff.bad_palette_bps", "Palette TIFF supports 1-bit or 8-bit indices"))
+            }
+            let need = 3u64 * (1u64 << bps.to_u64())
+            if page.color_map.len() < need {
+                return .Err(Error.malformed("tiff.bad_colormap", "Palette TIFF ColorMap too short"))
+            }
+            if options.expand_palette { .Rgba8 } else { .Indexed8 }
+        }
+        .Separated => {
+            if page.ink_set != 1u16 && spp < 4u64 {
+                return .Err(Error.unsupported("tiff.bad_inkset", "non-CMYK Separated TIFF requires raw reader"))
+            }
+            if !is_f && bps == 8u16 { .Cmyk8 }
+            else if !is_f && bps == 16u16 { .Cmyk16U }
+            else { return .Err(Error.unsupported("tiff.bad_cmyk_bps", "CMYK TIFF supports 8-bit or 16-bit")) }
+        }
+        .YCbCr => {
+            if bps != 8u16 || is_f {
+                return .Err(Error.unsupported("tiff.bad_ycbcr", "only 8-bit YCbCr TIFF is supported"))
+            }
+            .Rgba8
+        }
+        .CieLab | .IccLab => {
+            if is_f && (bps == 32u16 || bps == 64u16) { .Lab32F }
+            else if !is_f && bps == 8u16 { .Lab8 }
+            else if !is_f && bps == 16u16 { .Lab16U }
+            else { return .Err(Error.unsupported("tiff.bad_lab_bps", "Lab TIFF supports 8/16-bit or 32/64-bit float")) }
+        }
+        .Other { code: _ } => return .Err(Error.unsupported("tiff.photometric_unsupported", "unsupported TIFF PhotometricInterpretation"))
+    }
+
+    let has_inline_alpha = fmt is .Rgba8 | .Rgba16U | .Rgba16F | .Rgba32F | .Lab8 | .Lab16U | .Lab32F
+    let alpha_fmt: Option<doc.PixelFormat> = if alpha_sample is .Some(_) && !has_inline_alpha {
+        match fmt {
+            .Gray8 | .Cmyk8 | .Indexed8 => .Some(.Mask8)
+            .Gray16U | .Cmyk16U => .Some(.Mask16U)
+            .Gray16F => .Some(.Mask16F)
+            .Gray32F => .Some(.Mask32F)
+            _ => .None
+        }
+    } else { .None }
+
+    let alpha_mode: doc.AlphaMode = if has_inline_alpha && alpha_sample is .Some(_) {
+        if alpha_assoc && !options.unpremultiply_assoc_alpha { .Premultiplied } else { .Straight }
+    } else {
+        .Opaque
+    }
+    .Ok(TiffSurfaceLayout { fmt, alpha_fmt, alpha_sample, alpha_is_assoc: alpha_assoc, alpha_mode })
+}
+
+@inline
+priv fn tf_read_f32_sample(
+    src: [u8],
+    off: u64,
+    bps: u16,
+    sf: TiffSampleFormat,
+    policy: codec_psd.FloatSanitize,
+    mut nf: u64,
+) -> Result<u32, Error> {
+    if sf is .Float {
+        if bps == 32u16 { sanitize_f32_bits(std.bytes.load_u32_le(src, off), policy, mut nf) }
+        else if bps == 64u16 { f64_bits_to_f32_bits(std.bytes.load_u64_le(src, off), policy, mut nf) }
+        else {
+            let h = sanitize_f16_bits(std.bytes.load_u16_le(src, off), policy, mut nf)?
+            .Ok(codec_io.f16_bits_to_f32_bits(h))
+        }
+    } else if sf is .Int {
+        let v = std.bytes.load_u32_le(src, off) ^ 0x8000_0000u32
+        .Ok((v.to_f64() / 4_294_967_295.0).to_f32().to_bits())
+    } else {
+        let v = std.bytes.load_u32_le(src, off)
+        .Ok((v.to_f64() / 4_294_967_295.0).to_f32().to_bits())
+    }
+}
+
+@inline
+priv fn tf_ycbcr_to_rgb(page: TiffPage, y: u8, cb: u8, cr: u8) -> [u8; 3] {
+    if page.ref_black_white is .None
+        && (page.ycbcr_coeffs[0] - 0.299).abs() < 1.0e-4
+        && (page.ycbcr_coeffs[1] - 0.587).abs() < 1.0e-4
+        && (page.ycbcr_coeffs[2] - 0.114).abs() < 1.0e-4 {
+        return ycbcr_to_rgb_u8(y, cb, cr)
+    }
+    let rbw: [f64; 6] = match page.ref_black_white {
+        .Some(v) => v
+        .None => [0.0, 255.0, 128.0, 255.0, 128.0, 255.0]
+    }
+    let yd = if (rbw[1] - rbw[0]).abs() > 1.0e-9 { rbw[1] - rbw[0] } else { 255.0 }
+    let cbd = if (rbw[3] - rbw[2]).abs() > 1.0e-9 { rbw[3] - rbw[2] } else { 127.0 }
+    let crd = if (rbw[5] - rbw[4]).abs() > 1.0e-9 { rbw[5] - rbw[4] } else { 127.0 }
+    let yf = (y.to_f64() - rbw[0]) * 255.0 / yd
+    let cbf = (cb.to_f64() - rbw[2]) * 127.0 / cbd
+    let crf = (cr.to_f64() - rbw[4]) * 127.0 / crd
+    let lr = page.ycbcr_coeffs[0]
+    let lg = if page.ycbcr_coeffs[1].abs() > 1.0e-9 { page.ycbcr_coeffs[1] } else { 0.587 }
+    let lb = page.ycbcr_coeffs[2]
+    let rf = crf * (2.0 - 2.0 * lr) + yf
+    let bf = cbf * (2.0 - 2.0 * lb) + yf
+    let gf = (yf - lb * bf - lr * rf) / lg
+    [uh_norm_to_u8(rf / 255.0), uh_norm_to_u8(gf / 255.0), uh_norm_to_u8(bf / 255.0)]
+}
+
+priv fn tf_convert_row(
+    src: [u8],
+    src_off: u64,
+    count: u64,
+    page: TiffPage,
+    lay: TiffSurfaceLayout,
+    options: TiffReadOptions,
+    mut dst: Vec<u8>,
+    mut adst: Vec<u8>,
+    mut nf: u64,
+) -> Result<(), Error> {
+    let spp = page.samples_per_pixel.to_u64()
+    let bps = page.bits_per_sample
+    let bps_b = (bps / 8u16).to_u64()
+    let sf = page.sample_format
+    let s_xor8: u8 = if sf is .Int { 0x80u8 } else { 0u8 }
+    let s_xor16: u16 = if sf is .Int { 0x8000u16 } else { 0u16 }
+    let unpm = lay.alpha_is_assoc && options.unpremultiply_assoc_alpha
+    let inv_gray = page.photometric is .WhiteIsZero
+    let is_cielab = page.photometric is .CieLab
+    let write_a = !adst.is_empty() && lay.alpha_sample is .Some(_)
+    let one16 = codec_io.HALF_ONE
+    let one32 = (1.0f32).to_bits()
+
+    if page.photometric is .Palette && bps == 1u16 {
+        let n_ent = 2u64
+        let x: u64 = 0u64
+        while x < count {
+            let idx = ((src[src_off + (x >> 3u64)] >> (7u64 - (x & 7u64)).to_u8()) & 1u8).to_u64()
+            if lay.fmt is .Rgba8 {
+                let di = x * 4u64
+                dst[di] = (page.color_map[idx] >> 8u16).to_u8()
+                dst[di + 1u64] = (page.color_map[n_ent + idx] >> 8u16).to_u8()
+                dst[di + 2u64] = (page.color_map[2u64 * n_ent + idx] >> 8u16).to_u8()
+                dst[di + 3u64] = 255u8
+            } else {
+                dst[x] = idx.to_u8()
+            }
+            x += 1u64
+        }
+        return .Ok(())
+    }
+
+    let x: u64 = 0u64
+    while x < count {
+        let si = src_off + x * spp * bps_b
+        match lay.fmt {
+            .Gray8 => {
+                let v = src[si] ^ s_xor8
+                if inv_gray { v = 255u8 - v }
+                if lay.alpha_sample is .Some(ai) {
+                    let a = src[si + ai] ^ s_xor8
+                    if unpm { v = cr_unpremul_u8(v, a) }
+                    if write_a { adst[x] = a }
+                }
+                dst[x] = v
+            }
+            .Gray16U => {
+                let v = std.bytes.load_u16_le(src, si) ^ s_xor16
+                if inv_gray { v = 65535u16 - v }
+                if lay.alpha_sample is .Some(ai) {
+                    let a = std.bytes.load_u16_le(src, si + ai * 2u64) ^ s_xor16
+                    if unpm { v = cr_unpremul_u16(v, a) }
+                    if write_a { codec_io.ByteOrder.Little.put_u16(mut adst, x * 2u64, a) }
+                }
+                codec_io.ByteOrder.Little.put_u16(mut dst, x * 2u64, v)
+            }
+            .Gray16F => {
+                let v = sanitize_f16_bits(std.bytes.load_u16_le(src, si), options.float_sanitize, mut nf)?
+                if inv_gray { v = codec_io.f32_to_f16(1.0f32 - codec_io.f16_to_f32(v)) }
+                if lay.alpha_sample is .Some(ai) {
+                    let a = sanitize_f16_bits(std.bytes.load_u16_le(src, si + ai * 2u64), options.float_sanitize, mut nf)?
+                    if unpm { v = codec_io.f32_to_f16(cr_unpremul_f32(codec_io.f16_to_f32(v), codec_io.f16_to_f32(a))) }
+                    if write_a { codec_io.ByteOrder.Little.put_u16(mut adst, x * 2u64, a) }
+                }
+                codec_io.ByteOrder.Little.put_u16(mut dst, x * 2u64, v)
+            }
+            .Gray32F => {
+                let vb = tf_read_f32_sample(src, si, bps, sf, options.float_sanitize, mut nf)?
+                if inv_gray { vb = (1.0f32 - std.f32.from_bits(vb)).to_bits() }
+                if lay.alpha_sample is .Some(ai) {
+                    let ab = tf_read_f32_sample(src, si + ai * bps_b, bps, sf, options.float_sanitize, mut nf)?
+                    if unpm { vb = cr_unpremul_f32(std.f32.from_bits(vb), std.f32.from_bits(ab)).to_bits() }
+                    if write_a { codec_io.ByteOrder.Little.put_u32(mut adst, x * 4u64, ab) }
+                }
+                codec_io.ByteOrder.Little.put_u32(mut dst, x * 4u64, vb)
+            }
+            .Indexed8 => {
+                dst[x] = src[si]
+            }
+            .Rgba8 => {
+                let di = x * 4u64
+                if page.photometric is .Palette {
+                    let idx = src[si].to_u64()
+                    dst[di] = (page.color_map[idx] >> 8u16).to_u8()
+                    dst[di + 1u64] = (page.color_map[256u64 + idx] >> 8u16).to_u8()
+                    dst[di + 2u64] = (page.color_map[512u64 + idx] >> 8u16).to_u8()
+                    dst[di + 3u64] = 255u8
+                } else if page.photometric is .YCbCr {
+                    let rgb = tf_ycbcr_to_rgb(page, src[si], src[si + 1u64], src[si + 2u64])
+                    dst[di] = rgb[0]; dst[di + 1u64] = rgb[1]; dst[di + 2u64] = rgb[2]; dst[di + 3u64] = 255u8
+                } else {
+                    let r = src[si] ^ s_xor8; let g = src[si + 1u64] ^ s_xor8; let b = src[si + 2u64] ^ s_xor8
+                    let a = if lay.alpha_sample is .Some(ai) { src[si + ai] ^ s_xor8 } else { 255u8 }
+                    if unpm { r = cr_unpremul_u8(r, a); g = cr_unpremul_u8(g, a); b = cr_unpremul_u8(b, a) }
+                    dst[di] = r; dst[di + 1u64] = g; dst[di + 2u64] = b; dst[di + 3u64] = a
+                }
+            }
+            .Rgba16U => {
+                let r = std.bytes.load_u16_le(src, si) ^ s_xor16
+                let g = std.bytes.load_u16_le(src, si + 2u64) ^ s_xor16
+                let b = std.bytes.load_u16_le(src, si + 4u64) ^ s_xor16
+                let a = if lay.alpha_sample is .Some(ai) { std.bytes.load_u16_le(src, si + ai * 2u64) ^ s_xor16 } else { 65535u16 }
+                if unpm { r = cr_unpremul_u16(r, a); g = cr_unpremul_u16(g, a); b = cr_unpremul_u16(b, a) }
+                let di = x * 8u64
+                codec_io.ByteOrder.Little.put_u16(mut dst, di, r)
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 2u64, g)
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 4u64, b)
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 6u64, a)
+            }
+            .Rgba16F => {
+                let r = sanitize_f16_bits(std.bytes.load_u16_le(src, si), options.float_sanitize, mut nf)?
+                let g = sanitize_f16_bits(std.bytes.load_u16_le(src, si + 2u64), options.float_sanitize, mut nf)?
+                let b = sanitize_f16_bits(std.bytes.load_u16_le(src, si + 4u64), options.float_sanitize, mut nf)?
+                let a = if lay.alpha_sample is .Some(ai) {
+                    sanitize_f16_bits(std.bytes.load_u16_le(src, si + ai * 2u64), options.float_sanitize, mut nf)?
+                } else { one16 }
+                if unpm {
+                    let af = codec_io.f16_to_f32(a)
+                    r = codec_io.f32_to_f16(cr_unpremul_f32(codec_io.f16_to_f32(r), af))
+                    g = codec_io.f32_to_f16(cr_unpremul_f32(codec_io.f16_to_f32(g), af))
+                    b = codec_io.f32_to_f16(cr_unpremul_f32(codec_io.f16_to_f32(b), af))
+                }
+                let di = x * 8u64
+                codec_io.ByteOrder.Little.put_u16(mut dst, di, r)
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 2u64, g)
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 4u64, b)
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 6u64, a)
+            }
+            .Rgba32F | .Lab32F => {
+                let r = tf_read_f32_sample(src, si, bps, sf, options.float_sanitize, mut nf)?
+                let g = tf_read_f32_sample(src, si + bps_b, bps, sf, options.float_sanitize, mut nf)?
+                let b = tf_read_f32_sample(src, si + 2u64 * bps_b, bps, sf, options.float_sanitize, mut nf)?
+                let a = if lay.alpha_sample is .Some(ai) {
+                    tf_read_f32_sample(src, si + ai * bps_b, bps, sf, options.float_sanitize, mut nf)?
+                } else { one32 }
+                if unpm && lay.fmt is .Rgba32F {
+                    let af = std.f32.from_bits(a)
+                    r = cr_unpremul_f32(std.f32.from_bits(r), af).to_bits()
+                    g = cr_unpremul_f32(std.f32.from_bits(g), af).to_bits()
+                    b = cr_unpremul_f32(std.f32.from_bits(b), af).to_bits()
+                }
+                let di = x * 16u64
+                codec_io.ByteOrder.Little.put_u32(mut dst, di, r)
+                codec_io.ByteOrder.Little.put_u32(mut dst, di + 4u64, g)
+                codec_io.ByteOrder.Little.put_u32(mut dst, di + 8u64, b)
+                codec_io.ByteOrder.Little.put_u32(mut dst, di + 12u64, a)
+            }
+            .Cmyk8 => {
+                // TIFF CMYK is NOT inverted: 0 = 0% ink, 255 = 100% ink.
+                let di = x * 4u64
+                let c = src[si]; let m = src[si + 1u64]; let yv = src[si + 2u64]; let k = src[si + 3u64]
+                if lay.alpha_sample is .Some(ai) {
+                    let a = src[si + ai]
+                    if unpm { c = cr_unpremul_u8(c, a); m = cr_unpremul_u8(m, a); yv = cr_unpremul_u8(yv, a); k = cr_unpremul_u8(k, a) }
+                    if write_a { adst[x] = a }
+                }
+                dst[di] = c; dst[di + 1u64] = m; dst[di + 2u64] = yv; dst[di + 3u64] = k
+            }
+            .Cmyk16U => {
+                let c = std.bytes.load_u16_le(src, si)
+                let m = std.bytes.load_u16_le(src, si + 2u64)
+                let yv = std.bytes.load_u16_le(src, si + 4u64)
+                let k = std.bytes.load_u16_le(src, si + 6u64)
+                if lay.alpha_sample is .Some(ai) {
+                    let a = std.bytes.load_u16_le(src, si + ai * 2u64)
+                    if unpm { c = cr_unpremul_u16(c, a); m = cr_unpremul_u16(m, a); yv = cr_unpremul_u16(yv, a); k = cr_unpremul_u16(k, a) }
+                    if write_a { codec_io.ByteOrder.Little.put_u16(mut adst, x * 2u64, a) }
+                }
+                let di = x * 8u64
+                codec_io.ByteOrder.Little.put_u16(mut dst, di, c)
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 2u64, m)
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 4u64, yv)
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 6u64, k)
+            }
+            .Lab8 => {
+                // CIELab (8): signed a*,b* -> XOR 0x80 to offset-binary; ICCLab (9): already unsigned.
+                let ab_xor: u8 = if is_cielab { 0x80u8 } else { 0u8 }
+                let di = x * 4u64
+                dst[di] = src[si]
+                dst[di + 1u64] = src[si + 1u64] ^ ab_xor
+                dst[di + 2u64] = src[si + 2u64] ^ ab_xor
+                dst[di + 3u64] = if lay.alpha_sample is .Some(ai) { src[si + ai] } else { 255u8 }
+            }
+            .Lab16U => {
+                let ab_xor: u16 = if is_cielab { 0x8000u16 } else { 0u16 }
+                let di = x * 8u64
+                codec_io.ByteOrder.Little.put_u16(mut dst, di, std.bytes.load_u16_le(src, si))
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 2u64, std.bytes.load_u16_le(src, si + 2u64) ^ ab_xor)
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 4u64, std.bytes.load_u16_le(src, si + 4u64) ^ ab_xor)
+                let a = if lay.alpha_sample is .Some(ai) { std.bytes.load_u16_le(src, si + ai * 2u64) } else { 65535u16 }
+                codec_io.ByteOrder.Little.put_u16(mut dst, di + 6u64, a)
+            }
+            _ => return .Err(Error.unsupported("tiff.bad_fmt", "unsupported TIFF target PixelFormat"))
+        }
+        x += 1u64
+    }
+    .Ok(())
+}
+
+/// Streams one TIFF/BigTIFF page into 256x256 `BDT2` tiles via `TileSink` in
+/// bounded-RAM 256-row bands.
+pub fn decode_tiff_page_tiles(
+    file_id: u32,
+    tdoc: TiffDocument,
+    page_idx: u64,
+    surface_tag: u32,
+    alpha_surface_tag: u32,
+    options: TiffReadOptions,
+) -> Result<(TiffSurfaceLayout, DecodeStats), Error> needs { worker_proto.ByteStore, codec_psd.TileSink } {
+    if page_idx >= tdoc.pages.len() {
+        return .Err(Error.malformed("tiff.bad_page", "TIFF page index out of range"))
+    }
+    let page = tdoc.pages[page_idx]
+    let lay = page.surface_layout(options)?
+    let w = page.width.to_u64(); let h = page.height.to_u64()
+    let spp = page.samples_per_pixel.to_u64()
+    let _ = cr_check_dims(w, h, options.limits, false, "tiff.dims")?
+    let jtbl = tf_load_jpeg_tables(file_id, tdoc, page, options.limits)?
+
+    let band_cap = cr_min_u64(options.band_ram_bytes, options.limits.max_band_ram_bytes)
+    let band = cr_band_new(
+        surface_tag, page.width, lay.fmt, lay.alpha_mode, options.bdt_codec,
+        options.emit_default_solid_tiles, options.decode_limits.max_tile_refs, band_cap,
+    )?
+    let aband: Option<CrTileBand> = if alpha_surface_tag != 0u32 && lay.alpha_fmt is .Some(af) {
+        .Some(cr_band_new(
+            alpha_surface_tag, page.width, af, .Opaque, options.bdt_codec,
+            options.emit_default_solid_tiles, options.decode_limits.max_tile_refs, band_cap,
+        )?)
+    } else { .None }
+
+    let row_w = if page.is_tiled { cr_min_u64(w, page.tile_width.to_u64()) } else { w }
+    let row_buf = if lay.fmt is .Bitmap1 { [] } else { Vec.zeroed_u8(cr_fmt_row_bytes(lay.fmt, row_w)?) }
+    let a_buf = if aband is .Some(_) && lay.alpha_fmt is .Some(af) { Vec.zeroed_u8(cr_fmt_row_bytes(af, row_w)?) } else { [] }
+    let stats = DecodeStats {}
+    let tiles_y = cr_ceil_div_u64(h, TILE_SIZE_U64)
+    let inv_bm = !(page.photometric is .WhiteIsZero)
+
+    if page.is_tiled {
+        let tw = page.tile_width.to_u64(); let tl = page.tile_length.to_u64()
+        let ntx = cr_ceil_div_u64(w, tw); let nty = cr_ceil_div_u64(h, tl)
+        let upp = ntx * nty
+        let trb = tf_row_bytes(tw, spp, page.bits_per_sample)?
+        let ty_b: u64 = 0u64
+        while ty_b < tiles_y {
+            let by0 = ty_b * TILE_SIZE_U64
+            let by1 = cr_min_u64(by0 + TILE_SIZE_U64, h)
+            cr_band_begin(mut band, ty_b)
+            cr_opt_band_begin(mut aband, ty_b)
+            let tty0 = by0 / tl
+            let tty1 = (by1 - 1u64) / tl
+            let tty = tty0
+            while tty <= tty1 {
+                let y0 = tty * tl
+                let oy0 = cr_max_u64(by0, y0)
+                let oy1 = cr_min_u64(by1, cr_min_u64(y0 + tl, h))
+                let ttx: u64 = 0u64
+                while ttx < ntx {
+                    let x0 = ttx * tw
+                    let cw = cr_min_u64(tw, w - x0)
+                    let tile = tf_decode_chunk_chunky(file_id, tdoc, page, tty * ntx + ttx, upp, tw, tl, jtbl.view_of(), options.limits)?
+                    let y = oy0
+                    while y < oy1 {
+                        let sr = (y - y0) * trb
+                        if lay.fmt is .Bitmap1 {
+                            cr_band_write_bits_span(mut band, x0, y - by0, tile.view_of(), sr * 8u64, cw, inv_bm)?
+                        } else {
+                            tf_convert_row(tile.view_of(), sr, cw, page, lay, options, mut row_buf, mut a_buf, mut stats.non_finite_count)?
+                            cr_band_write_span(mut band, x0, y - by0, row_buf.view_of(), cw)?
+                            cr_opt_band_write(mut aband, x0, y - by0, a_buf.view_of(), cw)?
+                        }
+                        y += 1u64
+                    }
+                    ttx += 1u64
+                }
+                tty += 1u64
+            }
+            cr_band_flush(mut band, mut stats)?
+            cr_opt_band_flush(mut aband, mut stats)?
+            ty_b += 1u64
+        }
+    } else {
+        let rps = page.rows_per_strip.to_u64()
+        let nstrips = cr_ceil_div_u64(h, rps)
+        let srb = tf_row_bytes(w, spp, page.bits_per_sample)?
+        let cached_si: Option<u64> = .None
+        let cached_buf: Vec<u8> = []
+        let ty_b: u64 = 0u64
+        while ty_b < tiles_y {
+            let by0 = ty_b * TILE_SIZE_U64
+            let by1 = cr_min_u64(by0 + TILE_SIZE_U64, h)
+            cr_band_begin(mut band, ty_b)
+            cr_opt_band_begin(mut aband, ty_b)
+            let si0 = by0 / rps
+            let si1 = (by1 - 1u64) / rps
+            let si = si0
+            while si <= si1 {
+                let sy0 = si * rps
+                let sh = cr_min_u64(rps, h - sy0)
+                if cached_si != .Some(si) {
+                    cached_buf = tf_decode_chunk_chunky(file_id, tdoc, page, si, nstrips, w, sh, jtbl.view_of(), options.limits)?
+                    cached_si = .Some(si)
+                }
+                let oy0 = cr_max_u64(by0, sy0)
+                let oy1 = cr_min_u64(by1, sy0 + sh)
+                let y = oy0
+                while y < oy1 {
+                    let sr = (y - sy0) * srb
+                    if lay.fmt is .Bitmap1 {
+                        cr_band_write_bits_span(mut band, 0u64, y - by0, cached_buf.view_of(), sr * 8u64, w, inv_bm)?
+                    } else {
+                        tf_convert_row(cached_buf.view_of(), sr, w, page, lay, options, mut row_buf, mut a_buf, mut stats.non_finite_count)?
+                        cr_band_write_span(mut band, 0u64, y - by0, row_buf.view_of(), w)?
+                        cr_opt_band_write(mut aband, 0u64, y - by0, a_buf.view_of(), w)?
+                    }
+                    y += 1u64
+                }
+                si += 1u64
+            }
+            cr_band_flush(mut band, mut stats)?
+            cr_opt_band_flush(mut aband, mut stats)?
+            ty_b += 1u64
+        }
+    }
+    .Ok((lay, stats))
+}
+
+// ---------------------------------------------------------------------------
+// Embedded `0x8649` (34377) image resources & `0x935C` (37724) layers (B-C6!)
+// ---------------------------------------------------------------------------
+
+/// Reads TIFF tag `0x8649` (`34377`) image resources (always big-endian) via
+/// `codec_psd.read_image_resources_span`.
+pub fn read_tiff_image_resources(
+    file_id: u32,
+    page: TiffPage,
+    psd_options: codec_psd.PsdReadOptions,
+    mut budget: codec_psd.ForeignBudget,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<Option<codec_psd.PsdResourcesSummary>, Error> needs { worker_proto.ByteStore, codec_psd.BlobSink } {
+    let .Some(sp) = page.image_resources_span else { return .Ok(.None) }
+    if sp.len == 0u64 { return .Ok(.None) }
+    match codec_psd.read_image_resources_span(file_id, sp.offset, sp.len, .Big, psd_options, mut budget, mut issues) {
+        .Ok(s) => .Ok(.Some(move s))
+        .Err(e) => .Err(Error.from_psd(e))
+    }
+}
+
+priv fn tf_photometric_to_psd_mode(p: TiffPhotometric) -> Result<codec_psd.PsdColorMode, Error> {
+    match p {
+        .WhiteIsZero | .BlackIsZero => .Ok(.Grayscale)
+        .Rgb => .Ok(.Rgb)
+        .Palette => .Ok(.Indexed)
+        .Separated => .Ok(.Cmyk)
+        .CieLab | .IccLab => .Ok(.Lab)
+        _ => .Err(Error.unsupported("tiff.37724_mode", "unsupported TIFF photometric for embedded 37724 layers"))
+    }
+}
+
+/// Parses TIFF tag `0x935C` (`37724`) layered document blocks (v1 `Block\0` or
+/// v2 `V0002\0`, 36-byte header) via `codec_psd.read_embedded_layer_blocks`.
+/// Uses per-block `8BIM`/`8B64` vs `MIB8`/`46B8` byte-order detection and keeps
+/// channel pixel samples big-endian (B-C6).
+pub fn read_tiff_layers(
+    file_id: u32,
+    tdoc: TiffDocument,
+    page_idx: u64,
+    psd_options: codec_psd.PsdReadOptions,
+) -> Result<Option<codec_psd.PsdDocument>, Error> needs { worker_proto.ByteStore, codec_psd.BlobSink } {
+    if page_idx >= tdoc.pages.len() {
+        return .Err(Error.malformed("tiff.bad_page", "TIFF page index out of range"))
+    }
+    let page = tdoc.pages[page_idx]
+    let .Some(sp) = page.image_source_data_span else { return .Ok(.None) }
+    if sp.len < TIFF_37724_HEADER_LEN {
+        return .Err(Error.truncated("tiff.37724_hdr", "TIFF tag 37724 shorter than 36-byte header"))
+    }
+    let _ = cr_check_range(sp.offset, sp.len, tdoc.file_bytes, "tiff.truncated", "TIFF tag 37724 exceeds file")?
+    let hdr36: [u8; 36] = [0u8; 36]
+    cr_read_exact(file_id, sp.offset, mut hdr36, "reading TIFF 37724 header")?
+    let version: codec_psd.PsdVersion = if cr_slice_eq_str_nul(hdr36, 0u64, TF_37724_V1) {
+        .V1
+    } else if cr_slice_eq_str_nul(hdr36, 0u64, TF_37724_V2) {
+        .V2
+    } else {
+        return .Err(Error.bad_sig("tiff.37724_magic", "unrecognized TIFF tag 37724 36-byte header"))
+    }
+    if page.bits_per_sample != 8u16 && page.bits_per_sample != 16u16 && page.bits_per_sample != 32u16 {
+        return .Err(Error.unsupported("tiff.37724_depth", "TIFF 37724 layers require 8, 16, or 32 bits/sample"))
+    }
+    let mode = tf_photometric_to_psd_mode(page.photometric)?
+    let ph = codec_psd.PsdHeader {
+        version,
+        channels: page.samples_per_pixel,
+        height: page.height,
+        width: page.width,
+        depth: page.bits_per_sample,
+        color_mode: mode,
+    }
+    let body_off = sp.offset + TIFF_37724_HEADER_LEN
+    let body_len = sp.len - TIFF_37724_HEADER_LEN
+    match codec_psd.read_embedded_layer_blocks(file_id, body_off, body_len, ph, tdoc.order, psd_options) {
+        .Ok(d) => .Ok(.Some(move d))
+        .Err(e) => .Err(Error.from_psd(e))
+    }
+}
+
+/// Decodes every layer in a `PsdDocument` returned by `read_tiff_layers` into
+/// `BDT2` tiles via `codec_psd.decode_psd_layer`.
+pub fn decode_tiff_layers(
+    file_id: u32,
+    mut layer_doc: codec_psd.PsdDocument,
+    psd_options: codec_psd.PsdReadOptions,
+) -> Result<Vec<codec_psd.PsdDecodeStats>, Error> needs { worker_proto.ByteStore, codec_psd.TileSink } {
+    let out: Vec<codec_psd.PsdDecodeStats> = Vec.with_capacity(layer_doc.layers.len())
+    let i: u64 = 0u64
+    while i < layer_doc.layers.len() {
+        let st = match codec_psd.decode_psd_layer(file_id, mut layer_doc, i, psd_options) {
+            .Ok(s) => s
+            .Err(e) => return .Err(Error.from_psd(e))
+        }
+        out.push(st)
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// TIFF 6.0 / BigTIFF writer (sorted IFD builder, raw, TileSource, layered)
+// ---------------------------------------------------------------------------
+
+priv struct TfTag {
+    tag: u16
+    ftype: u16
+    count: u64
+    data: Vec<u8> = []
+    /// Optional pre-written file offset (for streamed 34377 / 37724 tags).
+    pre_off: Option<u64> = .None
+    pre_len: u64 = 0u64
+}
+
+priv fn tf_sw_write(mut sw: codec_psd.StoreWriter, src: [u8]) -> Result<(), Error> needs { worker_proto.ByteStore } {
+    match sw.write_bytes(src) { .Ok(()) => .Ok(()), .Err(e) => .Err(Error.from_psd(e)) }
+}
+
+priv fn tf_sw_align(mut sw: codec_psd.StoreWriter, align: u64) -> Result<(), Error> needs { worker_proto.ByteStore } {
+    match sw.pad_from(0u64, align) { .Ok(_) => .Ok(()), .Err(e) => .Err(Error.from_psd(e)) }
+}
+
+priv fn tf_tag_u16(tag: u16, v: u16, order: codec_io.ByteOrder) -> TfTag {
+    let d: Vec<u8> = Vec.with_capacity_u8(2u64)
+    order.push_u16(mut d, v)
+    TfTag { tag, ftype: TF_TY_SHORT, count: 1u64, data: move d }
+}
+
+priv fn tf_tag_u16_rep(tag: u16, v: u16, n: u64, order: codec_io.ByteOrder) -> TfTag {
+    let d: Vec<u8> = Vec.with_capacity_u8(n * 2u64)
+    let i: u64 = 0u64
+    while i < n { order.push_u16(mut d, v); i += 1u64 }
+    TfTag { tag, ftype: TF_TY_SHORT, count: n, data: move d }
+}
+
+priv fn tf_tag_u16_slice(tag: u16, vals: [u16], order: codec_io.ByteOrder) -> TfTag {
+    let d: Vec<u8> = Vec.with_capacity_u8(vals.len() * 2u64)
+    let i: u64 = 0u64
+    while i < vals.len() { order.push_u16(mut d, vals[i]); i += 1u64 }
+    TfTag { tag, ftype: TF_TY_SHORT, count: vals.len(), data: move d }
+}
+
+priv fn tf_tag_u32(tag: u16, v: u32, order: codec_io.ByteOrder) -> TfTag {
+    let d: Vec<u8> = Vec.with_capacity_u8(4u64)
+    order.push_u32(mut d, v)
+    TfTag { tag, ftype: TF_TY_LONG, count: 1u64, data: move d }
+}
+
+priv fn tf_tag_u64_arr(tag: u16, vals: [u64], big: bool, order: codec_io.ByteOrder) -> Result<TfTag, Error> {
+    if big {
+        let d: Vec<u8> = Vec.with_capacity_u8(vals.len() * 8u64)
+        let i: u64 = 0u64
+        while i < vals.len() { order.push_u64(mut d, vals[i]); i += 1u64 }
+        .Ok(TfTag { tag, ftype: TF_TY_LONG8, count: vals.len(), data: move d })
+    } else {
+        let d: Vec<u8> = Vec.with_capacity_u8(vals.len() * 4u64)
+        let i: u64 = 0u64
+        while i < vals.len() {
+            if vals[i] > TF_CLASSIC_MAX_U32 {
+                return .Err(Error.limit("tiff.classic_overflow", "TIFF offset/count exceeds 4 GiB; enable bigtiff"))
+            }
+            order.push_u32(mut d, vals[i].to_u32())
+            i += 1u64
+        }
+        .Ok(TfTag { tag, ftype: TF_TY_LONG, count: vals.len(), data: move d })
+    }
+}
+
+priv fn tf_tag_rat(tag: u16, r: tiff_ifd.Rational, order: codec_io.ByteOrder) -> TfTag {
+    let d: Vec<u8> = Vec.with_capacity_u8(8u64)
+    order.push_u32(mut d, r.num); order.push_u32(mut d, r.den)
+    TfTag { tag, ftype: TF_TY_RATIONAL, count: 1u64, data: move d }
+}
+
+priv fn tf_write_header(
+    mut sw: codec_psd.StoreWriter,
+    order: codec_io.ByteOrder,
+    big: bool,
+) -> Result<u64, Error> needs { worker_proto.ByteStore } {
+    let h: Vec<u8> = Vec.with_capacity_u8(16u64)
+    if order is .Little { h.push_byte('I'); h.push_byte('I') } else { h.push_byte('M'); h.push_byte('M') }
+    if big {
+        order.push_u16(mut h, 43u16)
+        order.push_u16(mut h, 8u16)
+        order.push_u16(mut h, 0u16)
+        order.push_u64(mut h, 0u64) // placeholder IFD0 at offset 8
+        tf_sw_write(mut sw, h.view_of())?
+        .Ok(8u64)
+    } else {
+        order.push_u16(mut h, 42u16)
+        order.push_u32(mut h, 0u32) // placeholder IFD0 at offset 4
+        tf_sw_write(mut sw, h.view_of())?
+        .Ok(4u64)
+    }
+}
+
+priv fn tf_patch_off(
+    mut sw: codec_psd.StoreWriter,
+    at: u64,
+    val: u64,
+    big: bool,
+    order: codec_io.ByteOrder,
+) -> Result<(), Error> needs { worker_proto.ByteStore } {
+    if big {
+        match sw.patch_u64_ord(at, order, val) { .Ok(()) => .Ok(()), .Err(e) => .Err(Error.from_psd(e)) }
+    } else {
+        if val > TF_CLASSIC_MAX_U32 {
+            return .Err(Error.limit("tiff.classic_overflow", "TIFF offset exceeds 4 GiB; enable bigtiff"))
+        }
+        match sw.patch_u32_ord(at, order, val.to_u32()) { .Ok(()) => .Ok(()), .Err(e) => .Err(Error.from_psd(e)) }
+    }
+}
+
+/// Writes out-of-line tag values and a strictly ascending-sorted IFD.
+/// Returns `(ifd_offset, next_ifd_ptr_offset)`.
+priv fn tf_write_ifd(
+    mut sw: codec_psd.StoreWriter,
+    tags: [TfTag],
+    big: bool,
+    order: codec_io.ByteOrder,
+) -> Result<(u64, u64), Error> needs { worker_proto.ByteStore } {
+    let n = tags.len()
+    if !big && n > 65_535u64 {
+        return .Err(Error.limit("tiff.too_many_entries", "classic TIFF IFD exceeds 65535 entries"))
+    }
+    let ord: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { ord.push(i); i += 1u64 }
+    let a: u64 = 1u64
+    while a < n {
+        let key = ord[a]
+        let kt = tags[key].tag
+        let b = a
+        while b > 0u64 && tags[ord[b - 1u64]].tag > kt {
+            ord[b] = ord[b - 1u64]
+            b -= 1u64
+        }
+        ord[b] = key
+        a += 1u64
+    }
+    let inline_cap: u64 = if big { 8u64 } else { 4u64 }
+    let val_offs = cr_zero_u64(n)
+    i = 0u64
+    while i < n {
+        let t = tags[ord[i]]
+        if t.pre_off is .Some(po) {
+            val_offs[i] = po
+        } else if t.data.len() > inline_cap {
+            tf_sw_align(mut sw, 2u64)?
+            val_offs[i] = sw.pos
+            tf_sw_write(mut sw, t.data.view_of())?
+        }
+        i += 1u64
+    }
+    tf_sw_align(mut sw, 2u64)?
+    let ifd_off = sw.pos
+    let buf: Vec<u8> = Vec.with_capacity_u8(16u64 + n * (if big { 20u64 } else { 12u64 }))
+    if big { order.push_u64(mut buf, n) } else { order.push_u16(mut buf, n.to_u16()) }
+    i = 0u64
+    while i < n {
+        let t = tags[ord[i]]
+        order.push_u16(mut buf, t.tag)
+        order.push_u16(mut buf, t.ftype)
+        if big {
+            order.push_u64(mut buf, t.count)
+        } else {
+            if t.count > TF_CLASSIC_MAX_U32 {
+                return .Err(Error.limit("tiff.classic_overflow", "TIFF tag count exceeds u32"))
+            }
+            order.push_u32(mut buf, t.count.to_u32())
+        }
+        let blen = if t.pre_off is .Some(_) { t.pre_len } else { t.data.len() }
+        if t.pre_off is .None && blen <= inline_cap {
+            buf.push_bytes(t.data.view_of())
+            let pad = inline_cap - blen
+            let k: u64 = 0u64
+            while k < pad { buf.push_byte(0u8); k += 1u64 }
+        } else {
+            let vo = val_offs[i]
+            if big {
+                order.push_u64(mut buf, vo)
+            } else {
+                if vo > TF_CLASSIC_MAX_U32 {
+                    return .Err(Error.limit("tiff.classic_overflow", "TIFF value offset exceeds 4 GiB; enable bigtiff"))
+                }
+                order.push_u32(mut buf, vo.to_u32())
+            }
+        }
+        i += 1u64
+    }
+    let next_ptr_off = ifd_off + buf.len()
+    if big { order.push_u64(mut buf, 0u64) } else { order.push_u32(mut buf, 0u32) }
+    tf_sw_write(mut sw, buf.view_of())?
+    .Ok((ifd_off, next_ptr_off))
+}
+
+priv fn tf_encode_unit(
+    move raw_le: Vec<u8>,
+    chunk_w: u64,
+    chunk_h: u64,
+    unit_spp: u64,
+    bps: u16,
+    options: TiffWriteOptions,
+) -> Result<Vec<u8>, Error> {
+    if options.byte_order is .Big && bps >= 16u16 {
+        tf_swap_endian_inplace(mut raw_le, bps)
+    }
+    tf_apply_predict(mut raw_le, chunk_w, chunk_h, unit_spp, bps, options.predictor, options.byte_order)?
+    match options.compression {
+        .None => .Ok(move raw_le)
+        .Lzw => match codec_io.lzw_encode(raw_le.view_of(), 1u8) {
+            .Ok(v) => .Ok(move v)
+            .Err(e) => .Err(Error.from_lzw(e, "tiff.lzw_encode"))
+        }
+        .Deflate | .DeflateLegacy => cr_zlib_encode(raw_le.view_of(), options.zlib_level, "tiff.deflate_encode")
+        .PackBits => {
+            let rb = tf_row_bytes(chunk_w, unit_spp, bps)?
+            let out: Vec<u8> = Vec.with_capacity_u8(codec_io.capped_reserve(raw_le.len() + chunk_h * 2u64, 1u64))
+            let y: u64 = 0u64
+            while y < chunk_h {
+                let _ = codec_io.packbits_encode_into(raw_le.view_range(y * rb, (y + 1u64) * rb), mut out)
+                y += 1u64
+            }
+            .Ok(move out)
+        }
+        _ => .Err(Error.unsupported("tiff.compression_unsupported", "TIFF writer supports None, LZW, Deflate, and PackBits"))
+    }
+}
+
+priv fn tf_build_common_tags(
+    w: u32,
+    h: u32,
+    bps: u16,
+    spp: u16,
+    sf: TiffSampleFormat,
+    pm: TiffPhotometric,
+    extra_samples: [TiffExtraSample],
+    ink_set: u16,
+    color_map: [u16],
+    orientation: u16,
+    x_res: Option<tiff_ifd.Rational>,
+    y_res: Option<tiff_ifd.Rational>,
+    res_unit: u16,
+    icc: [u8],
+    xmp: [u8],
+    iptc: [u8],
+    is_tiled: bool,
+    tw: u32,
+    tl: u32,
+    rps: u32,
+    offs: [u64],
+    bcs: [u64],
+    big: bool,
+    options: TiffWriteOptions,
+    res_span: Option<ByteSpan>,
+    layer_span: Option<ByteSpan>,
+) -> Result<Vec<TfTag>, Error> {
+    let ord = options.byte_order
+    let tags: Vec<TfTag> = []
+    tags.push(tf_tag_u32(tiff_ifd.TAG_IMAGE_WIDTH, w, ord))
+    tags.push(tf_tag_u32(tiff_ifd.TAG_IMAGE_LENGTH, h, ord))
+    tags.push(tf_tag_u16_rep(tiff_ifd.TAG_BITS_PER_SAMPLE, bps, spp.to_u64(), ord))
+    tags.push(tf_tag_u16(tiff_ifd.TAG_COMPRESSION, options.compression.to_u16(), ord))
+    tags.push(tf_tag_u16(tiff_ifd.TAG_PHOTOMETRIC, pm.to_u16(), ord))
+    if orientation >= 1u16 && orientation <= 8u16 && orientation != 1u16 {
+        tags.push(tf_tag_u16(tiff_ifd.TAG_ORIENTATION, orientation, ord))
+    }
+    tags.push(tf_tag_u16(tiff_ifd.TAG_SAMPLES_PER_PIXEL, spp, ord))
+    if is_tiled {
+        tags.push(tf_tag_u32(tiff_ifd.TAG_TILE_WIDTH, tw, ord))
+        tags.push(tf_tag_u32(tiff_ifd.TAG_TILE_LENGTH, tl, ord))
+        tags.push(tf_tag_u64_arr(tiff_ifd.TAG_TILE_OFFSETS, offs, big, ord)?)
+        tags.push(tf_tag_u64_arr(tiff_ifd.TAG_TILE_BYTE_COUNTS, bcs, big, ord)?)
+    } else {
+        tags.push(tf_tag_u64_arr(tiff_ifd.TAG_STRIP_OFFSETS, offs, big, ord)?)
+        tags.push(tf_tag_u32(tiff_ifd.TAG_ROWS_PER_STRIP, rps, ord))
+        tags.push(tf_tag_u64_arr(tiff_ifd.TAG_STRIP_BYTE_COUNTS, bcs, big, ord)?)
+    }
+    if x_res is .Some(xr) { tags.push(tf_tag_rat(TIFF_TAG_X_RESOLUTION, xr, ord)) }
+    if y_res is .Some(yr) { tags.push(tf_tag_rat(TIFF_TAG_Y_RESOLUTION, yr, ord)) }
+    if x_res is .Some(_) || y_res is .Some(_) {
+        tags.push(tf_tag_u16(TIFF_TAG_RESOLUTION_UNIT, res_unit, ord))
+    }
+    let pc_val: u16 = if options.planar_config is .Planar && spp > 1u16 { 2u16 } else { 1u16 }
+    tags.push(tf_tag_u16(tiff_ifd.TAG_PLANAR_CONFIG, pc_val, ord))
+    let sw_b: Vec<u8> = []
+    cr_push_str(mut sw_b, "Bleed"); sw_b.push_byte(0u8)
+    tags.push(TfTag { tag: tiff_ifd.TAG_SOFTWARE, ftype: TF_TY_ASCII, count: sw_b.len(), data: move sw_b })
+    if !(options.predictor is .None) {
+        tags.push(tf_tag_u16(tiff_ifd.TAG_PREDICTOR, options.predictor.to_u16(), ord))
+    }
+    if pm is .Palette && !color_map.is_empty() {
+        tags.push(tf_tag_u16_slice(TIFF_TAG_COLOR_MAP, color_map, ord))
+    }
+    if pm is .Separated {
+        tags.push(tf_tag_u16(TIFF_TAG_INK_SET, ink_set, ord))
+    }
+    if !extra_samples.is_empty() {
+        let ev: Vec<u16> = Vec.with_capacity(extra_samples.len())
+        let i: u64 = 0u64
+        while i < extra_samples.len() { ev.push(extra_samples[i].to_u16()); i += 1u64 }
+        tags.push(tf_tag_u16_slice(tiff_ifd.TAG_EXTRA_SAMPLES, ev.view_of(), ord))
+    }
+    if !(sf is .Uint) {
+        tags.push(tf_tag_u16_rep(tiff_ifd.TAG_SAMPLE_FORMAT, sf.to_u16(), spp.to_u64(), ord))
+    }
+    if !xmp.is_empty() {
+        tags.push(TfTag { tag: tiff_ifd.TAG_XMP, ftype: TF_TY_BYTE, count: xmp.len(), data: cr_copy_slice(xmp) })
+    }
+    if !iptc.is_empty() {
+        tags.push(TfTag { tag: TIFF_TAG_IPTC, ftype: TF_TY_UNDEFINED, count: iptc.len(), data: cr_copy_slice(iptc) })
+    }
+    if res_span is .Some(rs) && rs.len > 0u64 {
+        tags.push(TfTag { tag: TIFF_TAG_IMAGE_RESOURCES, ftype: TF_TY_BYTE, count: rs.len, pre_off: .Some(rs.offset), pre_len: rs.len })
+    }
+    if !icc.is_empty() {
+        let eff_icc: Vec<u8> = if sf is .Float && !options.allow_nonlinear_float_icc {
+            match tiff_linearize_float_icc(icc) {
+                .Some(rep) => move rep,
+                .None => cr_copy_slice(icc),
+            }
+        } else {
+            cr_copy_slice(icc)
+        }
+        if !eff_icc.is_empty() {
+            let elen = eff_icc.len()
+            tags.push(TfTag { tag: tiff_ifd.TAG_ICC_PROFILE, ftype: TF_TY_UNDEFINED, count: elen, data: move eff_icc })
+        }
+    }
+    if layer_span is .Some(ls) && ls.len > 0u64 {
+        tags.push(TfTag { tag: tiff_ifd.TAG_IMAGE_SOURCE_DATA, ftype: TF_TY_UNDEFINED, count: ls.len, pre_off: .Some(ls.offset), pre_len: ls.len })
+    }
+    .Ok(move tags)
+}
+
+priv fn tf_extract_raw_rect(
+    src: [u8],
+    img_w: u64,
+    img_h: u64,
+    spp: u64,
+    bps: u16,
+    x0: u64,
+    y0: u64,
+    cw: u64,
+    ch: u64,
+    plane: Option<u64>,
+) -> Result<Vec<u8>, Error> {
+    let unit_spp = if plane is .Some(_) { 1u64 } else { spp }
+    let drb = tf_row_bytes(cw, unit_spp, bps)?
+    let srb = tf_row_bytes(img_w, spp, bps)?
+    let out = Vec.zeroed_u8(cr_mul(drb, ch, "TIFF rect overflow")?)
+    let vw = if x0 < img_w { cr_min_u64(cw, img_w - x0) } else { 0u64 }
+    let vh = if y0 < img_h { cr_min_u64(ch, img_h - y0) } else { 0u64 }
+    if bps == 1u16 {
+        let r: u64 = 0u64
+        while r < vh {
+            let c: u64 = 0u64
+            while c < vw {
+                let sx = x0 + c
+                let bit = (src[(y0 + r) * srb + (sx >> 3u64)] >> (7u64 - (sx & 7u64)).to_u8()) & 1u8
+                if bit != 0u8 {
+                    let di = r * drb + (c >> 3u64)
+                    out[di] = out[di] | (1u8 << (7u64 - (c & 7u64)).to_u8())
+                }
+                c += 1u64
+            }
+            r += 1u64
+        }
+        return .Ok(move out)
+    }
+    let bps_b = (bps / 8u16).to_u64()
+    let r: u64 = 0u64
+    while r < vh {
+        if plane is .Some(pl) {
+            let c: u64 = 0u64
+            while c < vw {
+                let si = (y0 + r) * srb + ((x0 + c) * spp + pl) * bps_b
+                let di = r * drb + c * bps_b
+                let k: u64 = 0u64
+                while k < bps_b { out[di + k] = src[si + k]; k += 1u64 }
+                c += 1u64
+            }
+        } else {
+            let bpp = spp * bps_b
+            out.copy_from_slice(r * drb, src, (y0 + r) * srb + x0 * bpp, vw * bpp)
+        }
+        r += 1u64
+    }
+    .Ok(move out)
+}
+
+/// Writes a single- or multi-page TIFF 6.0 or BigTIFF from raw chunky native-LE
+/// `TiffRawImage` pages. Returns total bytes written.
+pub fn write_tiff_raw(
+    file_id: u32,
+    pages: [TiffRawImage],
+    options: TiffWriteOptions = TiffWriteOptions {},
+) -> Result<u64, Error> needs { worker_proto.ByteStore } {
+    cr_check_writable(file_id)?
+    if pages.is_empty() {
+        return .Err(Error.malformed("tiff.no_pages", "cannot write TIFF with zero pages"))
+    }
+    let est: u64 = 1024u64
+    let pi: u64 = 0u64
+    while pi < pages.len() {
+        let p = pages[pi]
+        if p.width == 0u32 || p.height == 0u32 || p.samples_per_pixel == 0u16 {
+            return .Err(Error.malformed("tiff.bad_dims", "TIFF page dimensions/spp must be non-zero"))
+        }
+        if p.bits_per_sample != 1u16 && p.bits_per_sample != 8u16 && p.bits_per_sample != 16u16
+            && p.bits_per_sample != 32u16 && p.bits_per_sample != 64u16 {
+            return .Err(Error.unsupported("tiff.bad_bps", "unsupported TIFF BitsPerSample"))
+        }
+        if p.bits_per_sample == 1u16 && p.samples_per_pixel != 1u16 {
+            return .Err(Error.unsupported("tiff.1bit_spp", "1-bit TIFF requires SamplesPerPixel == 1"))
+        }
+        check_icc_embed(p.icc.view_of(), options.icc_policy, options.max_icc_bytes)?
+        let rb = tf_row_bytes(p.width.to_u64(), p.samples_per_pixel.to_u64(), p.bits_per_sample)?
+        let need = cr_mul(rb, p.height.to_u64(), "TIFF page size overflow")?
+        if p.data.len() < need {
+            return .Err(Error.truncated("tiff.input_short", "TiffRawImage data shorter than expected"))
+        }
+        est = std.u64.saturating_add(est, need + p.icc.len() + p.xmp.len())
+        pi += 1u64
+    }
+    let big = options.bigtiff || (options.auto_bigtiff && est > TF_AUTO_BIGTIFF_BYTES)
+    let sw = codec_psd.StoreWriter.new(file_id, options.max_file_bytes)
+    let prev_ptr = tf_write_header(mut sw, options.byte_order, big)?
+
+    pi = 0u64
+    while pi < pages.len() {
+        let p = pages[pi]
+        let w = p.width.to_u64(); let h = p.height.to_u64()
+        let spp = p.samples_per_pixel.to_u64()
+        let is_planar = options.planar_config is .Planar && spp > 1u64
+        let nplanes = if is_planar { spp } else { 1u64 }
+        let unit_spp = if is_planar { 1u64 } else { spp }
+        let offs: Vec<u64> = []
+        let bcs: Vec<u64> = []
+        let is_tiled = false
+        let tw: u32 = 0u32; let tl: u32 = 0u32; let rps: u32 = 0u32
+
+        if options.tile_size is .Some((stw, stl)) {
+            if stw == 0u32 || stl == 0u32 {
+                return .Err(Error.malformed("tiff.bad_tile_dim", "TIFF tile size must be non-zero"))
+            }
+            is_tiled = true; tw = stw; tl = stl
+            let ntx = cr_ceil_div_u64(w, tw.to_u64())
+            let nty = cr_ceil_div_u64(h, tl.to_u64())
+            let pl: u64 = 0u64
+            while pl < nplanes {
+                let p_opt: Option<u64> = if is_planar { .Some(pl) } else { .None }
+                let ty: u64 = 0u64
+                while ty < nty {
+                    let tx: u64 = 0u64
+                    while tx < ntx {
+                        let rect = tf_extract_raw_rect(p.data.view_of(), w, h, spp, p.bits_per_sample, tx * tw.to_u64(), ty * tl.to_u64(), tw.to_u64(), tl.to_u64(), p_opt)?
+                        let enc = tf_encode_unit(move rect, tw.to_u64(), tl.to_u64(), unit_spp, p.bits_per_sample, options)?
+                        offs.push(sw.pos); bcs.push(enc.len())
+                        tf_sw_write(mut sw, enc.view_of())?
+                        tx += 1u64
+                    }
+                    ty += 1u64
+                }
+                pl += 1u64
+            }
+        } else {
+            let r = if options.rows_per_strip == 0u32 { cr_min_u64(64u64, h) } else { cr_min_u64(options.rows_per_strip.to_u64(), h) }
+            rps = r.to_u32()
+            let nstrips = cr_ceil_div_u64(h, r)
+            let pl: u64 = 0u64
+            while pl < nplanes {
+                let p_opt: Option<u64> = if is_planar { .Some(pl) } else { .None }
+                let si: u64 = 0u64
+                while si < nstrips {
+                    let y0 = si * r
+                    let sh = cr_min_u64(r, h - y0)
+                    let rect = tf_extract_raw_rect(p.data.view_of(), w, h, spp, p.bits_per_sample, 0u64, y0, w, sh, p_opt)?
+                    let enc = tf_encode_unit(move rect, w, sh, unit_spp, p.bits_per_sample, options)?
+                    offs.push(sw.pos); bcs.push(enc.len())
+                    tf_sw_write(mut sw, enc.view_of())?
+                    si += 1u64
+                }
+                pl += 1u64
+            }
+        }
+        let tags = tf_build_common_tags(
+            p.width, p.height, p.bits_per_sample, p.samples_per_pixel, p.sample_format,
+            p.photometric, p.extra_samples.view_of(), p.ink_set, p.color_map.view_of(),
+            p.orientation, p.x_resolution, p.y_resolution, p.resolution_unit,
+            p.icc.view_of(), p.xmp.view_of(), p.iptc.view_of(),
+            is_tiled, tw, tl, rps, offs.view_of(), bcs.view_of(),
+            big, options, .None, .None,
+        )?
+        let (ifd_off, next_ptr) = tf_write_ifd(mut sw, tags.view_of(), big, options.byte_order)?
+        tf_patch_off(mut sw, prev_ptr, ifd_off, big, options.byte_order)?
+        prev_ptr = next_ptr
+        pi += 1u64
+    }
+    match sw.flush() { .Ok(()) => {}, .Err(e) => return .Err(Error.from_psd(e)) }
+    match worker_proto.ByteStore.truncate(file_id, sw.pos) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(Error.io(e, "truncating TIFF output"))
+    }
+    .Ok(sw.pos)
+}
+
+priv fn tf_spec_params(spec: TiffTilePageSpec) -> Result<(u16, u16, TiffSampleFormat, TiffPhotometric, bool, Option<doc.PixelFormat>), Error> {
+    let (bps, base_spp, sf, def_pm, inline_a, sep_afmt) = match spec.fmt {
+        .Bitmap1 => (1u16, 1u16, TiffSampleFormat.Uint, TiffPhotometric.WhiteIsZero, false, Option<doc.PixelFormat>.None)
+        .Gray8 => (8u16, 1u16, TiffSampleFormat.Uint, TiffPhotometric.BlackIsZero, false, Option<doc.PixelFormat>.Some(.Mask8))
+        .Gray16U => (16u16, 1u16, TiffSampleFormat.Uint, TiffPhotometric.BlackIsZero, false, Option<doc.PixelFormat>.Some(.Mask16U))
+        .Gray16F => (16u16, 1u16, TiffSampleFormat.Float, TiffPhotometric.BlackIsZero, false, Option<doc.PixelFormat>.Some(.Mask16F))
+        .Gray32F => (32u16, 1u16, TiffSampleFormat.Float, TiffPhotometric.BlackIsZero, false, Option<doc.PixelFormat>.Some(.Mask32F))
+        .Indexed8 => (8u16, 1u16, TiffSampleFormat.Uint, TiffPhotometric.Palette, false, Option<doc.PixelFormat>.None)
+        .Rgba8 => (8u16, 3u16, TiffSampleFormat.Uint, TiffPhotometric.Rgb, true, Option<doc.PixelFormat>.None)
+        .Rgba16U => (16u16, 3u16, TiffSampleFormat.Uint, TiffPhotometric.Rgb, true, Option<doc.PixelFormat>.None)
+        .Rgba16F => (16u16, 3u16, TiffSampleFormat.Float, TiffPhotometric.Rgb, true, Option<doc.PixelFormat>.None)
+        .Rgba32F => (32u16, 3u16, TiffSampleFormat.Float, TiffPhotometric.Rgb, true, Option<doc.PixelFormat>.None)
+        .Cmyk8 => (8u16, 4u16, TiffSampleFormat.Uint, TiffPhotometric.Separated, false, Option<doc.PixelFormat>.Some(.Mask8))
+        .Cmyk16U => (16u16, 4u16, TiffSampleFormat.Uint, TiffPhotometric.Separated, false, Option<doc.PixelFormat>.Some(.Mask16U))
+        .Lab8 => (8u16, 3u16, TiffSampleFormat.Uint, TiffPhotometric.CieLab, true, Option<doc.PixelFormat>.None)
+        .Lab16U => (16u16, 3u16, TiffSampleFormat.Uint, TiffPhotometric.CieLab, true, Option<doc.PixelFormat>.None)
+        .Lab32F => (32u16, 3u16, TiffSampleFormat.Float, TiffPhotometric.CieLab, true, Option<doc.PixelFormat>.None)
+        _ => return .Err(Error.unsupported("tiff.bad_surface_fmt", "unsupported PixelFormat for TIFF export"))
+    }
+    let pm = match spec.photometric { .Some(p) => p, .None => def_pm }
+    let has_a = if inline_a { spec.include_alpha } else { spec.include_alpha && spec.alpha_surface_tag != 0u32 && sep_afmt is .Some(_) }
+    let spp = if has_a { base_spp + 1u16 } else { base_spp }
+    let af: Option<doc.PixelFormat> = if !inline_a && has_a { sep_afmt } else { .None }
+    .Ok((bps, spp, sf, pm, has_a, af))
+}
+
+priv fn tf_gather_tile_rect(
+    spec: TiffTilePageSpec,
+    bps: u16,
+    spp: u64,
+    pm: TiffPhotometric,
+    has_a: bool,
+    sep_afmt: Option<doc.PixelFormat>,
+    x0: u64,
+    y0: u64,
+    cw: u64,
+    ch: u64,
+    plane: Option<u64>,
+) -> Result<Vec<u8>, Error> needs { codec_psd.TileSource } {
+    let unit_spp = if plane is .Some(_) { 1u64 } else { spp }
+    let drb = tf_row_bytes(cw, unit_spp, bps)?
+    let out = Vec.zeroed_u8(cr_mul(drb, ch, "TIFF tile gather overflow")?)
+    let img_w = spec.width.to_u64(); let img_h = spec.height.to_u64()
+    let vw = if x0 < img_w { cr_min_u64(cw, img_w - x0) } else { 0u64 }
+    let vh = if y0 < img_h { cr_min_u64(ch, img_h - y0) } else { 0u64 }
+    if vw == 0u64 || vh == 0u64 { return .Ok(move out) }
+
+    let def_px = codec_psd.default_pixel_for(spec.fmt, 0u8)
+    let is_cielab = pm is .CieLab
+    let inv_bm = spec.fmt is .Bitmap1 && !(pm is .WhiteIsZero)
+    let inv_gray = !(spec.fmt is .Bitmap1) && pm is .WhiteIsZero
+    let bps_b = if bps == 1u16 { 0u64 } else { (bps / 8u16).to_u64() }
+    let src_bpp = spec.fmt.bytes_per_pixel().to_u64()
+    let base_spp = if has_a { spp - 1u64 } else { spp }
+
+    let sty0 = y0 / TILE_SIZE_U64; let sty1 = (y0 + vh - 1u64) / TILE_SIZE_U64
+    let stx0 = x0 / TILE_SIZE_U64; let stx1 = (x0 + vw - 1u64) / TILE_SIZE_U64
+    let sty = sty0
+    while sty <= sty1 {
+        let tb_y = sty * TILE_SIZE_U64
+        let oy0 = cr_max_u64(y0, tb_y); let oy1 = cr_min_u64(y0 + vh, tb_y + TILE_SIZE_U64)
+        let stx = stx0
+        while stx <= stx1 {
+            let tb_x = stx * TILE_SIZE_U64
+            let ox0 = cr_max_u64(x0, tb_x); let ox1 = cr_min_u64(x0 + vw, tb_x + TILE_SIZE_U64)
+            let tile = cr_read_tile_raw(spec.surface_tag, stx, sty, spec.fmt, def_px)?
+            let atile = match sep_afmt {
+                .Some(af) => cr_read_tile_raw(spec.alpha_surface_tag, stx, sty, af, codec_psd.default_pixel_for(af, 0u8))?
+                .None => []
+            }
+            if bps != 1u16 && plane is .None && sep_afmt is .None && !is_cielab && !inv_gray && src_bpp == unit_spp * bps_b {
+                let row_n = (ox1 - ox0) * src_bpp
+                let src_x = (ox0 - tb_x) * src_bpp
+                let dst_x = (ox0 - x0) * src_bpp
+                let ry = oy0
+                while ry < oy1 {
+                    out.copy_from_slice((ry - y0) * drb + dst_x, tile.view_of(), (ry - tb_y) * TILE_SIZE_U64 * src_bpp + src_x, row_n)
+                    ry += 1u64
+                }
+                stx += 1u64
+                continue
+            }
+            let y = oy0
+            while y < oy1 {
+                let ly = y - tb_y; let dy = y - y0
+                let x = ox0
+                while x < ox1 {
+                    let lx = x - tb_x; let dx = x - x0
+                    if bps == 1u16 {
+                        let bit = (tile[ly * 32u64 + (lx >> 3u64)] >> (7u64 - (lx & 7u64)).to_u8()) & 1u8
+                        let b = if inv_bm { bit ^ 1u8 } else { bit }
+                        if b != 0u8 {
+                            let di = dy * drb + (dx >> 3u64)
+                            out[di] = out[di] | (1u8 << (7u64 - (dx & 7u64)).to_u8())
+                        }
+                    } else {
+                        let si = (ly * TILE_SIZE_U64 + lx) * src_bpp
+                        let s_start = match plane { .Some(pl) => pl, .None => 0u64 }
+                        let s_end = match plane { .Some(pl) => pl + 1u64, .None => spp }
+                        let s = s_start
+                        while s < s_end {
+                            let ds = if plane is .Some(_) { 0u64 } else { s }
+                            let di = dy * drb + (dx * unit_spp + ds) * bps_b
+                            if s == base_spp && sep_afmt is .Some(_) {
+                                let ai = (ly * TILE_SIZE_U64 + lx) * bps_b
+                                out.copy_from_slice(di, atile.view_of(), ai, bps_b)
+                            } else {
+                                out.copy_from_slice(di, tile.view_of(), si + s * bps_b, bps_b)
+                                if is_cielab && (s == 1u64 || s == 2u64) {
+                                    if bps == 8u16 { out[di] = out[di] ^ 0x80u8 }
+                                    else if bps == 16u16 { out[di + 1u64] = out[di + 1u64] ^ 0x80u8 }
+                                } else if inv_gray && s == 0u64 {
+                                    if bps == 8u16 { out[di] = 255u8 - out[di] }
+                                    else if bps == 16u16 {
+                                        let v = 65535u16 - std.bytes.load_u16_le(out.view_of(), di)
+                                        codec_io.ByteOrder.Little.put_u16(mut out, di, v)
+                                    }
+                                }
+                            }
+                            s += 1u64
+                        }
+                    }
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            stx += 1u64
+        }
+        sty += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn tf_write_tile_page_data(
+    mut sw: codec_psd.StoreWriter,
+    spec: TiffTilePageSpec,
+    big: bool,
+    options: TiffWriteOptions,
+    res_span: Option<ByteSpan>,
+    layer_span: Option<ByteSpan>,
+) -> Result<(u64, u64), Error> needs { worker_proto.ByteStore, codec_psd.TileSource } {
+    if spec.width == 0u32 || spec.height == 0u32 {
+        return .Err(Error.malformed("tiff.bad_dims", "TIFF page dimensions must be non-zero"))
+    }
+    check_icc_embed(spec.icc.view_of(), options.icc_policy, options.max_icc_bytes)?
+    let (bps, spp16, sf, pm, has_a, sep_afmt) = tf_spec_params(spec)?
+    let w = spec.width.to_u64(); let h = spec.height.to_u64(); let spp = spp16.to_u64()
+    let is_planar = options.planar_config is .Planar && spp > 1u64
+    let nplanes = if is_planar { spp } else { 1u64 }
+    let unit_spp = if is_planar { 1u64 } else { spp }
+    let offs: Vec<u64> = []
+    let bcs: Vec<u64> = []
+    let is_tiled = false
+    let tw: u32 = 0u32; let tl: u32 = 0u32; let rps: u32 = 0u32
+
+    if options.tile_size is .Some((stw, stl)) {
+        if stw == 0u32 || stl == 0u32 { return .Err(Error.malformed("tiff.bad_tile_dim", "zero tile size")) }
+        is_tiled = true; tw = stw; tl = stl
+        let ntx = cr_ceil_div_u64(w, tw.to_u64()); let nty = cr_ceil_div_u64(h, tl.to_u64())
+        let pl: u64 = 0u64
+        while pl < nplanes {
+            let p_opt: Option<u64> = if is_planar { .Some(pl) } else { .None }
+            let ty: u64 = 0u64
+            while ty < nty {
+                let tx: u64 = 0u64
+                while tx < ntx {
+                    let rect = tf_gather_tile_rect(spec, bps, spp, pm, has_a, sep_afmt, tx * tw.to_u64(), ty * tl.to_u64(), tw.to_u64(), tl.to_u64(), p_opt)?
+                    let enc = tf_encode_unit(move rect, tw.to_u64(), tl.to_u64(), unit_spp, bps, options)?
+                    offs.push(sw.pos); bcs.push(enc.len())
+                    tf_sw_write(mut sw, enc.view_of())?
+                    tx += 1u64
+                }
+                ty += 1u64
+            }
+            pl += 1u64
+        }
+    } else {
+        let r = if options.rows_per_strip == 0u32 {
+            let rb = tf_row_bytes(w, unit_spp, bps)?
+            let max_r = if rb == 0u64 { 64u64 } else { cr_max_u64(1u64, 8_388_608u64 / rb) }
+            cr_min_u64(cr_min_u64(64u64, max_r), h)
+        } else {
+            cr_min_u64(options.rows_per_strip.to_u64(), h)
+        }
+        rps = r.to_u32()
+        let nstrips = cr_ceil_div_u64(h, r)
+        let pl: u64 = 0u64
+        while pl < nplanes {
+            let p_opt: Option<u64> = if is_planar { .Some(pl) } else { .None }
+            let si: u64 = 0u64
+            while si < nstrips {
+                let y0 = si * r; let sh = cr_min_u64(r, h - y0)
+                let rect = tf_gather_tile_rect(spec, bps, spp, pm, has_a, sep_afmt, 0u64, y0, w, sh, p_opt)?
+                let enc = tf_encode_unit(move rect, w, sh, unit_spp, bps, options)?
+                offs.push(sw.pos); bcs.push(enc.len())
+                tf_sw_write(mut sw, enc.view_of())?
+                si += 1u64
+            }
+            pl += 1u64
+        }
+    }
+    let extras: Vec<TiffExtraSample> = if has_a {
+        [if spec.alpha_is_assoc { .AssociatedAlpha } else { .UnassociatedAlpha }]
+    } else { [] }
+    let tags = tf_build_common_tags(
+        spec.width, spec.height, bps, spp16, sf, pm,
+        extras.view_of(), 1u16, spec.color_map.view_of(),
+        spec.orientation, spec.x_resolution, spec.y_resolution, spec.resolution_unit,
+        spec.icc.view_of(), spec.xmp.view_of(), spec.iptc.view_of(),
+        is_tiled, tw, tl, rps, offs.view_of(), bcs.view_of(),
+        big, options, res_span, layer_span,
+    )?
+    tf_write_ifd(mut sw, tags.view_of(), big, options.byte_order)
+}
+
+/// Resumable single-page streaming TIFF/BigTIFF writer for cooperative workers.
+pub struct TiffTileWriter {
+    file_id: u32
+    spec: TiffTilePageSpec
+    options: TiffWriteOptions
+    big: bool
+    sw: codec_psd.StoreWriter
+    hdr_ptr: u64
+    bps: u16
+    spp16: u16
+    sf: TiffSampleFormat
+    pm: TiffPhotometric
+    has_a: bool
+    sep_afmt: Option<doc.PixelFormat>
+    is_planar: bool
+    unit_spp: u64
+    is_tiled: bool
+    tw: u32
+    tl: u32
+    rps: u32
+    ntx: u64
+    nty: u64
+    nstrips: u64
+    next_unit: u64
+    total_units: u64
+    offs: Vec<u64>
+    bcs: Vec<u64>
+}
+
+/// Validates and writes the TIFF/BigTIFF header, returning a resumable writer.
+pub fn TiffTileWriter.begin(
+    file_id: u32,
+    move spec: TiffTilePageSpec,
+    options: TiffWriteOptions = TiffWriteOptions {},
+) -> Result<TiffTileWriter, Error> needs { worker_proto.ByteStore } {
+    cr_check_writable(file_id)?
+    if spec.width == 0u32 || spec.height == 0u32 {
+        return .Err(Error.malformed("tiff.bad_dims", "TIFF page dimensions must be non-zero"))
+    }
+    check_icc_embed(spec.icc.view_of(), options.icc_policy, options.max_icc_bytes)?
+    let rb = cr_fmt_row_bytes(spec.fmt, spec.width.to_u64())?
+    let est = std.u64.saturating_add(1024u64, std.u64.saturating_mul(rb, spec.height.to_u64()))
+    let big = options.bigtiff || (options.auto_bigtiff && est > TF_AUTO_BIGTIFF_BYTES)
+    let (bps, spp16, sf, pm, has_a, sep_afmt) = tf_spec_params(spec)?
+    let w = spec.width.to_u64(); let h = spec.height.to_u64(); let spp = spp16.to_u64()
+    let is_planar = options.planar_config is .Planar && spp > 1u64
+    let nplanes = if is_planar { spp } else { 1u64 }
+    let unit_spp = if is_planar { 1u64 } else { spp }
+    let is_tiled = false
+    let tw: u32 = 0u32; let tl: u32 = 0u32; let rps: u32 = 0u32
+    let ntx: u64 = 0u64; let nty: u64 = 0u64; let nstrips: u64 = 0u64
+    let per_plane: u64 = if options.tile_size is .Some((stw, stl)) {
+        if stw == 0u32 || stl == 0u32 { return .Err(Error.malformed("tiff.bad_tile_dim", "zero tile size")) }
+        is_tiled = true; tw = stw; tl = stl
+        ntx = cr_ceil_div_u64(w, tw.to_u64()); nty = cr_ceil_div_u64(h, tl.to_u64())
+        cr_mul(ntx, nty, "TIFF tile count overflow")?
+    } else {
+        let r = if options.rows_per_strip == 0u32 {
+            let srb = tf_row_bytes(w, unit_spp, bps)?
+            let max_r = if srb == 0u64 { 64u64 } else { cr_max_u64(1u64, 8_388_608u64 / srb) }
+            cr_min_u64(cr_min_u64(64u64, max_r), h)
+        } else {
+            cr_min_u64(options.rows_per_strip.to_u64(), h)
+        }
+        rps = r.to_u32()
+        nstrips = cr_ceil_div_u64(h, r)
+        nstrips
+    }
+    let total_units = cr_mul(nplanes, per_plane, "TIFF unit count overflow")?
+    let sw = codec_psd.StoreWriter.new(file_id, options.max_file_bytes)
+    let hdr_ptr = tf_write_header(mut sw, options.byte_order, big)?
+    .Ok(TiffTileWriter {
+        file_id, spec: move spec, options, big, sw: move sw, hdr_ptr,
+        bps, spp16, sf, pm, has_a, sep_afmt, is_planar, unit_spp,
+        is_tiled, tw, tl, rps, ntx, nty, nstrips,
+        next_unit: 0u64, total_units, offs: [], bcs: [],
+    })
+}
+
+pub fn TiffTileWriter.progress(tw: TiffTileWriter) -> (u64, u64) {
+    (tw.next_unit, tw.total_units)
+}
+
+/// Encodes and appends one tile or strip. Returns `true` when all units are written.
+pub fn TiffTileWriter.step_unit(mut tw: TiffTileWriter) -> Result<bool, Error>
+    needs { worker_proto.ByteStore, codec_psd.TileSource }
+{
+    if tw.next_unit >= tw.total_units { return .Ok(true) }
+    let idx = tw.next_unit
+    let spp = tw.spp16.to_u64()
+    if tw.is_tiled {
+        let per = tw.ntx * tw.nty
+        let pl = idx / per
+        let rem = idx % per
+        let ty = rem / tw.ntx
+        let tx = rem % tw.ntx
+        let p_opt: Option<u64> = if tw.is_planar { .Some(pl) } else { .None }
+        let twu = tw.tw.to_u64(); let tlu = tw.tl.to_u64()
+        let rect = tf_gather_tile_rect(tw.spec, tw.bps, spp, tw.pm, tw.has_a, tw.sep_afmt, tx * twu, ty * tlu, twu, tlu, p_opt)?
+        let enc = tf_encode_unit(move rect, twu, tlu, tw.unit_spp, tw.bps, tw.options)?
+        tw.offs.push(tw.sw.pos); tw.bcs.push(enc.len())
+        tf_sw_write(mut tw.sw, enc.view_of())?
+    } else {
+        let pl = idx / tw.nstrips
+        let si = idx % tw.nstrips
+        let p_opt: Option<u64> = if tw.is_planar { .Some(pl) } else { .None }
+        let w = tw.spec.width.to_u64(); let h = tw.spec.height.to_u64()
+        let r = tw.rps.to_u64()
+        let y0 = si * r; let sh = cr_min_u64(r, h - y0)
+        let rect = tf_gather_tile_rect(tw.spec, tw.bps, spp, tw.pm, tw.has_a, tw.sep_afmt, 0u64, y0, w, sh, p_opt)?
+        let enc = tf_encode_unit(move rect, w, sh, tw.unit_spp, tw.bps, tw.options)?
+        tw.offs.push(tw.sw.pos); tw.bcs.push(enc.len())
+        tf_sw_write(mut tw.sw, enc.view_of())?
+    }
+    tw.next_unit = idx + 1u64
+    .Ok(tw.next_unit >= tw.total_units)
+}
+
+/// Writes the IFD, patches the header offset, flushes, and truncates the output file.
+pub fn TiffTileWriter.finish(move tw_in: TiffTileWriter) -> Result<u64, Error>
+    needs { worker_proto.ByteStore }
+{
+    let tw = move tw_in
+    if tw.next_unit < tw.total_units {
+        return .Err(Error.malformed("tiff.incomplete", "TiffTileWriter finished before all units were written"))
+    }
+    let extras: Vec<TiffExtraSample> = if tw.has_a {
+        [if tw.spec.alpha_is_assoc { .AssociatedAlpha } else { .UnassociatedAlpha }]
+    } else { [] }
+    let tags = tf_build_common_tags(
+        tw.spec.width, tw.spec.height, tw.bps, tw.spp16, tw.sf, tw.pm,
+        extras.view_of(), 1u16, tw.spec.color_map.view_of(),
+        tw.spec.orientation, tw.spec.x_resolution, tw.spec.y_resolution, tw.spec.resolution_unit,
+        tw.spec.icc.view_of(), tw.spec.xmp.view_of(), tw.spec.iptc.view_of(),
+        tw.is_tiled, tw.tw, tw.tl, tw.rps, tw.offs.view_of(), tw.bcs.view_of(),
+        tw.big, tw.options, .None, .None,
+    )?
+    let (ifd_off, _next) = tf_write_ifd(mut tw.sw, tags.view_of(), tw.big, tw.options.byte_order)?
+    tf_patch_off(mut tw.sw, tw.hdr_ptr, ifd_off, tw.big, tw.options.byte_order)?
+    match tw.sw.flush() { .Ok(()) => {}, .Err(e) => return .Err(Error.from_psd(e)) }
+    match worker_proto.ByteStore.truncate(tw.file_id, tw.sw.pos) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(Error.io(e, "truncating TIFF output"))
+    }
+    .Ok(tw.sw.pos)
+}
+
+/// Streams one or more `BDT2` surfaces from `TileSource` into a TIFF 6.0 or
+/// BigTIFF file. Returns total bytes written.
+pub fn write_tiff_from_tiles(
+    file_id: u32,
+    pages: [TiffTilePageSpec],
+    options: TiffWriteOptions = TiffWriteOptions {},
+) -> Result<u64, Error> needs { worker_proto.ByteStore, codec_psd.TileSource } {
+    cr_check_writable(file_id)?
+    if pages.is_empty() {
+        return .Err(Error.malformed("tiff.no_pages", "cannot write TIFF with zero pages"))
+    }
+    let est: u64 = 1024u64
+    let pi: u64 = 0u64
+    while pi < pages.len() {
+        check_icc_embed(pages[pi].icc.view_of(), options.icc_policy, options.max_icc_bytes)?
+        let rb = cr_fmt_row_bytes(pages[pi].fmt, pages[pi].width.to_u64())?
+        est = std.u64.saturating_add(est, std.u64.saturating_mul(rb, pages[pi].height.to_u64()))
+        pi += 1u64
+    }
+    let big = options.bigtiff || (options.auto_bigtiff && est > TF_AUTO_BIGTIFF_BYTES)
+    let sw = codec_psd.StoreWriter.new(file_id, options.max_file_bytes)
+    let prev_ptr = tf_write_header(mut sw, options.byte_order, big)?
+    pi = 0u64
+    while pi < pages.len() {
+        let (ifd_off, next_ptr) = tf_write_tile_page_data(mut sw, pages[pi], big, options, .None, .None)?
+        tf_patch_off(mut sw, prev_ptr, ifd_off, big, options.byte_order)?
+        prev_ptr = next_ptr
+        pi += 1u64
+    }
+    match sw.flush() { .Ok(()) => {}, .Err(e) => return .Err(Error.from_psd(e)) }
+    match worker_proto.ByteStore.truncate(file_id, sw.pos) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(Error.io(e, "truncating TIFF output"))
+    }
+    .Ok(sw.pos)
+}
+
+/// Streams a layered TIFF / BigTIFF containing the flat composite `page_spec`,
+/// optional `0x8649` (`34377`, always BE) image resources, and `0x935C`
+/// (`37724`) embedded layer blocks in `options.byte_order` (BE by default via
+/// `TiffWriteOptions.layered_default()`; LE emits `MIB8` + LE structural fields
+/// + BE pixel samples per B-C6).
+pub fn write_layered_tiff(
+    file_id: u32,
+    page_spec: TiffTilePageSpec,
+    layer_doc: codec_psd.PsdDocument,
+    options: TiffWriteOptions,
+    psd_options: codec_psd.PsdWriteOptions,
+) -> Result<u64, Error> needs { worker_proto.ByteStore, codec_psd.TileSource, codec_psd.BlobSource } {
+    cr_check_writable(file_id)?
+    check_icc_embed(page_spec.icc.view_of(), options.icc_policy, options.max_icc_bytes)?
+    let rb = cr_fmt_row_bytes(page_spec.fmt, page_spec.width.to_u64())?
+    let est = std.u64.saturating_add(
+        std.u64.saturating_mul(rb, page_spec.height.to_u64()),
+        layer_doc.estimated_uncompressed_bytes,
+    )
+    let big = options.bigtiff || (options.auto_bigtiff && est > TF_AUTO_BIGTIFF_BYTES)
+    let sw = codec_psd.StoreWriter.new(file_id, options.max_file_bytes)
+    let hdr_ptr = tf_write_header(mut sw, options.byte_order, big)?
+
+    // 1. Optional tag 0x8649 (34377) image resources — always big-endian!
+    let res_span: Option<ByteSpan> = .None
+    if options.write_image_resources {
+        tf_sw_align(mut sw, 2u64)?
+        let r_off = sw.pos
+        let r_len = match codec_psd.write_image_resources_to(mut sw, layer_doc, psd_options, .Big) {
+            .Ok(n) => n
+            .Err(e) => return .Err(Error.from_psd(e))
+        }
+        if r_len > 0u64 {
+            res_span = .Some(ByteSpan { offset: r_off, len: r_len })
+        }
+    }
+
+    // 2. Tag 0x935C (37724): 36-byte ASCII header + embedded 4-aligned blocks.
+    tf_sw_align(mut sw, 4u64)?
+    let l_off = sw.pos
+    let hdr36: Vec<u8> = Vec.with_capacity_u8(TIFF_37724_HEADER_LEN)
+    cr_push_str(mut hdr36, if layer_doc.header.version is .V2 { TF_37724_V2 } else { TF_37724_V1 })
+    hdr36.push_byte(0u8)
+    tf_sw_write(mut sw, hdr36.view_of())?
+    match sw.flush() { .Ok(()) => {}, .Err(e) => return .Err(Error.from_psd(e)) }
+    let body_off = sw.pos
+    let body_len = match codec_psd.write_embedded_layer_blocks(file_id, body_off, layer_doc, psd_options, options.byte_order) {
+        .Ok(n) => n
+        .Err(e) => return .Err(Error.from_psd(e))
+    }
+    let total_l = cr_add(TIFF_37724_HEADER_LEN, body_len, "TIFF 37724 length overflow")?
+    if !big && total_l > TF_CLASSIC_MAX_U32 {
+        return .Err(Error.limit("tiff.classic_overflow", "TIFF 37724 exceeds 4 GiB; enable bigtiff"))
+    }
+    let layer_span = ByteSpan { offset: l_off, len: total_l }
+    let sw2 = codec_psd.StoreWriter.new_at(file_id, body_off + body_len, options.max_file_bytes)
+
+    // 3. Flat composite strips/tiles + sorted IFD.
+    let (ifd_off, _next) = tf_write_tile_page_data(mut sw2, page_spec, big, options, res_span, .Some(layer_span))?
+    tf_patch_off(mut sw2, hdr_ptr, ifd_off, big, options.byte_order)?
+    match sw2.flush() { .Ok(()) => {}, .Err(e) => return .Err(Error.from_psd(e)) }
+    match worker_proto.ByteStore.truncate(file_id, sw2.pos) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(Error.io(e, "truncating layered TIFF output"))
+    }
+    .Ok(sw2.pos)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "codec_raster.tiff: TIFF/BigTIFF LE/BE, stripped/tiled, chunky/planar, pred 1/2/3, all codecs, depths, CMYK/Lab/1-bit/f64, JPEG-7" {
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_rw(1u32, []) is .Ok(())
+    let w: u32 = 19u32; let h: u32 = 13u32
+    let rng: u64 = 0xDEAD_BEEF_0102_0304u64
+
+    // 1. 16-bit RGBA across LE/BE x Classic/BigTIFF x stripped/tiled x chunky/planar x None/LZW/Deflate/PackBits x pred 1/2.
+    let rgba16 = Vec.zeroed_u8((w * h * 8u32).to_u64())
+    let i: u64 = 0u64
+    while i < rgba16.len() {
+        rgba16[i] = if i % 11u64 == 0u64 { 0x55u8 } else { (cr_test_rng(mut rng) & 0xFFu64).to_u8() }
+        i += 1u64
+    }
+    let fake_icc: Vec<u8> = [0u8, 0u8, 0u8, 8u8, 'a', 'c', 's', 'p']
+    let fake_xmp: Vec<u8> = []
+    cr_push_str(mut fake_xmp, "<xmp>tiff</xmp>")
+    let comps: [TiffCompression; 5] = [.None, .Lzw, .Deflate, .DeflateLegacy, .PackBits]
+    let ci: u64 = 0u64
+    while ci < 5u64 {
+        let opts = TiffWriteOptions {
+            byte_order: if (ci & 1u64) == 0u64 { .Little } else { .Big },
+            bigtiff: (ci % 2u64) == 1u64,
+            compression: comps[ci],
+            predictor: if ci == 1u64 || ci == 2u64 { .Horizontal } else { .None },
+            planar_config: if ci == 2u64 || ci == 4u64 { .Planar } else { .Chunky },
+            tile_size: if ci == 1u64 || ci == 3u64 { .Some((16u32, 8u32)) } else { .None },
+            rows_per_strip: 5u32,
+        }
+        let page = TiffRawImage {
+            width: w, height: h, bits_per_sample: 16u16, samples_per_pixel: 4u16,
+            sample_format: .Uint, photometric: .Rgb,
+            extra_samples: [.UnassociatedAlpha],
+            data: rgba16.clone(),
+            icc: fake_icc.clone(),
+            xmp: fake_xmp.clone(),
+            x_resolution: .Some(tiff_ifd.Rational { num: 300u32, den: 1u32 }),
+            y_resolution: .Some(tiff_ifd.Rational { num: 300u32, den: 1u32 }),
+        }
+        provide { worker_proto.MemByteStoreLayer(bs) } {
+            assert write_tiff_raw(1u32, [page], opts) is .Ok(_)
+            let .Some(fb) = bs.get_bytes(1u32) else { assert false; return }
+            assert sniff_raster(fb.view_of()) == .Some(if opts.bigtiff { .BigTiff } else { .Tiff })
+            let .Ok(td) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+            assert td.is_bigtiff == opts.bigtiff && td.order == opts.byte_order && td.pages.len() == 1u64
+            let .Ok(back) = read_tiff_page_raw(1u32, td, 0u64, TiffReadOptions.browser()) else { assert false; return }
+            assert back.data.view_of() == rgba16.view_of()
+            assert back.icc.view_of() == fake_icc.view_of()
+            assert back.xmp.view_of() == fake_xmp.view_of()
+        }
+        ci += 1u64
+    }
+
+    // 2. Float 16/32/64 + Predictor 3 (TIFF TN3) LE & BE + 32-bit uint + multi-page!
+    let f32_data = Vec.zeroed_u8(12u64 * 7u64 * 3u64 * 4u64)
+    let k: u64 = 0u64
+    while k < 12u64 * 7u64 * 3u64 {
+        let fv = ((k.to_f32() - 50.0f32) * 0.125f32).to_bits()
+        codec_io.ByteOrder.Little.put_u32(mut f32_data, k * 4u64, fv)
+        k += 1u64
+    }
+    let f64_data = Vec.zeroed_u8(4u64 * 2u64 * 8u64)
+    k = 0u64
+    while k < 8u64 {
+        codec_io.ByteOrder.Little.put_u64(mut f64_data, k * 8u64, (k.to_f64() * 0.5 + 1.25).to_bits())
+        k += 1u64
+    }
+    let u32_data = Vec.zeroed_u8(4u64 * 2u64 * 4u64)
+    k = 0u64
+    while k < 8u64 {
+        codec_io.ByteOrder.Little.put_u32(mut u32_data, k * 4u64, (0x1234_5678u32 + k.to_u32() * 999u32))
+        k += 1u64
+    }
+    let p_f32 = TiffRawImage { width: 12u32, height: 7u32, bits_per_sample: 32u16, samples_per_pixel: 3u16, sample_format: .Float, photometric: .Rgb, data: f32_data.clone() }
+    let p_f64 = TiffRawImage { width: 4u32, height: 2u32, bits_per_sample: 64u16, samples_per_pixel: 1u16, sample_format: .Float, photometric: .BlackIsZero, data: f64_data.clone() }
+    let ts = codec_psd.MemTileStore.new()
+    let ord_i: u64 = 0u64
+    while ord_i < 2u64 {
+        let bo: codec_io.ByteOrder = if ord_i == 0u64 { .Little } else { .Big }
+        let pf32_c = TiffRawImage { width: 12u32, height: 7u32, bits_per_sample: 32u16, samples_per_pixel: 3u16, sample_format: .Float, photometric: .Rgb, data: f32_data.clone() }
+        let pf64_c = TiffRawImage { width: 4u32, height: 2u32, bits_per_sample: 64u16, samples_per_pixel: 1u16, sample_format: .Float, photometric: .BlackIsZero, data: f64_data.clone() }
+        provide { worker_proto.MemByteStoreLayer(bs), codec_psd.MemTileSinkLayer(ts) } {
+            assert write_tiff_raw(1u32, [pf32_c, pf64_c], TiffWriteOptions {
+                byte_order: bo, compression: .Deflate, predictor: .FloatingPoint, tile_size: .Some((8u32, 4u32)),
+            }) is .Ok(_)
+            let .Ok(td) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+            assert td.pages.len() == 2u64
+            let .Ok(b0) = read_tiff_page_raw(1u32, td, 0u64, TiffReadOptions.browser()) else { assert false; return }
+            assert b0.data.view_of() == p_f32.data.view_of()
+            let .Ok(b1) = read_tiff_page_raw(1u32, td, 1u64, TiffReadOptions.browser()) else { assert false; return }
+            assert b1.data.view_of() == p_f64.data.view_of()
+            // f64 -> Gray32F BDT2 tile decode!
+            let .Ok((lay, _st)) = decode_tiff_page_tiles(1u32, td, 1u64, 10u32, 0u32, TiffReadOptions.browser()) else { assert false; return }
+            assert lay.fmt is .Gray32F
+        }
+        provide { codec_psd.MemTileSourceLayer(ts) } {
+            let .Ok(s64) = collect_surface_tiles(10u32, 4u32, 2u32, .Gray32F, .Opaque, codec_io.CodecLimits.browser()) else { assert false; return }
+            assert std.f32.from_bits(std.bytes.load_u32_le(s64.data.view_of(), 0u64)) == 1.25f32
+            assert std.f32.from_bits(std.bytes.load_u32_le(s64.data.view_of(), 28u64)) == 4.75f32
+        }
+        ord_i += 1u64
+    }
+    let p_u32 = TiffRawImage { width: 4u32, height: 2u32, bits_per_sample: 32u16, samples_per_pixel: 1u16, sample_format: .Uint, photometric: .BlackIsZero, data: u32_data.clone() }
+    provide { worker_proto.MemByteStoreLayer(bs) } {
+        assert write_tiff_raw(1u32, [p_u32], TiffWriteOptions { byte_order: .Big, compression: .Lzw, predictor: .Horizontal }) is .Ok(_)
+        let .Ok(td) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+        let .Ok(bu) = read_tiff_page_raw(1u32, td, 0u64, TiffReadOptions.browser()) else { assert false; return }
+        assert bu.data.view_of() == u32_data.view_of()
+    }
+
+    // 3. 1-bit WhiteIsZero/BlackIsZero, CMYK8 + alpha, CIELab (8) & ICCLab (9) 0-LSB BDT2 round-trip, assoc alpha unpremul.
+    let cmyk_in: Vec<u8> = [10u8, 20u8, 30u8, 40u8, 255u8, 0u8, 128u8, 64u8]
+    let lab_in: Vec<u8> = [128u8, 0u8, 255u8, 255u8, 200u8, 128u8, 100u8, 255u8] // offset-binary Lab8
+    let bm_in: Vec<u8> = [0xA5u8, 0x80u8] // 9x1 1-bit
+    provide { codec_psd.MemTileSinkLayer(ts) } {
+        assert emit_surface_tiles(SurfaceImage { width: 2u32, height: 1u32, fmt: .Cmyk8, alpha_mode: .Opaque, data: cmyk_in.clone() }, 20u32) is .Ok(_)
+        assert emit_surface_tiles(SurfaceImage { width: 2u32, height: 1u32, fmt: .Lab8, alpha_mode: .Opaque, data: lab_in.clone() }, 21u32) is .Ok(_)
+        assert emit_surface_tiles(SurfaceImage { width: 9u32, height: 1u32, fmt: .Bitmap1, alpha_mode: .Opaque, data: move bm_in }, 22u32) is .Ok(_)
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), codec_psd.MemTileSourceLayer(ts) } {
+        // Resumable TiffTileWriter matches write_tiff_from_tiles byte-for-byte (tiled + stripped).
+        assert bs.put_rw(2u32, []) is .Ok(())
+        let tw_opts = TiffWriteOptions { compression: .Deflate, tile_size: .Some((1u32, 1u32)) }
+        assert write_tiff_from_tiles(1u32, [TiffTilePageSpec { surface_tag: 20u32, width: 2u32, height: 1u32, fmt: .Cmyk8, include_alpha: false }], tw_opts) is .Ok(_)
+        let .Ok(twr) = TiffTileWriter.begin(2u32, TiffTilePageSpec { surface_tag: 20u32, width: 2u32, height: 1u32, fmt: .Cmyk8, include_alpha: false }, tw_opts) else { assert false; return }
+        assert twr.progress() == (0u64, 2u64)
+        assert twr.step_unit() == .Ok(false) && twr.progress() == (1u64, 2u64)
+        assert twr.step_unit() == .Ok(true)
+        assert TiffTileWriter.finish(move twr) is .Ok(_)
+        assert bs.get_bytes(1u32) == bs.get_bytes(2u32)
+        assert write_tiff_from_tiles(1u32, [
+            TiffTilePageSpec { surface_tag: 20u32, width: 2u32, height: 1u32, fmt: .Cmyk8, include_alpha: false },
+            TiffTilePageSpec { surface_tag: 21u32, width: 2u32, height: 1u32, fmt: .Lab8, include_alpha: false, photometric: .Some(.CieLab) },
+            TiffTilePageSpec { surface_tag: 21u32, width: 2u32, height: 1u32, fmt: .Lab8, include_alpha: false, photometric: .Some(.IccLab) },
+            TiffTilePageSpec { surface_tag: 22u32, width: 9u32, height: 1u32, fmt: .Bitmap1, include_alpha: false, photometric: .Some(.BlackIsZero) },
+        ], TiffWriteOptions { compression: .None }) is .Ok(_)
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), codec_psd.MemTileSinkLayer(ts) } {
+        let .Ok(td) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+        assert td.pages.len() == 4u64
+        // Verify CIELab wire a* is signed (0 -> -128 = 0x80, 128 -> 0).
+        let .Ok(raw_lab) = read_tiff_page_raw(1u32, td, 1u64, TiffReadOptions.browser()) else { assert false; return }
+        assert raw_lab.data[1] == 0x80u8 && raw_lab.data[4] == 0x00u8
+        assert decode_tiff_page_tiles(1u32, td, 0u64, 30u32, 0u32, TiffReadOptions.browser()) is .Ok(_)
+        assert decode_tiff_page_tiles(1u32, td, 1u64, 31u32, 0u32, TiffReadOptions.browser()) is .Ok(_)
+        assert decode_tiff_page_tiles(1u32, td, 2u64, 32u32, 0u32, TiffReadOptions.browser()) is .Ok(_)
+        assert decode_tiff_page_tiles(1u32, td, 3u64, 33u32, 0u32, TiffReadOptions.browser()) is .Ok(_)
+    }
+    provide { codec_psd.MemTileSourceLayer(ts) } {
+        let .Ok(gc) = collect_surface_tiles(30u32, 2u32, 1u32, .Cmyk8, .Opaque, codec_io.CodecLimits.browser()) else { assert false; return }
+        assert gc.data.view_of() == cmyk_in.view_of()
+        let .Ok(gl1) = collect_surface_tiles(31u32, 2u32, 1u32, .Lab8, .Opaque, codec_io.CodecLimits.browser()) else { assert false; return }
+        assert gl1.data.view_of() == lab_in.view_of()
+        let .Ok(gl2) = collect_surface_tiles(32u32, 2u32, 1u32, .Lab8, .Opaque, codec_io.CodecLimits.browser()) else { assert false; return }
+        assert gl2.data.view_of() == lab_in.view_of()
+        let .Ok(gbm) = collect_surface_tiles(33u32, 9u32, 1u32, .Bitmap1, .Opaque, codec_io.CodecLimits.browser()) else { assert false; return }
+        assert gbm.data[0] == 0xA5u8 && (gbm.data[1] & 0x80u8) == 0x80u8
+    }
+
+    // 4. Associated alpha unpremultiply (a=0 safe) + EmbedNever guard.
+    let assoc = TiffRawImage {
+        width: 2u32, height: 1u32, bits_per_sample: 8u16, samples_per_pixel: 4u16,
+        photometric: .Rgb, extra_samples: [.AssociatedAlpha],
+        data: [100u8, 50u8, 0u8, 128u8, 99u8, 99u8, 99u8, 0u8],
+    }
+    provide { worker_proto.MemByteStoreLayer(bs), codec_psd.MemTileSinkLayer(ts) } {
+        assert write_tiff_raw(1u32, [assoc], TiffWriteOptions { compression: .None }) is .Ok(_)
+        let .Ok(td) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+        assert decode_tiff_page_tiles(1u32, td, 0u64, 40u32, 0u32, TiffReadOptions.browser()) is .Ok(_)
+    }
+    provide { codec_psd.MemTileSourceLayer(ts) } {
+        let .Ok(ga) = collect_surface_tiles(40u32, 2u32, 1u32, .Rgba8, .Straight, codec_io.CodecLimits.browser()) else { assert false; return }
+        assert ga.data[0] == 199u8 && ga.data[3] == 128u8 && ga.data[4] == 0u8 && ga.data[7] == 0u8
+    }
+    let no_icc = TiffRawImage { width: 1u32, height: 1u32, bits_per_sample: 8u16, samples_per_pixel: 1u16, photometric: .BlackIsZero, data: [0u8], icc: fake_icc.clone() }
+    provide { worker_proto.MemByteStoreLayer(bs) } {
+        assert write_tiff_raw(1u32, [no_icc], TiffWriteOptions { icc_policy: .EmbedNever }) is .Err(e) && e.kind is .EmbedForbidden
+        // D-2: float TIFF32 replaces non-linear sRGB ICC with linear-srgb instead of mislabeling linear pixels.
+        let srgb_icc = cms.write_rgb_profile("srgb", false, .None)
+        let lin_icc = cms.write_rgb_profile("linear-srgb", false, .None)
+        assert icc_has_nonlinear_trc(srgb_icc.view_of()) && !icc_has_nonlinear_trc(lin_icc.view_of())
+        let f32_px = Vec.zeroed_u8(12u64)
+        let f32_img = TiffRawImage {
+            width: 1u32, height: 1u32, bits_per_sample: 32u16, samples_per_pixel: 3u16,
+            sample_format: .Float, photometric: .Rgb, data: move f32_px, icc: move srgb_icc,
+        }
+        assert write_tiff_raw(1u32, [move f32_img], TiffWriteOptions {}) is .Ok(_)
+        let .Ok(ftd) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+        let .Ok(fback) = read_tiff_page_raw(1u32, ftd, 0u64, TiffReadOptions.browser()) else { assert false; return }
+        assert !fback.icc.is_empty() && !icc_has_nonlinear_trc(fback.icc.view_of())
+    }
+
+    // 5. Synthetic 8-bit JPEG-in-TIFF (compression 7, grayscale 8x8).
+    let .Ok(gjpg) = encode_jpeg_gray([180u8; 64], 8u32, 8u32, 95u32) else { assert false; return }
+    provide { worker_proto.MemByteStoreLayer(bs) } {
+        let sw = codec_psd.StoreWriter.new(1u32, 0u64)
+        let .Ok(hp) = tf_write_header(mut sw, .Little, false) else { assert false; return }
+        let joff = sw.pos
+        assert tf_sw_write(mut sw, gjpg.view_of()) is .Ok(())
+        let .Ok(tags) = tf_build_common_tags(
+            8u32, 8u32, 8u16, 1u16, .Uint, .BlackIsZero, [], 1u16, [],
+            1u16, .None, .None, 2u16, [], [], [],
+            false, 0u32, 0u32, 8u32, [joff], [gjpg.len()],
+            false, TiffWriteOptions { byte_order: .Little, compression: .Jpeg }, .None, .None,
+        ) else { assert false; return }
+        let .Ok((ioff, _)) = tf_write_ifd(mut sw, tags.view_of(), false, .Little) else { assert false; return }
+        assert tf_patch_off(mut sw, hp, ioff, false, .Little) is .Ok(())
+        assert sw.flush() is .Ok(())
+        assert worker_proto.ByteStore.truncate(1u32, sw.pos) is .Ok(())
+        let .Ok(td) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+        let .Ok(jr) = read_tiff_page_raw(1u32, td, 0u64, TiffReadOptions.browser()) else { assert false; return }
+        let diff = jr.data[0].to_i32() - 180i32
+        assert diff >= -1i32 && diff <= 1i32
+    }
+
+    // 5b. f16 + predictor 3, Palette (8-bit expand), CMYK8 + Mask8 alpha, Lab16U, multi-band (>256 rows),
+    //     YCbCr 4:2:0 uncompressed, and EXIF (34665) sub-IFD span.
+    let f16_data: Vec<u8> = [0x00u8, 0x3Cu8, 0x00u8, 0x40u8, 0x00u8, 0x38u8, 0x00u8, 0xC0u8] // 1.0, 2.0, 0.5, -2.0
+    let p_f16 = TiffRawImage { width: 2u32, height: 2u32, bits_per_sample: 16u16, samples_per_pixel: 1u16, sample_format: .Float, photometric: .BlackIsZero, data: f16_data.clone() }
+    let cmap = cr_zero_u16(768u64)
+    cmap[1] = 0xFF00u16; cmap[256u64 + 1u64] = 0x8000u16; cmap[512u64 + 1u64] = 0x2000u16
+    let p_pal = TiffRawImage { width: 2u32, height: 1u32, bits_per_sample: 8u16, samples_per_pixel: 1u16, photometric: .Palette, color_map: move cmap, data: [0u8, 1u8] }
+    let tall = Vec.zeroed_u8(4u64 * 300u64)
+    let ti: u64 = 0u64
+    while ti < tall.len() { tall[ti] = ((ti * 7u64) & 0xFFu64).to_u8(); ti += 1u64 }
+    let p_tall = TiffRawImage { width: 4u32, height: 300u32, bits_per_sample: 8u16, samples_per_pixel: 1u16, photometric: .BlackIsZero, data: tall.clone() }
+    let p_cmyka = TiffRawImage { width: 2u32, height: 1u32, bits_per_sample: 8u16, samples_per_pixel: 5u16, photometric: .Separated, extra_samples: [.UnassociatedAlpha], data: [10u8, 20u8, 30u8, 40u8, 200u8, 50u8, 60u8, 70u8, 80u8, 90u8] }
+    provide { worker_proto.MemByteStoreLayer(bs), codec_psd.MemTileSinkLayer(ts) } {
+        assert write_tiff_raw(1u32, [p_f16], TiffWriteOptions { byte_order: .Big, compression: .Deflate, predictor: .FloatingPoint }) is .Ok(_)
+        let .Ok(td16) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+        let .Ok(b16) = read_tiff_page_raw(1u32, td16, 0u64, TiffReadOptions.browser()) else { assert false; return }
+        assert b16.data.view_of() == f16_data.view_of()
+
+        assert write_tiff_raw(1u32, [p_pal, p_tall, p_cmyka], TiffWriteOptions { compression: .Lzw, rows_per_strip: 300u32 }) is .Ok(_)
+        let .Ok(tdm) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+        let ro_pal = TiffReadOptions.browser()
+        ro_pal.expand_palette = true
+        assert decode_tiff_page_tiles(1u32, tdm, 0u64, 50u32, 0u32, ro_pal) is .Ok(_)
+        let .Ok((_lt, st_tall)) = decode_tiff_page_tiles(1u32, tdm, 1u64, 51u32, 0u32, TiffReadOptions.browser()) else { assert false; return }
+        assert st_tall.tiles_emitted == 2u64
+        let .Ok((lc, _sc)) = decode_tiff_page_tiles(1u32, tdm, 2u64, 52u32, 53u32, TiffReadOptions.browser()) else { assert false; return }
+        assert lc.fmt is .Cmyk8 && lc.alpha_fmt == .Some(.Mask8)
+
+        // Synthetic YCbCr 4:2:0 (2x2) + EXIF sub-IFD (tag 34665).
+        let sw = codec_psd.StoreWriter.new(1u32, 0u64)
+        let .Ok(hp) = tf_write_header(mut sw, .Little, false) else { assert false; return }
+        let yoff = sw.pos
+        // 4 Y=200, Cb=128, Cr=128 -> neutral gray (200, 200, 200).
+        let ycell: [u8; 6] = [200u8, 200u8, 200u8, 200u8, 128u8, 128u8]
+        assert tf_sw_write(mut sw, ycell) is .Ok(())
+        let exif_off = sw.pos
+        // Minimal 1-entry EXIF IFD (tag 0x9000 ExifVersion = "0232", next=0).
+        let exif_ifd: [u8; 18] = [1u8, 0u8, 0x00u8, 0x90u8, 7u8, 0u8, 4u8, 0u8, 0u8, 0u8, '0', '2', '3', '2', 0u8, 0u8, 0u8, 0u8]
+        assert tf_sw_write(mut sw, exif_ifd) is .Ok(())
+        let .Ok(ytags) = tf_build_common_tags(
+            2u32, 2u32, 8u16, 3u16, .Uint, .YCbCr, [], 1u16, [],
+            1u16, .None, .None, 2u16, [], [], [],
+            false, 0u32, 0u32, 2u32, [yoff], [6u64],
+            false, TiffWriteOptions { byte_order: .Little, compression: .None }, .None, .None,
+        ) else { assert false; return }
+        ytags.push(tf_tag_u32(tiff_ifd.TAG_EXIF_IFD, exif_off.to_u32(), .Little))
+        let .Ok((ioff, _)) = tf_write_ifd(mut sw, ytags.view_of(), false, .Little) else { assert false; return }
+        assert tf_patch_off(mut sw, hp, ioff, false, .Little) is .Ok(())
+        assert sw.flush() is .Ok(())
+        assert worker_proto.ByteStore.truncate(1u32, sw.pos) is .Ok(())
+        let .Ok(tdy) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+        assert tdy.pages[0].exif_ifd_offset == .Some(exif_off)
+        assert tdy.pages[0].exif_ifd_span == .Some(ByteSpan { offset: exif_off, len: 18u64 })
+        assert decode_tiff_page_tiles(1u32, tdy, 0u64, 54u32, 0u32, TiffReadOptions.browser()) is .Ok(_)
+    }
+    provide { codec_psd.MemTileSourceLayer(ts) } {
+        let .Ok(gp) = collect_surface_tiles(50u32, 2u32, 1u32, .Rgba8, .Opaque, codec_io.CodecLimits.browser()) else { assert false; return }
+        assert gp.data[4] == 0xFFu8 && gp.data[5] == 0x80u8 && gp.data[6] == 0x20u8 && gp.data[7] == 255u8
+        let .Ok(gt) = collect_surface_tiles(51u32, 4u32, 300u32, .Gray8, .Opaque, codec_io.CodecLimits.browser()) else { assert false; return }
+        assert gt.data.view_of() == tall.view_of()
+        let .Ok(gca) = collect_surface_tiles(53u32, 2u32, 1u32, .Mask8, .Opaque, codec_io.CodecLimits.browser()) else { assert false; return }
+        assert gca.data[0] == 200u8 && gca.data[1] == 90u8
+        let .Ok(gy) = collect_surface_tiles(54u32, 2u32, 2u32, .Rgba8, .Opaque, codec_io.CodecLimits.browser()) else { assert false; return }
+        assert gy.data[0] == 200u8 && gy.data[1] == 200u8 && gy.data[2] == 200u8 && gy.data[12] == 200u8
+    }
+
+    // 5c. Real-world quirks: value/IFD overlap opt-in, legacy 322/323 + 273/279
+    //     tiles, padded short final LZW strip, sparse (0,0) planar strip, and
+    //     missing PhotometricInterpretation on spp == 1 (rejected for spp == 3).
+    provide { worker_proto.MemByteStoreLayer(bs) } {
+        // Value span overlapping an EXIF sub-IFD (tag 50341).
+        let sw_ov = codec_psd.StoreWriter.new(3u32, 0u64)
+        assert bs.put_rw(3u32, []) is .Ok(())
+        let .Ok(hp_ov) = tf_write_header(mut sw_ov, .Little, false) else { assert false; return }
+        let px_ov = sw_ov.pos
+        assert tf_sw_write(mut sw_ov, [77u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) is .Ok(())
+        let ex_ov = sw_ov.pos
+        let ex_ifd: [u8; 18] = [1u8, 0u8, 0x00u8, 0x90u8, 7u8, 0u8, 4u8, 0u8, 0u8, 0u8, '0', '2', '3', '2', 0u8, 0u8, 0u8, 0u8]
+        assert tf_sw_write(mut sw_ov, ex_ifd) is .Ok(())
+        let ov_tags: Vec<TfTag> = [
+            tf_tag_u32(tiff_ifd.TAG_IMAGE_WIDTH, 1u32, .Little),
+            tf_tag_u32(tiff_ifd.TAG_IMAGE_LENGTH, 1u32, .Little),
+            tf_tag_u16(tiff_ifd.TAG_BITS_PER_SAMPLE, 8u16, .Little),
+            tf_tag_u32(tiff_ifd.TAG_STRIP_OFFSETS, px_ov.to_u32(), .Little),
+            tf_tag_u32(tiff_ifd.TAG_STRIP_BYTE_COUNTS, 1u32, .Little),
+            tf_tag_u32(tiff_ifd.TAG_EXIF_IFD, ex_ov.to_u32(), .Little),
+            TfTag { tag: 50_341u16, ftype: TF_TY_UNDEFINED, count: 12u64, pre_off: .Some(px_ov), pre_len: 12u64 },
+        ]
+        let .Ok((io_ov, _)) = tf_write_ifd(mut sw_ov, ov_tags.view_of(), false, .Little) else { assert false; return }
+        assert tf_patch_off(mut sw_ov, hp_ov, io_ov, false, .Little) is .Ok(())
+        assert sw_ov.flush() is .Ok(())
+        assert worker_proto.ByteStore.truncate(3u32, sw_ov.pos) is .Ok(())
+        let ro_strict = TiffReadOptions.browser()
+        ro_strict.strict_value_overlap = true
+        assert inspect_tiff(3u32, ro_strict) is .Err(oe) && oe.code == "tiff.value_overlap"
+        let .Ok(td_ov) = inspect_tiff(3u32, TiffReadOptions.browser()) else { assert false; return }
+        assert td_ov.pages[0].photometric is .BlackIsZero && has_issue(td_ov.pages[0].issues.view_of(), "tiff.missing_photometric")
+
+        // Missing PhotometricInterpretation with spp == 3 remains rejected.
+        let sw_mp = codec_psd.StoreWriter.new(3u32, 0u64)
+        let .Ok(hp_mp) = tf_write_header(mut sw_mp, .Little, false) else { assert false; return }
+        let px_mp = sw_mp.pos
+        assert tf_sw_write(mut sw_mp, [1u8, 2u8, 3u8]) is .Ok(())
+        let mp_tags: Vec<TfTag> = [
+            tf_tag_u32(tiff_ifd.TAG_IMAGE_WIDTH, 1u32, .Little),
+            tf_tag_u32(tiff_ifd.TAG_IMAGE_LENGTH, 1u32, .Little),
+            tf_tag_u16(tiff_ifd.TAG_BITS_PER_SAMPLE, 8u16, .Little),
+            tf_tag_u16(tiff_ifd.TAG_SAMPLES_PER_PIXEL, 3u16, .Little),
+            tf_tag_u32(tiff_ifd.TAG_STRIP_OFFSETS, px_mp.to_u32(), .Little),
+            tf_tag_u32(tiff_ifd.TAG_STRIP_BYTE_COUNTS, 3u32, .Little),
+        ]
+        let .Ok((io_mp, _)) = tf_write_ifd(mut sw_mp, mp_tags.view_of(), false, .Little) else { assert false; return }
+        assert tf_patch_off(mut sw_mp, hp_mp, io_mp, false, .Little) is .Ok(())
+        assert sw_mp.flush() is .Ok(())
+        assert worker_proto.ByteStore.truncate(3u32, sw_mp.pos) is .Ok(())
+        assert inspect_tiff(3u32, TiffReadOptions.browser()) is .Err(me) && me.code == "tiff.missing_photometric"
+
+        // Legacy tiled TIFF (322/323 + 273/279 without 324/325): 4x2 as two 2x2 tiles.
+        let sw_lt = codec_psd.StoreWriter.new(3u32, 0u64)
+        let .Ok(hp_lt) = tf_write_header(mut sw_lt, .Little, false) else { assert false; return }
+        let t0_off = sw_lt.pos
+        assert tf_sw_write(mut sw_lt, [1u8, 2u8, 5u8, 6u8]) is .Ok(())
+        let t1_off = sw_lt.pos
+        assert tf_sw_write(mut sw_lt, [3u8, 4u8, 7u8, 8u8]) is .Ok(())
+        let .Ok(lt_tags) = tf_build_common_tags(
+            4u32, 2u32, 8u16, 1u16, .Uint, .BlackIsZero, [], 1u16, [],
+            1u16, .None, .None, 2u16, [], [], [],
+            false, 0u32, 0u32, 2u32, [t0_off, t1_off], [4u64, 4u64],
+            false, TiffWriteOptions { compression: .None }, .None, .None,
+        ) else { assert false; return }
+        lt_tags.push(tf_tag_u16(tiff_ifd.TAG_TILE_WIDTH, 2u16, .Little))
+        lt_tags.push(tf_tag_u16(tiff_ifd.TAG_TILE_LENGTH, 2u16, .Little))
+        let .Ok((io_lt, _)) = tf_write_ifd(mut sw_lt, lt_tags.view_of(), false, .Little) else { assert false; return }
+        assert tf_patch_off(mut sw_lt, hp_lt, io_lt, false, .Little) is .Ok(())
+        assert sw_lt.flush() is .Ok(())
+        assert worker_proto.ByteStore.truncate(3u32, sw_lt.pos) is .Ok(())
+        let .Ok(td_lt) = inspect_tiff(3u32, TiffReadOptions.browser()) else { assert false; return }
+        assert td_lt.pages[0].is_tiled && has_issue(td_lt.pages[0].issues.view_of(), "tiff.legacy_tile_tags")
+        let .Ok(r_lt) = read_tiff_page_raw(3u32, td_lt, 0u64, TiffReadOptions.browser()) else { assert false; return }
+        assert r_lt.data == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+
+        // Short final LZW strip padded to full RowsPerStrip (2x3, rps=2; strip 1 encodes 4 bytes for 2 needed).
+        let .Ok(s0_lzw) = codec_io.lzw_encode([10u8, 20u8, 30u8, 40u8], 1u8) else { assert false; return }
+        let .Ok(s1_lzw) = codec_io.lzw_encode([50u8, 60u8, 0u8, 0u8], 1u8) else { assert false; return }
+        let sw_lz = codec_psd.StoreWriter.new(3u32, 0u64)
+        let .Ok(hp_lz) = tf_write_header(mut sw_lz, .Little, false) else { assert false; return }
+        let s0_o = sw_lz.pos; assert tf_sw_write(mut sw_lz, s0_lzw.view_of()) is .Ok(())
+        let s1_o = sw_lz.pos; assert tf_sw_write(mut sw_lz, s1_lzw.view_of()) is .Ok(())
+        let .Ok(lz_tags) = tf_build_common_tags(
+            2u32, 3u32, 8u16, 1u16, .Uint, .BlackIsZero, [], 1u16, [],
+            1u16, .None, .None, 2u16, [], [], [],
+            false, 0u32, 0u32, 2u32, [s0_o, s1_o], [s0_lzw.len(), s1_lzw.len()],
+            false, TiffWriteOptions { compression: .Lzw }, .None, .None,
+        ) else { assert false; return }
+        let .Ok((io_lz, _)) = tf_write_ifd(mut sw_lz, lz_tags.view_of(), false, .Little) else { assert false; return }
+        assert tf_patch_off(mut sw_lz, hp_lz, io_lz, false, .Little) is .Ok(())
+        assert sw_lz.flush() is .Ok(())
+        assert worker_proto.ByteStore.truncate(3u32, sw_lz.pos) is .Ok(())
+        let .Ok(td_lz) = inspect_tiff(3u32, TiffReadOptions.browser()) else { assert false; return }
+        let .Ok(r_lz) = read_tiff_page_raw(3u32, td_lz, 0u64, TiffReadOptions.browser()) else { assert false; return }
+        assert r_lz.data == [10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+
+        // Sparse (0, 0) second plane in a planar Deflate TIFF yields zeros.
+        let .Ok(p0_z) = cr_zlib_encode([9u8, 11u8], 6u8, "tiff.deflate_encode") else { assert false; return }
+        let sw_sp = codec_psd.StoreWriter.new(3u32, 0u64)
+        let .Ok(hp_sp) = tf_write_header(mut sw_sp, .Little, false) else { assert false; return }
+        let p0_o = sw_sp.pos; assert tf_sw_write(mut sw_sp, p0_z.view_of()) is .Ok(())
+        let .Ok(sp_tags) = tf_build_common_tags(
+            2u32, 1u32, 8u16, 2u16, .Uint, .BlackIsZero, [.Unspecified], 1u16, [],
+            1u16, .None, .None, 2u16, [], [], [],
+            false, 0u32, 0u32, 1u32, [p0_o, 0u64], [p0_z.len(), 0u64],
+            false, TiffWriteOptions { compression: .Deflate, planar_config: .Planar }, .None, .None,
+        ) else { assert false; return }
+        let .Ok((io_sp, _)) = tf_write_ifd(mut sw_sp, sp_tags.view_of(), false, .Little) else { assert false; return }
+        assert tf_patch_off(mut sw_sp, hp_sp, io_sp, false, .Little) is .Ok(())
+        assert sw_sp.flush() is .Ok(())
+        assert worker_proto.ByteStore.truncate(3u32, sw_sp.pos) is .Ok(())
+        let .Ok(td_sp) = inspect_tiff(3u32, TiffReadOptions.browser()) else { assert false; return }
+        let .Ok(r_sp) = read_tiff_page_raw(3u32, td_sp, 0u64, TiffReadOptions.browser()) else { assert false; return }
+        assert r_sp.data == [9u8, 0u8, 11u8, 0u8]
+    }
+
+    // 6. Truncation fuzz (0 traps).
+    let .Some(sample) = bs.get_bytes(1u32) else { assert false; return }
+    let cut: u64 = 0u64
+    while cut < sample.len() {
+        assert bs.put_ro(2u32, sample.view_range(0u64, cut)) is .Ok(())
+        provide { worker_proto.MemByteStoreLayer(bs) } {
+            if inspect_tiff(2u32, TiffReadOptions.browser()) is .Ok(td) {
+                let _ = read_tiff_page_raw(2u32, td, 0u64, TiffReadOptions.browser())
+            }
+        }
+        cut += 5u64
+    }
+    assert ts.close() && bs.close()
+}
+
+test "codec_raster.tiff: LE & BE layered TIFF tag 37724 (v1/v2, B-C6 BE pixel samples) + 34377 resources" {
+    assert TF_37724_V1.len() + 1u64 == 36u64
+    assert TF_37724_V2.len() + 1u64 == 36u64
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_rw(1u32, []) is .Ok(())
+    let src_ts = codec_psd.MemTileStore.new()
+
+    // 2x1 16-bit Grayscale layer with exact samples [0x1234, 0xABCD].
+    let tile16 = Vec.zeroed_u8(doc.PixelFormat.Gray16U.tile_bytes())
+    codec_io.ByteOrder.Little.put_u16(mut tile16, 0u64, 0x1234u16)
+    codec_io.ByteOrder.Little.put_u16(mut tile16, 2u64, 0xABCDu16)
+    assert src_ts.put_raw(1u32, 0i32, 0i32, .Gray16U, .Opaque, tile16.view_of()) is .Ok(())
+
+    let pass: u64 = 0u64
+    while pass < 3u64 {
+        let bo: codec_io.ByteOrder = if pass == 0u64 { .Little } else if pass == 1u64 { .Big } else { .Little }
+        let ver: codec_psd.PsdVersion = if pass == 2u64 { .V2 } else { .V1 }
+        let big = pass == 2u64
+        let ldoc = codec_psd.PsdDocument {
+            header: codec_psd.PsdHeader { version: ver, channels: 1u16, height: 1u32, width: 2u32, depth: 16u16, color_mode: .Grayscale },
+            layers: [codec_psd.PsdLayerMeta {
+                rect: codec_psd.PsdRect { top: 0i32, left: 0i32, bottom: 1i32, right: 2i32 },
+                name: "Layer-é",
+                has_unicode_name: true,
+                surface_tag: 1u32,
+            }],
+        }
+        let pspec = TiffTilePageSpec { surface_tag: 1u32, width: 2u32, height: 1u32, fmt: .Gray16U, include_alpha: false }
+        let topts = TiffWriteOptions { byte_order: bo, bigtiff: big, compression: .None, write_image_resources: true }
+        let popts = codec_psd.PsdWriteOptions { layer_compression: .Raw, write_version_info: true }
+        provide { worker_proto.MemByteStoreLayer(bs), codec_psd.MemTileSourceLayer(src_ts), codec_psd.EmptyBlobSourceLayer } {
+            assert write_layered_tiff(1u32, pspec, ldoc, topts, popts) is .Ok(_)
+        }
+        let .Some(fb) = bs.get_bytes(1u32) else { assert false; return }
+        let dst_ts = codec_psd.MemTileStore.new()
+        provide { worker_proto.MemByteStoreLayer(bs), codec_psd.MemTileSinkLayer(dst_ts), codec_psd.DiscardBlobSinkLayer } {
+            let .Ok(td) = inspect_tiff(1u32, TiffReadOptions.browser()) else { assert false; return }
+            assert td.pages[0].has_layers()
+            let .Some(lsp) = td.pages[0].image_source_data_span else { assert false; return }
+            // Check 36-byte header + per-block signature (MIB8/46B8 for LE, 8BIM for BE).
+            let sig_off = lsp.offset + 36u64
+            if bo is .Little {
+                if ver is .V2 {
+                    assert fb[sig_off] == '4' && fb[sig_off + 1u64] == '6' && fb[sig_off + 2u64] == 'B' && fb[sig_off + 3u64] == '8'
+                } else {
+                    assert fb[sig_off] == 'M' && fb[sig_off + 1u64] == 'I' && fb[sig_off + 2u64] == 'B' && fb[sig_off + 3u64] == '8'
+                }
+                assert fb[sig_off + 4u64] == '6' && fb[sig_off + 5u64] == '1' && fb[sig_off + 6u64] == 'r' && fb[sig_off + 7u64] == 'L'
+            } else {
+                assert fb[sig_off] == '8' && fb[sig_off + 1u64] == 'B' && fb[sig_off + 2u64] == 'I' && fb[sig_off + 3u64] == 'M'
+                assert fb[sig_off + 4u64] == 'L' && fb[sig_off + 5u64] == 'r' && fb[sig_off + 6u64] == '1' && fb[sig_off + 7u64] == '6'
+            }
+            // Verify 34377 (0x8649) is ALWAYS big-endian even in LE TIFF!
+            if td.pages[0].image_resources_span is .Some(rsp) {
+                assert fb[rsp.offset] == '8' && fb[rsp.offset + 1u64] == 'B' && fb[rsp.offset + 2u64] == 'I' && fb[rsp.offset + 3u64] == 'M'
+                let budget = codec_psd.ForeignBudget.new(1_048_576u64, 64u64)
+                let issues: Vec<doc.ImportIssue> = []
+                let .Ok(.Some(rs)) = read_tiff_image_resources(1u32, td.pages[0], codec_psd.PsdReadOptions.browser(), mut budget, mut issues) else { assert false; return }
+                assert rs.has_version_info
+            }
+            // Read 37724 layers & verify B-C6: wire samples are ALWAYS big-endian [0x12, 0x34, 0xAB, 0xCD]!
+            let .Ok(.Some(ed)) = read_tiff_layers(1u32, td, 0u64, codec_psd.PsdReadOptions.browser()) else { assert false; return }
+            assert ed.header.version == ver && ed.layers.len() == 1u64
+            assert ed.layers[0].name == "Layer-é"
+            let co = ed.layers[0].channels[0].file_offset + 2u64
+            assert fb[co] == 0x12u8 && fb[co + 1u64] == 0x34u8 && fb[co + 2u64] == 0xABu8 && fb[co + 3u64] == 0xCDu8
+            let .Ok(sts) = decode_tiff_layers(1u32, mut ed, codec_psd.PsdReadOptions.browser()) else { assert false; return }
+            assert sts.len() == 1u64
+            let stag = ed.layers[0].surface_tag
+            let .Some(blob) = dst_ts.get(stag, 0i32, 0i32) else { assert false; return }
+            let .Ok((_m, raw_out)) = photo.decode_bdt2(blob.view_of()) else { assert false; return }
+            assert raw_out.view_of() == tile16.view_of()
+        }
+        assert dst_ts.close()
+        pass += 1u64
+    }
+    assert src_ts.close() && bs.close()
+}

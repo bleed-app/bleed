@@ -1,0 +1,1983 @@
+/// Clean-room DNG 1.0-1.7.1 (non-JXL) reader, tile/strip & auxiliary-IFD
+/// decoder, and `R0-R1` linearizer / normalizer.
+///
+/// Reuses `pkg/tiff_ifd` for TIFF 6.0 and BigTIFF traversal, `unpack.blood`
+/// for uncompressed integer/float, `ljpeg.blood` for `SOF3` lossless JPEG,
+/// `deflate_raw.blood` for bomb-safe Deflate (float/u32/masks/depth), and
+/// `image` for 8-bit lossy JPEG (`34892` / `7`). Reports a clean
+/// `UnsupportedCompression` error with `code = 52546` for JPEG XL (`52546`).
+///
+/// Key invariants:
+/// - `RawMeta` keeps all large tables out-of-line via `host_buf_id` in
+///   `DngDoc.tables` (`RawTableStore`).
+/// - Gain-map IFDs (`NewSubfileType = 32` / `Photometric = 52553`) are accepted
+///   ONLY in output-referred DNGs (`ColorimetricReference` 1 or 2).
+/// - `ProfileGainTableMap2` (`0xCD40`) supersedes `ProfileGainTableMap` (`0xCD2D`).
+/// - `prepare_dng_linear` normalizes by `WhiteLevel` and uses
+///   `LinearResponseLimit` strictly as the clip threshold.
+/// - `OpcodeList2` and `OpcodeList3` clip to `[0.0, 1.0]` after each opcode.
+///
+/// Zero recursion; checked `u64` math; NaN/Inf sanitized to `0.0`.
+namespace raw
+
+/// Opened DNG container (metadata + sideband `host_buf_id` table store +
+/// tile/strip index; pixel payloads are decoded lazily on demand).
+pub struct DngDoc {
+    pub meta: RawMeta
+    pub tables: RawTableStore
+    pub profile: DcpProfile
+    pub gain_table: Option<GainTableMap> = .None
+    pub opcodes1: Vec<OpcodeEntry> = []
+    pub opcodes2: Vec<OpcodeEntry> = []
+    pub opcodes3: Vec<OpcodeEntry> = []
+    pub order: tiff_ifd.ByteOrder = .Little
+    pub is_bigtiff: bool = false
+    pub is_tiled: bool = false
+    pub planar_config: u16 = 1u16
+    pub predictor: u32 = PRED_NONE
+    pub sample_format_raw: u16 = SAMPLE_FORMAT_UINT
+    pub photometric: u16 = PHOTO_CFA
+    pub compression: u32 = COMP_UNCOMPRESSED
+    pub rows_per_strip: u32 = 0u32
+    pub row_interleave: u32 = 1u32
+    pub col_interleave: u32 = 1u32
+    pub raw_ifd_offset: u64 = 0u64
+    pub file_len: u64 = 0u64
+    pub tile_offsets: Vec<u64> = []
+    pub tile_byte_counts: Vec<u64> = []
+    pub jpeg_tables: Vec<u8> = []
+    pub warnings: Vec<str> = []
+}
+
+// ---------------------------------------------------------------------------
+// Shared metadata tag bag (zero-duplication between slice & ByteStore open)
+// ---------------------------------------------------------------------------
+
+priv struct DnTagVal {
+    ifd_idx: u32
+    tag: u16
+    entry: tiff_ifd.IfdEntry
+    bytes: Vec<u8>
+}
+
+priv struct DnTagBag {
+    items: Vec<DnTagVal> = []
+    total_bytes: u64 = 0u64
+}
+
+priv fn dn_tag_cap(tag: u16, limits: RawLimits) -> u64 {
+    match tag {
+        TAG_NEW_SUBFILE_TYPE | TAG_IMAGE_WIDTH | TAG_IMAGE_LENGTH | TAG_COMPRESSION
+        | TAG_PHOTOMETRIC | TAG_ORIENTATION | TAG_SAMPLES_PER_PIXEL | TAG_ROWS_PER_STRIP
+        | TAG_PLANAR_CONFIG | TAG_PREDICTOR | TAG_TILE_WIDTH | TAG_TILE_LENGTH
+        | TAG_JPEG_IF_OFFSET | TAG_JPEG_IF_BYTE_COUNT | TAG_CFA_REPEAT_PATTERN_DIM
+        | TAG_CFA_LAYOUT | TAG_COLORIMETRIC_REFERENCE | TAG_DEPTH_FORMAT
+        | TAG_ROW_INTERLEAVE_FACTOR | TAG_COLUMN_INTERLEAVE_FACTOR | TAG_SUB_TILE_BLOCK_SIZE
+        | TAG_DNG_VERSION | TAG_DNG_BACKWARD_VERSION | TAG_BLACK_LEVEL_REPEAT_DIM
+        | TAG_BASELINE_EXPOSURE | TAG_LINEAR_RESPONSE_LIMIT | TAG_DEFAULT_SCALE
+        | TAG_DEFAULT_CROP_ORIGIN | TAG_DEFAULT_CROP_SIZE | TAG_DEFAULT_USER_CROP
+        | TAG_ACTIVE_AREA | TAG_MASK_SUB_AREA | TAG_AS_SHOT_WHITE_XY => 64u64,
+
+        TAG_BITS_PER_SAMPLE | TAG_SAMPLE_FORMAT | TAG_CFA_PATTERN | TAG_CFA_PLANE_COLOR
+        | TAG_WHITE_LEVEL | TAG_ANALOG_BALANCE | TAG_AS_SHOT_NEUTRAL | TAG_NOISE_PROFILE
+        | TAG_EXTRA_CAMERA_PROFILES => 256u64,
+
+        TAG_MAKE | TAG_MODEL | TAG_UNIQUE_CAMERA_MODEL | TAG_SOFTWARE | TAG_COPYRIGHT
+        | TAG_SEMANTIC_NAME | TAG_SEMANTIC_INSTANCE_ID | TAG_LENS_MODEL
+        | TAG_DATE_TIME_ORIGINAL => DEFAULT_MAX_STRING_BYTES,
+
+        TAG_EXPOSURE_TIME | TAG_F_NUMBER | TAG_ISO_SPEED | TAG_FOCAL_LENGTH
+        | TAG_FOCAL_LENGTH_35MM | TAG_SUBJECT_DISTANCE | TAG_PIXEL_X_DIM | TAG_PIXEL_Y_DIM => 64u64,
+
+        TAG_BLACK_LEVEL => MAX_BLACK_REPEAT_CELLS * 8u64,
+        TAG_BLACK_LEVEL_DELTA_H | TAG_BLACK_LEVEL_DELTA_V => limits.max_dim.to_u64() * 8u64,
+        TAG_MASKED_AREAS => MAX_MASKED_AREAS * 32u64,
+        TAG_LINEARIZATION_TABLE => MAX_LIN_TABLE_ENTRIES * 2u64,
+        TAG_STRIP_OFFSETS | TAG_STRIP_BYTE_COUNTS | TAG_TILE_OFFSETS | TAG_TILE_BYTE_COUNTS =>
+            std.u64.saturating_mul(limits.max_tiles.to_u64(), 8u64),
+        TAG_JPEG_TABLES => 65_536u64,
+        TAG_OPCODE_LIST_1 | TAG_OPCODE_LIST_2 | TAG_OPCODE_LIST_3 => limits.max_opcode_bytes,
+        TAG_PROFILE_GAIN_TABLE_MAP | TAG_PROFILE_GAIN_TABLE_MAP_2 =>
+            std.u64.saturating_add(80u64, std.u64.saturating_mul(limits.max_gainmap_samples, 4u64)),
+        _ => 0u64,
+    }
+}
+
+priv fn dn_bag_find(bag: DnTagBag, ifd_idx: u32, tag: u16) -> Option<u64> {
+    for i in 0u64..bag.items.len() {
+        if bag.items[i].ifd_idx == ifd_idx && bag.items[i].tag == tag {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn dn_bag_u64_vec(bag: DnTagBag, ord: tiff_ifd.ByteOrder, ifd_idx: u32, tag: u16, max_c: u64) -> Result<Option<Vec<u64>>, Error> {
+    let .Some(i) = dn_bag_find(bag, ifd_idx, tag) else {
+        let none: Option<Vec<u64>> = .None
+        return .Ok(move none)
+    }
+    let it = bag.items[i]
+    match tiff_ifd.decode_u64_vec(ord, it.entry, it.bytes.view_of(), max_c) {
+        .Ok(v) => .Ok(.Some(move v)),
+        .Err(te) => .Err(raw_from_tiff_err(te)),
+    }
+}
+
+priv fn dn_bag_u64_opt(bag: DnTagBag, ord: tiff_ifd.ByteOrder, ifd_idx: u32, tag: u16) -> Option<u64> {
+    let .Some(i) = dn_bag_find(bag, ifd_idx, tag) else { return .None }
+    let it = bag.items[i]
+    if tiff_ifd.decode_u64_vec(ord, it.entry, it.bytes.view_of(), 64u64) is .Ok(v) {
+        if !v.is_empty() { return .Some(v[0u64]) }
+    }
+    .None
+}
+
+priv fn dn_bag_f64_vec(bag: DnTagBag, ord: tiff_ifd.ByteOrder, ifd_idx: u32, tag: u16, max_c: u64) -> Result<Option<Vec<f64>>, Error> {
+    let .Some(i) = dn_bag_find(bag, ifd_idx, tag) else {
+        let none: Option<Vec<f64>> = .None
+        return .Ok(move none)
+    }
+    let it = bag.items[i]
+    let v = decode_f64_lenient(ord, it.entry, it.bytes.view_of(), max_c)?
+    .Ok(.Some(move v))
+}
+
+priv fn dn_bag_str(bag: DnTagBag, ifd_idx: u32, tag: u16) -> str {
+    let .Some(i) = dn_bag_find(bag, ifd_idx, tag) else { return "" }
+    let it = bag.items[i]
+    if !(it.entry.field_type is .Ascii | .Byte) { return "" }
+    let b = it.bytes.view_of()
+    let end: u64 = 0u64
+    while end < b.len() && b[end] != 0u8 { end += 1u64 }
+    std.text.from_utf8_lossy(b[0u64..end])
+}
+
+priv fn dn_bag_bytes(bag: DnTagBag, ifd_idx: u32, tag: u16) -> Option<Vec<u8>> {
+    let .Some(i) = dn_bag_find(bag, ifd_idx, tag) else { return .None }
+    .Some(bag.items[i].bytes.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Core DNG assembly (shared by `open_dng_slice` and `open_dng_store`)
+// ---------------------------------------------------------------------------
+
+priv fn dn_span_overlaps_meta(
+    tdoc: tiff_ifd.TiffDoc,
+    previews: [PreviewSpan],
+    start: u64,
+    end: u64,
+) -> bool {
+    if start >= end { return false }
+    if start < tdoc.header.header_len { return true }
+    for i in 0u64..tdoc.ifds.len() {
+        let ifd = tdoc.ifds[i]
+        if start < ifd.end_offset && ifd.offset < end { return true }
+        for j in 0u64..ifd.entries.len() {
+            let e = ifd.entries[j]
+            if !e.is_inline && e.byte_len > 0u64 {
+                let ve = std.u64.saturating_add(e.value_offset, e.byte_len)
+                if start < ve && e.value_offset < end { return true }
+            }
+        }
+    }
+    for i in 0u64..previews.len() {
+        let p = previews[i]
+        if p.len > 0u64 {
+            let pe = std.u64.saturating_add(p.offset, p.len)
+            if start < pe && p.offset < end { return true }
+        }
+    }
+    false
+}
+
+priv fn dn_assemble_doc(
+    tdoc: tiff_ifd.TiffDoc,
+    bag: DnTagBag,
+    move profile: DcpProfile,
+    file_len: u64,
+    limits: RawLimits,
+) -> Result<DngDoc, Error> {
+    if tdoc.ifds.is_empty() {
+        return .Err(raw_err(.Malformed, 0u64, "DNG has no IFDs"))
+    }
+    let ord = tdoc.header.order
+    let meta = RawMeta.empty()
+    let tables = RawTableStore.new(limits.max_table_bytes)
+    let warnings: Vec<str> = []
+
+    // Require DNGVersion (0xC612) in IFD0.
+    let .Some(dvb) = dn_bag_bytes(bag, 0u32, TAG_DNG_VERSION) else {
+        return .Err(raw_err(.UnsupportedFormat, 0u64, "missing DNGVersion tag (0xC612)"))
+    }
+    if dvb.len() != 4u64 || dvb[0u64] == 0u8 {
+        return .Err(raw_err(.Malformed, 0u64, "invalid DNGVersion tag"))
+    }
+    meta.dng_version = [dvb[0u64], dvb[1u64], dvb[2u64], dvb[3u64]]
+    let bver: [u8; 4] = if dn_bag_bytes(bag, 0u32, TAG_DNG_BACKWARD_VERSION) is .Some(bvb) {
+        if bvb.len() == 4u64 { [bvb[0u64], bvb[1u64], bvb[2u64], bvb[3u64]] }
+        else { [dvb[0u64], dvb[1u64], 0u8, 0u8] }
+    } else {
+        [dvb[0u64], dvb[1u64], 0u8, 0u8]
+    }
+    meta.dng_backward_version = bver
+    if pack_dng_version(bver) > DNG_VERSION_1_7_1_0 {
+        return .Err(raw_err_code(.UnsupportedFormat, 0u64, pack_dng_version(bver), "DNGBackwardVersion exceeds 1.7.1.0"))
+    }
+
+    // ColorimetricReference (0xC6BF): 0 = scene, 1 = output SDR, 2 = output HDR.
+    let cref_raw = dn_bag_u64_opt(bag, ord, 0u32, TAG_COLORIMETRIC_REFERENCE) ?? 0u64
+    meta.colorimetric_ref = match ColorimetricRef.from_u16((cref_raw & 0xFFFFu64).to_u16()) {
+        .Some(c) => c,
+        .None => {
+            if limits.strict_dng {
+                return .Err(raw_err_code(.Malformed, 0u64, cref_raw.to_u32(), "unknown ColorimetricReference"))
+            }
+            .SceneReferred
+        }
+    }
+
+    meta.format = .Dng
+    meta.make = std.text.trim(dn_bag_str(bag, 0u32, TAG_MAKE))
+    meta.model = std.text.trim(dn_bag_str(bag, 0u32, TAG_MODEL))
+    meta.unique_model = std.text.trim(dn_bag_str(bag, 0u32, TAG_UNIQUE_CAMERA_MODEL))
+    meta.software = std.text.trim(dn_bag_str(bag, 0u32, TAG_SOFTWARE))
+    meta.copyright = dn_bag_str(bag, 0u32, TAG_COPYRIGHT)
+    meta.orientation = sanitize_orientation(dn_bag_u64_opt(bag, ord, 0u32, TAG_ORIENTATION) ?? 1u64)
+
+    // Classify all Root and SubIFD directories.
+    let raw_idx_opt: Option<u32> = .None
+    let best_score: u32 = 0u32
+    let best_area: u64 = 0u64
+    for i in 0u64..tdoc.ifds.len() {
+        let ifd = tdoc.ifds[i]
+        if !(ifd.kind is .Root | .SubIfd) { continue }
+        let ii = i.to_u32()
+        let sf = (dn_bag_u64_opt(bag, ord, ii, TAG_NEW_SUBFILE_TYPE) ?? 0u64).to_u32()
+        let w64 = dn_bag_u64_opt(bag, ord, ii, TAG_IMAGE_WIDTH) ?? 0u64
+        let h64 = dn_bag_u64_opt(bag, ord, ii, TAG_IMAGE_LENGTH) ?? 0u64
+        let w = if w64 > 0xFFFF_FFFFu64 { 0u32 } else { w64.to_u32() }
+        let h = if h64 > 0xFFFF_FFFFu64 { 0u32 } else { h64.to_u32() }
+        let comp = (dn_bag_u64_opt(bag, ord, ii, TAG_COMPRESSION) ?? 1u64).to_u32()
+        let photo = (dn_bag_u64_opt(bag, ord, ii, TAG_PHOTOMETRIC) ?? 0u64).to_u16()
+        let bps = (dn_bag_u64_opt(bag, ord, ii, TAG_BITS_PER_SAMPLE) ?? 0u64).to_u8()
+        let spp = (dn_bag_u64_opt(bag, ord, ii, TAG_SAMPLES_PER_PIXEL) ?? 1u64).to_u8()
+        let sfmt = (dn_bag_u64_opt(bag, ord, ii, TAG_SAMPLE_FORMAT) ?? 1u64).to_u16()
+        let area = std.u64.saturating_mul(w.to_u64(), h.to_u64())
+
+        if sf == SF_GAIN_MAP || photo == PHOTO_GAIN_MAP {
+            // DNG 1.7 / C-M7: gain-map IFD is allowed ONLY in output-referred DNGs!
+            if !meta.colorimetric_ref.is_output_referred() {
+                if limits.strict_dng {
+                    return .Err(raw_err(.Malformed, ifd.offset, "gain-map IFD is forbidden in scene-referred DNG"))
+                }
+                meta.rejected_scene_gain_map = true
+                warnings.push("gain-map IFD ignored in scene-referred DNG")
+            } else if (spp == 1u8 || spp == 3u8) && meta.aux.len() < MAX_AUX_IMAGES {
+                meta.aux.push(AuxImageRef {
+                    kind: .GainMap, ifd_offset: ifd.offset, width: w, height: h,
+                    bits: bps, planes: spp, sample_format: sfmt, compression: comp,
+                    photometric: photo,
+                })
+            } else if limits.strict_dng {
+                return .Err(raw_err(.Malformed, ifd.offset, "gain-map IFD must have 1 or 3 planes"))
+            }
+            continue
+        }
+        if sf == SF_TRANSPARENCY_MASK || sf == SF_PREVIEW_MASK {
+            if meta.aux.len() < MAX_AUX_IMAGES {
+                meta.aux.push(AuxImageRef {
+                    kind: .Transparency, ifd_offset: ifd.offset, width: w, height: h,
+                    bits: bps, planes: spp, sample_format: sfmt, compression: comp,
+                    photometric: photo, is_preview: sf == SF_PREVIEW_MASK,
+                })
+            }
+            continue
+        }
+        if sf == SF_DEPTH_MAP || sf == SF_PREVIEW_DEPTH_MAP {
+            if meta.aux.len() < MAX_AUX_IMAGES {
+                let df = (dn_bag_u64_opt(bag, ord, ii, TAG_DEPTH_FORMAT) ?? 0u64).to_u16()
+                meta.aux.push(AuxImageRef {
+                    kind: .Depth, ifd_offset: ifd.offset, width: w, height: h,
+                    bits: bps, planes: spp, sample_format: sfmt, compression: comp,
+                    photometric: photo, depth_format: df, is_preview: sf == SF_PREVIEW_DEPTH_MAP,
+                })
+            }
+            continue
+        }
+        if sf == SF_SEMANTIC_MASK || sf == SF_PREVIEW_SEMANTIC_MASK {
+            if meta.aux.len() < MAX_AUX_IMAGES {
+                let sa: [u32; 4] = [0u32; 4]
+                if dn_bag_u64_vec(bag, ord, ii, TAG_MASK_SUB_AREA, 4u64)? is .Some(sv) {
+                    if sv.len() == 4u64 {
+                        sa = [sv[0u64].to_u32(), sv[1u64].to_u32(), sv[2u64].to_u32(), sv[3u64].to_u32()]
+                    }
+                }
+                meta.aux.push(AuxImageRef {
+                    kind: .SemanticMask,
+                    name: dn_bag_str(bag, ii, TAG_SEMANTIC_NAME),
+                    instance_id: dn_bag_str(bag, ii, TAG_SEMANTIC_INSTANCE_ID),
+                    ifd_offset: ifd.offset, width: w, height: h,
+                    bits: bps, planes: spp, sample_format: sfmt, compression: comp,
+                    photometric: photo, is_preview: sf == SF_PREVIEW_SEMANTIC_MASK,
+                    sub_area: sa,
+                })
+            }
+            continue
+        }
+        if sf == SF_ENHANCED_IMAGE {
+            if meta.aux.len() < MAX_AUX_IMAGES {
+                meta.aux.push(AuxImageRef {
+                    kind: .Enhanced, ifd_offset: ifd.offset, width: w, height: h,
+                    bits: bps, planes: spp, sample_format: sfmt, compression: comp,
+                    photometric: photo,
+                })
+            }
+            continue
+        }
+        if sf == SF_PREVIEW || sf == SF_ALT_PREVIEW {
+            if dn_bag_u64_opt(bag, ord, ii, TAG_JPEG_IF_OFFSET) is .Some(jo) {
+                let jl = dn_bag_u64_opt(bag, ord, ii, TAG_JPEG_IF_BYTE_COUNT) ?? 0u64
+                push_preview_unique(mut meta.previews, PreviewSpan {
+                    offset: jo, len: jl, width: w, height: h, kind: .Jpeg, orientation: meta.orientation,
+                }, file_len)
+            } else if dn_bag_u64_vec(bag, ord, ii, TAG_STRIP_OFFSETS, limits.max_tiles.to_u64())? is .Some(sos) {
+                if dn_bag_u64_vec(bag, ord, ii, TAG_STRIP_BYTE_COUNTS, limits.max_tiles.to_u64())? is .Some(sbs) {
+                    if sos.len() == 1u64 && sbs.len() == 1u64 {
+                        if comp == COMP_JPEG || comp == COMP_OLD_JPEG {
+                            push_preview_unique(mut meta.previews, PreviewSpan {
+                                offset: sos[0u64], len: sbs[0u64], width: w, height: h,
+                                kind: .Jpeg, orientation: meta.orientation,
+                            }, file_len)
+                        } else if comp == COMP_UNCOMPRESSED && bps == 8u8 && spp == 3u8 {
+                            let pk: PreviewKind = if photo == PHOTO_YCBCR { .YCbCr8 } else { .Rgb8 }
+                            push_preview_unique(mut meta.previews, PreviewSpan {
+                                offset: sos[0u64], len: sbs[0u64], width: w, height: h,
+                                kind: pk, orientation: meta.orientation,
+                            }, file_len)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if sf == SF_MAIN_IMAGE {
+            let is_raw_pi = photo == PHOTO_CFA || photo == PHOTO_LINEAR_RAW
+            let score: u32 = if is_raw_pi { 3u32 }
+                else if photo == PHOTO_BLACK_IS_ZERO || photo == PHOTO_RGB || photo == PHOTO_YCBCR { 2u32 }
+                else { 1u32 }
+            if score > best_score || (score == best_score && area > best_area) {
+                best_score = score
+                best_area = area
+                raw_idx_opt = .Some(ii)
+            }
+        }
+    }
+    sort_previews(mut meta.previews)
+
+    let .Some(ri) = raw_idx_opt else {
+        return .Err(raw_err(.Malformed, 0u64, "DNG has no main image IFD (NewSubfileType = 0)"))
+    }
+    let raw_ifd_off = tdoc.ifds[ri.to_u64()].offset
+    let fw64 = dn_bag_u64_opt(bag, ord, ri, TAG_IMAGE_WIDTH) ?? 0u64
+    let fh64 = dn_bag_u64_opt(bag, ord, ri, TAG_IMAGE_LENGTH) ?? 0u64
+    if fw64 == 0u64 || fh64 == 0u64 {
+        return .Err(raw_err(.Malformed, raw_ifd_off, "DNG main image has zero width or height"))
+    }
+    if fw64 > limits.max_dim.to_u64() || fh64 > limits.max_dim.to_u64() {
+        return .Err(raw_err(.LimitExceeded, raw_ifd_off, "DNG main image exceeds max_dim"))
+    }
+    let px_total = checked_mul(fw64, fh64)?
+    if px_total > limits.max_pixels {
+        return .Err(raw_err(.LimitExceeded, raw_ifd_off, "DNG main image exceeds max_pixels"))
+    }
+    let fw = fw64.to_u32()
+    let fh = fh64.to_u32()
+    let spp64 = dn_bag_u64_opt(bag, ord, ri, TAG_SAMPLES_PER_PIXEL) ?? 1u64
+    if spp64 == 0u64 || spp64 > MAX_COLOR_PLANES.to_u64() {
+        return .Err(raw_err(.Malformed, raw_ifd_off, "invalid DNG SamplesPerPixel"))
+    }
+    let spp = spp64.to_u8()
+    let bps_vec = match dn_bag_u64_vec(bag, ord, ri, TAG_BITS_PER_SAMPLE, MAX_COLOR_PLANES.to_u64())? {
+        .Some(v) => v,
+        .None => return .Err(raw_err(.Malformed, raw_ifd_off, "missing DNG BitsPerSample")),
+    }
+    if bps_vec.is_empty() || bps_vec[0u64] < 8u64 || bps_vec[0u64] > 32u64 {
+        return .Err(raw_err(.Malformed, raw_ifd_off, "invalid DNG BitsPerSample"))
+    }
+    let bits = bps_vec[0u64].to_u8()
+    for i in 1u64..bps_vec.len() {
+        if bps_vec[i] != bps_vec[0u64] {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "DNG requires uniform BitsPerSample"))
+        }
+    }
+    let sfmt = (dn_bag_u64_opt(bag, ord, ri, TAG_SAMPLE_FORMAT) ?? SAMPLE_FORMAT_UINT.to_u64()).to_u16()
+    let comp = (dn_bag_u64_opt(bag, ord, ri, TAG_COMPRESSION) ?? COMP_UNCOMPRESSED.to_u64()).to_u32()
+    let photo = (dn_bag_u64_opt(bag, ord, ri, TAG_PHOTOMETRIC) ?? PHOTO_CFA.to_u64()).to_u16()
+    let planar = (dn_bag_u64_opt(bag, ord, ri, TAG_PLANAR_CONFIG) ?? 1u64).to_u16()
+    if planar != 1u16 && planar != 2u16 {
+        return .Err(raw_err_code(.Malformed, raw_ifd_off, planar.to_u32(), "invalid PlanarConfiguration"))
+    }
+    let pred = (dn_bag_u64_opt(bag, ord, ri, TAG_PREDICTOR) ?? PRED_NONE.to_u64()).to_u32()
+    let row_il = (dn_bag_u64_opt(bag, ord, ri, TAG_ROW_INTERLEAVE_FACTOR) ?? 1u64).to_u32()
+    let col_il = (dn_bag_u64_opt(bag, ord, ri, TAG_COLUMN_INTERLEAVE_FACTOR) ?? 1u64).to_u32()
+
+    let is_float = sfmt == SAMPLE_FORMAT_FLOAT
+    let sample_fmt: SampleFmt = match unpacked_sample_fmt(bits, is_float) {
+        .Ok(f) => f,
+        .Err(_) => if is_float { .F32 } else if bits <= 8u8 { .U8 } else if bits <= 16u8 { .U16 } else { .U32 },
+    }
+
+    meta.full_w = fw
+    meta.full_h = fh
+    meta.bits = bits
+    meta.planes = spp
+    meta.sample_fmt = sample_fmt
+    meta.compression = comp
+    meta.photometric = photo
+
+    // Compression support check (JXL 52546 stays openable for preview/meta, fails on decode!).
+    if comp == COMP_JXL {
+        meta.decode_supported = false
+        meta.preview_only_reason = "JPEG XL compression (52546) is not supported; use embedded preview"
+    } else if comp == COMP_UNCOMPRESSED {
+        meta.decode_supported = unpacked_sample_fmt(bits, is_float) is .Ok(_)
+        if !meta.decode_supported { meta.preview_only_reason = "unsupported uncompressed bit depth" }
+    } else if comp == COMP_JPEG {
+        meta.decode_supported = !is_float && bits >= 8u8 && bits <= 16u8
+        if !meta.decode_supported { meta.preview_only_reason = "unsupported JPEG bit depth/format" }
+    } else if comp == COMP_DEFLATE {
+        meta.decode_supported = (is_float && (bits == 16u8 || bits == 24u8 || bits == 32u8))
+            || (!is_float && (bits == 8u8 || bits == 16u8 || bits == 32u8))
+        if !is_valid_dng_deflate_role(bits, sfmt, false) && limits.strict_dng {
+            return .Err(raw_err_code(.UnsupportedCompression, raw_ifd_off, comp,
+                "DNG Deflate main image allows float (16/24/32) or u32 only"))
+        }
+    } else if comp == COMP_LOSSY_JPEG {
+        // C-M7: lossy JPEG is 8-bit only!
+        meta.decode_supported = !is_float && bits == 8u8
+        if !meta.decode_supported {
+            meta.preview_only_reason = "lossy JPEG (34892) supports 8-bit unsigned only"
+        }
+    } else {
+        meta.decode_supported = false
+        meta.preview_only_reason = "unsupported DNG compression"
+    }
+
+    // Tile / strip layout.
+    let is_tiled = dn_bag_find(bag, ri, TAG_TILE_OFFSETS) is .Some(_)
+    let tw: u32 = fw
+    let th: u32 = fh
+    let rps: u32 = fh
+    let offs: Vec<u64> = []
+    let cnts: Vec<u64> = []
+    if is_tiled {
+        let tw64 = dn_bag_u64_opt(bag, ord, ri, TAG_TILE_WIDTH) ?? 0u64
+        let th64 = dn_bag_u64_opt(bag, ord, ri, TAG_TILE_LENGTH) ?? 0u64
+        if tw64 == 0u64 || th64 == 0u64 || tw64 > limits.max_dim.to_u64() || th64 > limits.max_dim.to_u64() {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "invalid DNG TileWidth/TileLength"))
+        }
+        tw = tw64.to_u32()
+        th = th64.to_u32()
+        let .Some(to_) = dn_bag_u64_vec(bag, ord, ri, TAG_TILE_OFFSETS, limits.max_tiles.to_u64())? else {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "missing TileOffsets"))
+        }
+        let .Some(tc_) = dn_bag_u64_vec(bag, ord, ri, TAG_TILE_BYTE_COUNTS, limits.max_tiles.to_u64())? else {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "missing TileByteCounts"))
+        }
+        offs = move to_
+        cnts = move tc_
+        let tx = (fw64 + tw64 - 1u64) / tw64
+        let ty = (fh64 + th64 - 1u64) / th64
+        let planes_mul: u64 = if planar == 2u16 { spp64 } else { 1u64 }
+        let expect = checked_mul3(tx, ty, planes_mul)?
+        if expect > limits.max_tiles.to_u64() {
+            return .Err(raw_err(.LimitExceeded, raw_ifd_off, "DNG tile count exceeds max_tiles"))
+        }
+        if offs.len() != expect || cnts.len() != expect {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "TileOffsets/TileByteCounts length mismatch"))
+        }
+    } else {
+        let rps64 = dn_bag_u64_opt(bag, ord, ri, TAG_ROWS_PER_STRIP) ?? fh64
+        rps = if rps64 == 0u64 || rps64 > fh64 { fh } else { rps64.to_u32() }
+        th = rps
+        let .Some(so_) = dn_bag_u64_vec(bag, ord, ri, TAG_STRIP_OFFSETS, limits.max_tiles.to_u64())? else {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "missing StripOffsets"))
+        }
+        let .Some(sc_) = dn_bag_u64_vec(bag, ord, ri, TAG_STRIP_BYTE_COUNTS, limits.max_tiles.to_u64())? else {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "missing StripByteCounts"))
+        }
+        offs = move so_
+        cnts = move sc_
+        let nstrips = (fh64 + rps.to_u64() - 1u64) / rps.to_u64()
+        let planes_mul: u64 = if planar == 2u16 { spp64 } else { 1u64 }
+        let expect = checked_mul(nstrips, planes_mul)?
+        if expect > limits.max_tiles.to_u64() {
+            return .Err(raw_err(.LimitExceeded, raw_ifd_off, "DNG strip count exceeds max_tiles"))
+        }
+        if offs.len() != expect || cnts.len() != expect {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "StripOffsets/StripByteCounts length mismatch"))
+        }
+    }
+    for i in 0u64..offs.len() {
+        let end = checked_add(offs[i], cnts[i])?
+        if end > file_len {
+            return .Err(raw_err(.Truncated, offs[i], "DNG tile/strip extends past EOF"))
+        }
+    }
+    meta.tile_w = tw
+    meta.tile_h = th
+    meta.tile_count = offs.len().to_u32()
+
+    let jpeg_tables = match dn_bag_bytes(bag, ri, TAG_JPEG_TABLES) {
+        .Some(jt) => jt,
+        .None => { let e: Vec<u8> = []; e },
+    }
+
+    // CFA pattern & plane color.
+    if photo == PHOTO_CFA {
+        let lay = (dn_bag_u64_opt(bag, ord, ri, TAG_CFA_LAYOUT) ?? 1u64).to_u8()
+        if dn_bag_u64_vec(bag, ord, ri, TAG_CFA_REPEAT_PATTERN_DIM, 2u64)? is .Some(dims) {
+            if dims.len() == 2u64 {
+                if dn_bag_bytes(bag, ri, TAG_CFA_PATTERN) is .Some(pat) {
+                    meta.cfa = build_cfa_pattern(dims[0u64], dims[1u64], pat.view_of(), lay)
+                }
+            }
+        }
+        if meta.cfa.kind is .None {
+            meta.cfa = CfaPattern.rggb()
+        }
+    } else if spp == 1u8 {
+        meta.cfa = CfaPattern.mono()
+    } else if spp == 4u8 {
+        meta.cfa = CfaPattern.linear4()
+    } else {
+        meta.cfa = CfaPattern.linear3()
+    }
+    if dn_bag_bytes(bag, ri, TAG_CFA_PLANE_COLOR) is .Some(cpc) {
+        let n = if cpc.len() > 4u64 { 4u64 } else { cpc.len() }
+        if n > 0u64 {
+            for i in 0u64..n { meta.cfa_plane_color[i] = cpc[i] }
+            meta.cfa_plane_count = n.to_u8()
+        }
+    }
+
+    // Geometry: ActiveArea, MaskedAreas, DefaultScale, DefaultCropOrigin/Size, DefaultUserCrop.
+    let aa: [u32; 4] = [0u32, 0u32, fh, fw]
+    if dn_bag_u64_vec(bag, ord, ri, TAG_ACTIVE_AREA, 4u64)? is .Some(av) {
+        if av.len() != 4u64 || av[0u64] >= av[2u64] || av[1u64] >= av[3u64]
+            || av[2u64] > fh64 || av[3u64] > fw64 {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "invalid DNG ActiveArea"))
+        }
+        aa = [av[0u64].to_u32(), av[1u64].to_u32(), av[2u64].to_u32(), av[3u64].to_u32()]
+    }
+    meta.active_area = aa
+    let aa_w = aa[3u64] - aa[1u64]
+    let aa_h = aa[2u64] - aa[0u64]
+    // Some camera firmware writes single-strip uncompressed StripByteCounts
+    // using ActiveArea width instead of full ImageWidth while storing full-width
+    // rows. Extend only when strictly bounded, non-overlapping, and non-strict.
+    if !limits.strict_dng && !is_tiled && comp == COMP_UNCOMPRESSED && !is_float
+        && planar == 1u16 && offs.len() == 1u64 && (aa_w < fw || aa_h < fh)
+    {
+        if packed_row_bytes(fw, spp, bits) is .Ok(full_rb) {
+            if packed_row_bytes(aa_w, spp, bits) is .Ok(aa_rb) {
+                if checked_mul(full_rb, fh64) is .Ok(expected) {
+                    let cur_cnt = cnts[0u64]
+                    let so = offs[0u64]
+                    let aa_full_h = std.u64.saturating_mul(aa_rb, fh64)
+                    let aa_area_b = std.u64.saturating_mul(aa_rb, aa_h.to_u64())
+                    if cur_cnt < expected
+                        && (cur_cnt == aa_full_h || cur_cnt == aa_area_b)
+                        && expected <= limits.max_tile_bytes
+                        && expected <= limits.max_image_bytes
+                        && so <= file_len
+                        && expected <= file_len - so
+                        && !dn_span_overlaps_meta(tdoc, meta.previews.view_of(), so + cur_cnt, so + expected)
+                    {
+                        cnts[0u64] = expected
+                        warnings.push("uncompressed single-strip StripByteCounts matched ActiveArea; extended to full frame")
+                    }
+                }
+            }
+        }
+    }
+    let aw = aa_w.to_f64()
+    let ah = aa_h.to_f64()
+
+    if dn_bag_u64_vec(bag, ord, ri, TAG_MASKED_AREAS, MAX_MASKED_AREAS * 4u64)? is .Some(mv) {
+        if (mv.len() & 3u64) != 0u64 {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "MaskedAreas count not multiple of 4"))
+        }
+        let mu = std.Vec.with_capacity<u32>(mv.len())
+        let nr = mv.len() / 4u64
+        for i in 0u64..nr {
+            let t = mv[i * 4u64]; let l = mv[i * 4u64 + 1u64]
+            let b = mv[i * 4u64 + 2u64]; let r = mv[i * 4u64 + 3u64]
+            if t < b && l < r && b <= fh64 && r <= fw64 {
+                mu.push(t.to_u32()); mu.push(l.to_u32()); mu.push(b.to_u32()); mu.push(r.to_u32())
+            }
+        }
+        meta.masked_areas_ref = tables.put_u32_le(.MaskedAreasU32, mu.view_of())?
+    }
+
+    if dn_bag_f64_vec(bag, ord, ri, TAG_DEFAULT_SCALE, 2u64)? is .Some(ds) {
+        if ds.len() == 2u64 && ds[0u64] > 0.0 && ds[1u64] > 0.0 {
+            meta.default_scale = [ds[0u64], ds[1u64]]
+        }
+    }
+    let cx = 0.0; let cy = 0.0
+    if dn_bag_f64_vec(bag, ord, ri, TAG_DEFAULT_CROP_ORIGIN, 2u64)? is .Some(co) {
+        if co.len() == 2u64 {
+            cx = clamp_f64(co[0u64], 0.0, aw)
+            cy = clamp_f64(co[1u64], 0.0, ah)
+        }
+    }
+    let cw = aw - cx; let ch = ah - cy
+    if dn_bag_f64_vec(bag, ord, ri, TAG_DEFAULT_CROP_SIZE, 2u64)? is .Some(cs) {
+        if cs.len() == 2u64 && cs[0u64] > 0.0 && cs[1u64] > 0.0 {
+            cw = clamp_f64(cs[0u64], 0.0, aw - cx)
+            ch = clamp_f64(cs[1u64], 0.0, ah - cy)
+        }
+    }
+    meta.default_crop = [cx, cy, cw, ch]
+    if dn_bag_f64_vec(bag, ord, ri, TAG_DEFAULT_USER_CROP, 4u64)? is .Some(uc) {
+        if uc.len() == 4u64 {
+            meta.user_crop = [clamp01_f64(uc[0u64]), clamp01_f64(uc[1u64]), clamp01_f64(uc[2u64]), clamp01_f64(uc[3u64])]
+        }
+    }
+
+    // LinearizationTable -> host_buf_id.
+    if dn_bag_u64_vec(bag, ord, ri, TAG_LINEARIZATION_TABLE, MAX_LIN_TABLE_ENTRIES)? is .Some(lv) {
+        let lu = std.Vec.with_capacity<u16>(lv.len())
+        for i in 0u64..lv.len() { lu.push((lv[i] & 0xFFFFu64).to_u16()) }
+        meta.lin_table_ref = tables.put_u16_le(.LinearizationU16, lu.view_of())?
+    }
+
+    // BlackLevel, RepeatDim, DeltaH, DeltaV.
+    let br: u8 = 1u8; let bc: u8 = 1u8
+    if dn_bag_u64_vec(bag, ord, ri, TAG_BLACK_LEVEL_REPEAT_DIM, 2u64)? is .Some(bd) {
+        if bd.len() == 2u64 && bd[0u64] >= 1u64 && bd[1u64] >= 1u64 && bd[0u64] <= 16u64 && bd[1u64] <= 16u64 {
+            br = bd[0u64].to_u8(); bc = bd[1u64].to_u8()
+        } else if !limits.strict_dng && bd.len() == 1u64 && bd[0u64] >= 1u64 && bd[0u64] <= 16u64 {
+            br = bd[0u64].to_u8(); bc = bd[0u64].to_u8()
+            warnings.push("BlackLevelRepeatDim has count 1; treated as square repeat dimension")
+        } else {
+            return .Err(raw_err(.Malformed, raw_ifd_off, "invalid BlackLevelRepeatDim"))
+        }
+    }
+    meta.black_dim = [br, bc]
+    if dn_bag_f64_vec(bag, ord, ri, TAG_BLACK_LEVEL, MAX_BLACK_REPEAT_CELLS)? is .Some(bl) {
+        if !bl.is_empty() {
+            let bf = std.Vec.with_capacity<f32>(bl.len())
+            for i in 0u64..bl.len() { bf.push(sanitize_f32(bl[i].to_f32())) }
+            meta.black_level = move bf
+            meta.has_black_level = true
+        }
+    }
+    if dn_bag_f64_vec(bag, ord, ri, TAG_BLACK_LEVEL_DELTA_H, limits.max_dim.to_u64())? is .Some(dh) {
+        let df = std.Vec.with_capacity<f32>(dh.len())
+        for i in 0u64..dh.len() { df.push(sanitize_f32(dh[i].to_f32())) }
+        meta.black_delta_h_ref = tables.put_f32_le(.BlackDeltaHF32, df.view_of())?
+    }
+    if dn_bag_f64_vec(bag, ord, ri, TAG_BLACK_LEVEL_DELTA_V, limits.max_dim.to_u64())? is .Some(dv) {
+        let df = std.Vec.with_capacity<f32>(dv.len())
+        for i in 0u64..dv.len() { df.push(sanitize_f32(dv[i].to_f32())) }
+        meta.black_delta_v_ref = tables.put_f32_le(.BlackDeltaVF32, df.view_of())?
+    }
+
+    // WhiteLevel & LinearResponseLimit (clip threshold only!).
+    let def_white: f32 = if is_float {
+        1.0f32
+    } else if bits >= 32u8 {
+        4294967295.0f32
+    } else {
+        ((1u64 << bits.to_u64()) - 1u64).to_f32()
+    }
+    meta.white_level = [def_white; 4]
+    if dn_bag_f64_vec(bag, ord, ri, TAG_WHITE_LEVEL, MAX_COLOR_PLANES.to_u64())? is .Some(wl) {
+        if !wl.is_empty() {
+            for i in 0u64..4u64 {
+                let src_i = if i < wl.len() { i } else { wl.len() - 1u64 }
+                if wl[src_i] > 0.0 { meta.white_level[i] = sanitize_f32(wl[src_i].to_f32()) }
+            }
+        }
+    }
+    if dn_bag_f64_vec(bag, ord, 0u32, TAG_LINEAR_RESPONSE_LIMIT, 1u64)? is .Some(lr) {
+        if !lr.is_empty() && lr[0u64] > 0.0 {
+            meta.linear_limit = clamp_f32(lr[0u64].to_f32(), 0.0001f32, 1.0f32)
+        }
+    }
+
+    // IFD0 WB / exposure / noise / extra profiles.
+    if dn_bag_f64_vec(bag, ord, 0u32, TAG_ANALOG_BALANCE, 4u64)? is .Some(ab) {
+        for i in 0u64..ab.len() {
+            if ab[i] > 0.0 { meta.analog_balance[i] = ab[i] }
+        }
+    }
+    if dn_bag_f64_vec(bag, ord, 0u32, TAG_AS_SHOT_NEUTRAL, 4u64)? is .Some(asn) {
+        if !asn.is_empty() {
+            meta.has_as_shot_neutral = true
+            meta.as_shot_neutral_len = asn.len().to_u8()
+            for i in 0u64..asn.len() { meta.as_shot_neutral[i] = asn[i] }
+        }
+    }
+    if dn_bag_f64_vec(bag, ord, 0u32, TAG_AS_SHOT_WHITE_XY, 2u64)? is .Some(asxy) {
+        if asxy.len() == 2u64 && asxy[0u64] > 0.0 && asxy[1u64] > 0.0 {
+            meta.as_shot_xy = .Some(clamp_xy_locus([asxy[0u64], asxy[1u64]]))
+        }
+    }
+    if dn_bag_f64_vec(bag, ord, 0u32, TAG_BASELINE_EXPOSURE, 1u64)? is .Some(be) {
+        if !be.is_empty() { meta.baseline_ev = be[0u64] }
+    }
+    if dn_bag_f64_vec(bag, ord, ri, TAG_NOISE_PROFILE, 8u64)? is .Some(np) {
+        let pairs = np.len() / 2u64
+        for i in 0u64..pairs {
+            if i < 4u64 { meta.noise_profile[i] = [np[i * 2u64], np[i * 2u64 + 1u64]] }
+        }
+    }
+    if dn_bag_u64_vec(bag, ord, 0u32, TAG_EXTRA_CAMERA_PROFILES, MAX_EXTRA_PROFILES)? is .Some(ep) {
+        for i in 0u64..ep.len() {
+            if ep[i] < file_len { meta.extra_profile_offsets.push(ep[i]) }
+        }
+    }
+
+    // EXIF IFD.
+    if tdoc.exif_ifd() is .Some(ei) {
+        for i in 0u64..bag.items.len() {
+            let it = bag.items[i]
+            if it.ifd_idx == ei {
+                apply_exif_tag(mut meta.exif, mut meta.lens_model, ord, it.entry, it.bytes.view_of())
+            }
+        }
+    }
+
+    // OpcodeList1/2/3 (raw IFD) -> parsed + raw BE bytes stored via host_buf_id.
+    let op1: Vec<OpcodeEntry> = []
+    let op2: Vec<OpcodeEntry> = []
+    let op3: Vec<OpcodeEntry> = []
+    if dn_bag_bytes(bag, ri, TAG_OPCODE_LIST_1) is .Some(b1) {
+        op1 = parse_opcode_list(b1.view_of(), limits)?
+        meta.opcode_counts[0u64] = op1.len().to_u32()
+        meta.opcodes1_ref = tables.put_bytes(.OpcodeList1, op1.len(), move b1)?
+    }
+    if dn_bag_bytes(bag, ri, TAG_OPCODE_LIST_2) is .Some(b2) {
+        op2 = parse_opcode_list(b2.view_of(), limits)?
+        meta.opcode_counts[1u64] = op2.len().to_u32()
+        meta.opcodes2_ref = tables.put_bytes(.OpcodeList2, op2.len(), move b2)?
+    }
+    if dn_bag_bytes(bag, ri, TAG_OPCODE_LIST_3) is .Some(b3) {
+        op3 = parse_opcode_list(b3.view_of(), limits)?
+        meta.opcode_counts[2u64] = op3.len().to_u32()
+        meta.opcodes3_ref = tables.put_bytes(.OpcodeList3, op3.len(), move b3)?
+    }
+
+    // ProfileGainTableMap2 (0xCD40) supersedes ProfileGainTableMap (0xCD2D).
+    let gtm_opt: Option<GainTableMap> = .None
+    let g2_bytes: Option<Vec<u8>> = match dn_bag_bytes(bag, 0u32, TAG_PROFILE_GAIN_TABLE_MAP_2) {
+        .Some(b) => .Some(move b),
+        .None => dn_bag_bytes(bag, ri, TAG_PROFILE_GAIN_TABLE_MAP_2),
+    }
+    if g2_bytes is .Some(b) {
+        let g = parse_gain_table_map(b.view_of(), 2u8, ord, limits)?
+        meta.gain_table = .Some(g.to_meta(mut tables)?)
+        gtm_opt = .Some(move g)
+    } else {
+        let g1_bytes: Option<Vec<u8>> = match dn_bag_bytes(bag, ri, TAG_PROFILE_GAIN_TABLE_MAP) {
+            .Some(b) => .Some(move b),
+            .None => dn_bag_bytes(bag, 0u32, TAG_PROFILE_GAIN_TABLE_MAP),
+        }
+        if g1_bytes is .Some(b) {
+            let g = parse_gain_table_map(b.view_of(), 1u8, ord, limits)?
+            meta.gain_table = .Some(g.to_meta(mut tables)?)
+            gtm_opt = .Some(move g)
+        }
+    }
+
+    // Pack DCP profile large tables into RawTableStore via host_buf_id.
+    meta.profile = profile.to_meta(mut tables)?
+
+    .Ok(DngDoc {
+        meta: move meta,
+        tables: move tables,
+        profile: move profile,
+        gain_table: move gtm_opt,
+        opcodes1: move op1,
+        opcodes2: move op2,
+        opcodes3: move op3,
+        order: ord,
+        is_bigtiff: tdoc.header.is_big(),
+        is_tiled,
+        planar_config: planar,
+        predictor: pred,
+        sample_format_raw: sfmt,
+        photometric: photo,
+        compression: comp,
+        rows_per_strip: rps,
+        row_interleave: if row_il == 0u32 { 1u32 } else { row_il },
+        col_interleave: if col_il == 0u32 { 1u32 } else { col_il },
+        raw_ifd_offset: raw_ifd_off,
+        file_len,
+        tile_offsets: move offs,
+        tile_byte_counts: move cnts,
+        jpeg_tables: move jpeg_tables,
+        warnings: move warnings,
+    })
+}
+
+/// Opens a DNG 1.0-1.7.1 container from an in-memory `[u8]` slice.
+pub fn open_dng_slice(data: [u8], limits: RawLimits = RawLimits.default()) -> Result<DngDoc, Error> {
+    let tlim = make_tiff_limits(limits, false)
+    let tdoc = match tiff_ifd.parse_slice(data, tlim) {
+        .Ok(d) => d,
+        .Err(te) => return .Err(raw_from_tiff_err(te)),
+    }
+    if tdoc.ifds.is_empty() {
+        return .Err(raw_err(.Malformed, 0u64, "empty DNG IFD chain"))
+    }
+    let bag = DnTagBag {}
+    let bag_cap = std.u64.saturating_add(limits.max_table_bytes, 4_194_304u64)
+    for i in 0u64..tdoc.ifds.len() {
+        let ifd = tdoc.ifds[i]
+        for j in 0u64..ifd.entries.len() {
+            let e = ifd.entries[j]
+            let cap = dn_tag_cap(e.tag, limits)
+            if cap == 0u64 { continue }
+            let raw = read_entry_slice(e, data, cap)?
+            let nt = checked_add(bag.total_bytes, raw.len())?
+            if nt > bag_cap {
+                return .Err(raw_err(.LimitExceeded, 0u64, "DNG metadata exceeds table budget"))
+            }
+            bag.total_bytes = nt
+            bag.items.push(DnTagVal { ifd_idx: i.to_u32(), tag: e.tag, entry: e, bytes: move raw })
+        }
+    }
+    let profile = parse_dcp_from_ifd_slice(tdoc.header.order, tdoc.ifds[0u64], data, false, limits)?
+    dn_assemble_doc(tdoc, bag, move profile, data.len(), limits)
+}
+
+/// Opens a DNG 1.0-1.7.1 container from a `worker_proto.ByteStore` without
+/// reading sensor pixel tiles/strips.
+pub fn open_dng_store(
+    file_id: u32,
+    limits: RawLimits = RawLimits.default(),
+) -> Result<DngDoc, Error> needs { worker_proto.ByteStore } {
+    let file_len = match worker_proto.ByteStore.size(file_id) {
+        .Ok(s) => s,
+        .Err(ie) => return .Err(raw_from_io_err(ie, 0u64)),
+    }
+    let tlim = make_tiff_limits(limits, false)
+    let walker = tiff_ifd.IfdWalker.new(file_len, tlim)
+    let tdoc_opt: Option<tiff_ifd.TiffDoc> = .None
+    let max_steps: u64 = 2048u64
+    let steps: u64 = 0u64
+    while steps < max_steps {
+        steps += 1u64
+        match walker.step() {
+            .NeedRead { offset, len } => {
+                let buf = zeroed_u8(len)
+                if len > 0u64 {
+                    let dst = buf.slice_mut(0u64, len)
+                    match worker_proto.read_exact_at(file_id, offset, mut dst) {
+                        .Ok(()) => {}
+                        .Err(ie) => return .Err(raw_from_io_err(ie, offset)),
+                    }
+                }
+                match walker.feed(offset, buf.view_of()) {
+                    .Ok(()) => {}
+                    .Err(te) => return .Err(raw_from_tiff_err(te)),
+                }
+            }
+            .Done => {
+                match walker.finish() {
+                    .Ok(d) => { tdoc_opt = .Some(move d); break }
+                    .Err(te) => return .Err(raw_from_tiff_err(te)),
+                }
+            }
+            .Failed { err } => return .Err(raw_from_tiff_err(err)),
+        }
+    }
+    let .Some(tdoc) = move tdoc_opt else {
+        return .Err(raw_err(.LimitExceeded, 0u64, "DNG IFD walker step limit exceeded"))
+    }
+    if tdoc.ifds.is_empty() {
+        return .Err(raw_err(.Malformed, 0u64, "empty DNG IFD chain"))
+    }
+    let bag = DnTagBag {}
+    let bag_cap = std.u64.saturating_add(limits.max_table_bytes, 4_194_304u64)
+    for i in 0u64..tdoc.ifds.len() {
+        let ifd = tdoc.ifds[i]
+        for j in 0u64..ifd.entries.len() {
+            let e = ifd.entries[j]
+            let cap = dn_tag_cap(e.tag, limits)
+            if cap == 0u64 { continue }
+            let raw = read_entry_store(e, file_id, file_len, cap)?
+            let nt = checked_add(bag.total_bytes, raw.len())?
+            if nt > bag_cap {
+                return .Err(raw_err(.LimitExceeded, 0u64, "DNG metadata exceeds table budget"))
+            }
+            bag.total_bytes = nt
+            bag.items.push(DnTagVal { ifd_idx: i.to_u32(), tag: e.tag, entry: e, bytes: move raw })
+        }
+    }
+    let profile = parse_dcp_from_ifd_store(tdoc.header.order, tdoc.ifds[0u64], file_id, file_len, false, limits)?
+    dn_assemble_doc(tdoc, bag, move profile, file_len, limits)
+}
+
+// ---------------------------------------------------------------------------
+// Tile / strip decoding (uncompressed, SOF3, Deflate, 8-bit lossy JPEG, JXL reject)
+// ---------------------------------------------------------------------------
+
+priv fn dn_decode_lossy_jpeg_8(
+    tile_bytes: [u8],
+    jpeg_tables: [u8],
+    tw: u32,
+    th: u32,
+    spp: u8,
+    bits: u8,
+    limits: RawLimits,
+) -> Result<RawBuffer, Error> {
+    if bits != 8u8 {
+        return .Err(raw_err_code(.UnsupportedCompression, 0u64, COMP_LOSSY_JPEG,
+            "lossy JPEG DNG supports 8-bit samples only"))
+    }
+    if spp != 1u8 && spp != 3u8 && spp != 4u8 {
+        return .Err(raw_err_code(.UnsupportedCompression, 0u64, spp.to_u32(),
+            "lossy JPEG DNG requires 1, 3, or 4 planes"))
+    }
+    let spliced = splice_jpeg_tables(jpeg_tables, tile_bytes, limits.max_tile_bytes)?
+    let jh = sniff_jpeg_header(spliced.view_of())
+    if jh.sof is .Some(sof) {
+        if sof.precision != 8u8 {
+            return .Err(raw_err_code(.UnsupportedCompression, 0u64, sof.precision.to_u32(),
+                "lossy JPEG DNG supports 8-bit precision only"))
+        }
+    }
+    let max_px_tile = limits.max_tile_bytes / 4u64
+    let cap_px = if limits.max_pixels < max_px_tile { limits.max_pixels } else { max_px_tile }
+    let caps = image.Caps { max_pixels: cap_px, max_chunks: 4096u64 }
+    let rgba: Vec<u8> = []
+    let (jw, jh_px) = match (try image.decode_jpeg_into(
+        spliced.view_of(),
+        caps,
+        image.JpegOptions { scale: 8u32, conversion: .Scalar },
+        mut rgba,
+    )) {
+        .Ok(wh) => wh,
+        .Err(ie) => match ie {
+            .PixelLimit { .. } => return .Err(raw_err(.LimitExceeded, 0u64, "lossy JPEG tile exceeds pixel limit")),
+            .Unsupported => return .Err(raw_err_code(.UnsupportedCompression, 0u64, COMP_LOSSY_JPEG, "unsupported lossy JPEG stream")),
+            .Malformed => return .Err(raw_err(.CorruptStream, 0u64, "corrupt lossy JPEG tile")),
+        },
+    }
+    if jw < tw || jh_px < th {
+        return .Err(raw_err(.Malformed, 0u64, "lossy JPEG tile smaller than declared dimensions"))
+    }
+    let out_len = checked_mul3(tw.to_u64(), th.to_u64(), spp.to_u64())?
+    let out = std.Vec.with_capacity_u8(out_len)
+    let jw64 = jw.to_u64()
+    for y in 0u64..th.to_u64() {
+        let srow = y * jw64 * 4u64
+        for x in 0u64..tw.to_u64() {
+            let so = srow + x * 4u64
+            if spp == 1u8 {
+                out.push_byte(rgba[so])
+            } else if spp == 3u8 {
+                out.push_byte(rgba[so])
+                out.push_byte(rgba[so + 1u64])
+                out.push_byte(rgba[so + 2u64])
+            } else {
+                out.push_byte(rgba[so])
+                out.push_byte(rgba[so + 1u64])
+                out.push_byte(rgba[so + 2u64])
+                out.push_byte(rgba[so + 3u64])
+            }
+        }
+    }
+    .Ok(RawBuffer { width: tw, height: th, planes: spp, bits: 8u8, sample_fmt: .U8, data: move out })
+}
+
+priv fn dn_decode_chunk(
+    tile_bytes: [u8],
+    jpeg_tables: [u8],
+    tw: u32,
+    th: u32,
+    tile_spp: u8,
+    bits: u8,
+    sample_format: u16,
+    comp: u32,
+    predictor: u32,
+    order: tiff_ifd.ByteOrder,
+    bug16_dng10: bool,
+    limits: RawLimits,
+) -> Result<RawBuffer, Error> {
+    if comp == COMP_JXL {
+        return .Err(raw_err_code(.UnsupportedCompression, 0u64, COMP_JXL,
+            "JPEG XL compression (52546) is not supported; use embedded preview"))
+    }
+    if comp == COMP_UNCOMPRESSED {
+        return unpack_uncompressed_tile(tile_bytes, tw, th, tile_spp, bits, sample_format, order, limits)
+    }
+    if comp == COMP_DEFLATE {
+        return decode_deflate_tile(tile_bytes, tw, th, tile_spp, bits, sample_format, predictor, order, limits)
+    }
+    if comp == COMP_LOSSY_JPEG {
+        if sample_format != SAMPLE_FORMAT_UINT {
+            return .Err(raw_err_code(.UnsupportedCompression, 0u64, comp, "lossy JPEG requires unsigned int"))
+        }
+        return dn_decode_lossy_jpeg_8(tile_bytes, jpeg_tables, tw, th, tile_spp, bits, limits)
+    }
+    if comp == COMP_JPEG {
+        if sample_format != SAMPLE_FORMAT_UINT {
+            return .Err(raw_err_code(.UnsupportedCompression, 0u64, comp, "JPEG requires unsigned int"))
+        }
+        let jh = sniff_jpeg_header(tile_bytes)
+        if jh.sof is .Some(sof) {
+            if sof.marker == JPEG_SOF0 || sof.marker == JPEG_SOF2 {
+                return dn_decode_lossy_jpeg_8(tile_bytes, jpeg_tables, tw, th, tile_spp, bits, limits)
+            }
+        }
+        let expect_samples = checked_mul3(tw.to_u64(), th.to_u64(), tile_spp.to_u64())?
+        let out_elem: u64 = if bits <= 8u8 { 1u64 } else { 2u64 }
+        let out_bytes = checked_mul(expect_samples, out_elem)?
+        if out_bytes > limits.max_tile_bytes {
+            return .Err(raw_err(.LimitExceeded, 0u64, "SOF3 tile exceeds max_tile_bytes"))
+        }
+        let lopts = LjpegOpts { max_samples: expect_samples, max_dim: limits.max_dim, bug16_dng10 }
+        let frame = if jpeg_tables.len() > 4u64 {
+            let sp = splice_jpeg_tables(jpeg_tables, tile_bytes, limits.max_tile_bytes)?
+            decode_ljpeg(sp.view_of(), lopts)?
+        } else {
+            decode_ljpeg(tile_bytes, lopts)?
+        }
+        // DNG allows LJPEG (w, h, c) to differ from (tw, th, spp) as long as total sample count matches.
+        if frame.samples.len() != expect_samples {
+            return .Err(raw_err(.Malformed, 0u64, "SOF3 sample count does not match DNG tile"))
+        }
+        if bits <= 8u8 {
+            let out = std.Vec.with_capacity_u8(expect_samples)
+            for i in 0u64..expect_samples { out.push_byte((frame.samples[i] & 0xFFu16).to_u8()) }
+            return .Ok(RawBuffer { width: tw, height: th, planes: tile_spp, bits, sample_fmt: .U8, data: move out })
+        }
+        let out = std.Vec.with_capacity_u8(out_bytes)
+        for i in 0u64..expect_samples { out.push_u16_le(frame.samples[i]) }
+        return .Ok(RawBuffer { width: tw, height: th, planes: tile_spp, bits, sample_fmt: .U16, data: move out })
+    }
+    .Err(raw_err_code(.UnsupportedCompression, 0u64, comp, "unsupported DNG compression"))
+}
+
+/// Returns `(dst_x, dst_y, tile_w, tile_h, plane_idx)` for `tile_idx`.
+pub fn DngDoc.tile_geom(d: DngDoc, tile_idx: u32) -> Result<(u32, u32, u32, u32, u8), Error> {
+    if tile_idx >= d.meta.tile_count {
+        return .Err(raw_err(.InvalidInput, tile_idx.to_u64(), "tile_idx out of range"))
+    }
+    let fw = d.meta.full_w
+    let fh = d.meta.full_h
+    if d.is_tiled {
+        let tx = (fw + d.meta.tile_w - 1u32) / d.meta.tile_w
+        let ty = (fh + d.meta.tile_h - 1u32) / d.meta.tile_h
+        let per_plane = tx * ty
+        let plane = if d.planar_config == 2u16 { (tile_idx / per_plane).to_u8() } else { 0u8 }
+        let local = tile_idx % per_plane
+        let gx = local % tx
+        let gy = local / tx
+        .Ok((gx * d.meta.tile_w, gy * d.meta.tile_h, d.meta.tile_w, d.meta.tile_h, plane))
+    } else {
+        let rps = d.rows_per_strip
+        let per_plane = (fh + rps - 1u32) / rps
+        let plane = if d.planar_config == 2u16 { (tile_idx / per_plane).to_u8() } else { 0u8 }
+        let local = tile_idx % per_plane
+        let y0 = local * rps
+        let sh = if fh - y0 < rps { fh - y0 } else { rps }
+        .Ok((0u32, y0, fw, sh, plane))
+    }
+}
+
+/// Decodes one compressed tile/strip from its raw byte slice.
+pub fn decode_dng_tile_bytes(
+    d: DngDoc,
+    tile_idx: u32,
+    tile_bytes: [u8],
+    limits: RawLimits = RawLimits.default(),
+) -> Result<RawBuffer, Error> {
+    let (_dx, _dy, tw, th, _pl) = d.tile_geom(tile_idx)?
+    let tile_spp: u8 = if d.planar_config == 2u16 { 1u8 } else { d.meta.planes }
+    let bug16 = pack_dng_version(d.meta.dng_version) < DNG_VERSION_1_1_0_0
+    let buf = dn_decode_chunk(
+        tile_bytes, d.jpeg_tables.view_of(), tw, th, tile_spp,
+        d.meta.bits, d.sample_format_raw, d.compression, d.predictor,
+        d.order, bug16, limits,
+    )?
+    // Optional RowInterleaveFactor (0xC71F) / ColumnInterleaveFactor (0xCD43).
+    if d.row_interleave > 1u32 && d.row_interleave < th {
+        let f = d.row_interleave.to_u64()
+        let h64 = th.to_u64()
+        let row_b = tw.to_u64() * tile_spp.to_u64() * buf.sample_fmt.byte_size()
+        let tmp = zeroed_u8(buf.data.len())
+        let src_r: u64 = 0u64
+        for g in 0u64..f {
+            let dst_r = g
+            while dst_r < h64 {
+                let so = src_r * row_b
+                let do_ = dst_r * row_b
+                for k in 0u64..row_b { tmp[do_ + k] = buf.data[so + k] }
+                src_r += 1u64
+                dst_r += f
+            }
+        }
+        buf.data = move tmp
+    }
+    if d.col_interleave > 1u32 && d.col_interleave < tw {
+        let f = d.col_interleave.to_u64()
+        let w64 = tw.to_u64()
+        let px_b = tile_spp.to_u64() * buf.sample_fmt.byte_size()
+        let row_b = w64 * px_b
+        let tmp = zeroed_u8(buf.data.len())
+        for y in 0u64..th.to_u64() {
+            let rb = y * row_b
+            let src_c: u64 = 0u64
+            for g in 0u64..f {
+                let dst_c = g
+                while dst_c < w64 {
+                    let so = rb + src_c * px_b
+                    let do_ = rb + dst_c * px_b
+                    for k in 0u64..px_b { tmp[do_ + k] = buf.data[so + k] }
+                    src_c += 1u64
+                    dst_c += f
+                }
+            }
+        }
+        buf.data = move tmp
+    }
+    .Ok(move buf)
+}
+
+priv fn dn_blit_tile(
+    d: DngDoc,
+    tile: RawBuffer,
+    dx: u32,
+    dy: u32,
+    plane: u8,
+    mut dst: Vec<u8>,
+    elem: u64,
+) -> Result<(), Error> {
+    let fw = d.meta.full_w
+    let fh = d.meta.full_h
+    if d.planar_config == 2u16 {
+        let sl = dst.slice_mut(0u64, dst.len())
+        return blit_plane_into_chunky(tile.data.view_of(), tile.width, tile.height, mut sl,
+            fw, fh, d.meta.planes, plane, dx, dy, elem)
+    }
+    if dx >= fw || dy >= fh { return .Ok(()) }
+    let cw = if tile.width < fw - dx { tile.width } else { fw - dx }
+    let ch = if tile.height < fh - dy { tile.height } else { fh - dy }
+    let px_b = d.meta.planes.to_u64() * elem
+    let copy_b = cw.to_u64() * px_b
+    let s_stride = tile.width.to_u64() * px_b
+    let d_stride = fw.to_u64() * px_b
+    for y in 0u64..ch.to_u64() {
+        let so = y * s_stride
+        let do_ = (dy.to_u64() + y) * d_stride + dx.to_u64() * px_b
+        for k in 0u64..copy_b { dst[do_ + k] = tile.data[so + k] }
+    }
+    .Ok(())
+}
+
+/// Decodes and assembles the full main DNG image from an in-memory `[u8]` slice.
+pub fn decode_dng_raw_slice(
+    d: DngDoc,
+    data: [u8],
+    limits: RawLimits = RawLimits.default(),
+) -> Result<RawBuffer, Error> {
+    if d.compression == COMP_JXL {
+        return .Err(raw_err_code(.UnsupportedCompression, 0u64, COMP_JXL,
+            "JPEG XL compression (52546) is not supported; use embedded preview"))
+    }
+    let elem = d.meta.sample_fmt.byte_size()
+    let total_b = checked_mul4(d.meta.full_w.to_u64(), d.meta.full_h.to_u64(), d.meta.planes.to_u64(), elem)?
+    if total_b > limits.max_image_bytes {
+        return .Err(raw_err(.LimitExceeded, 0u64, "decoded DNG exceeds max_image_bytes"))
+    }
+    let out = zeroed_u8(total_b)
+    for i in 0u32..d.meta.tile_count {
+        let off = d.tile_offsets[i.to_u64()]
+        let len = d.tile_byte_counts[i.to_u64()]
+        let end = checked_add(off, len)?
+        if end > data.len() { return .Err(raw_err(.Truncated, off, "DNG tile past EOF")) }
+        let (dx, dy, _tw, _th, plane) = d.tile_geom(i)?
+        let tile = decode_dng_tile_bytes(d, i, data[off..end], limits)?
+        if tile.sample_fmt != d.meta.sample_fmt {
+            return .Err(raw_err(.Malformed, off, "decoded tile sample format mismatch"))
+        }
+        dn_blit_tile(d, tile, dx, dy, plane, mut out, elem)?
+    }
+    .Ok(RawBuffer {
+        width: d.meta.full_w, height: d.meta.full_h,
+        planes: d.meta.planes, bits: d.meta.bits,
+        sample_fmt: d.meta.sample_fmt, data: move out,
+    })
+}
+
+/// Decodes and assembles the full main DNG image from a `ByteStore`.
+pub fn decode_dng_raw_store(
+    d: DngDoc,
+    file_id: u32,
+    limits: RawLimits = RawLimits.default(),
+) -> Result<RawBuffer, Error> needs { worker_proto.ByteStore } {
+    if d.compression == COMP_JXL {
+        return .Err(raw_err_code(.UnsupportedCompression, 0u64, COMP_JXL,
+            "JPEG XL compression (52546) is not supported; use embedded preview"))
+    }
+    let elem = d.meta.sample_fmt.byte_size()
+    let total_b = checked_mul4(d.meta.full_w.to_u64(), d.meta.full_h.to_u64(), d.meta.planes.to_u64(), elem)?
+    if total_b > limits.max_image_bytes {
+        return .Err(raw_err(.LimitExceeded, 0u64, "decoded DNG exceeds max_image_bytes"))
+    }
+    let out = zeroed_u8(total_b)
+    for i in 0u32..d.meta.tile_count {
+        let off = d.tile_offsets[i.to_u64()]
+        let len = d.tile_byte_counts[i.to_u64()]
+        if len > limits.max_tile_bytes {
+            return .Err(raw_err(.LimitExceeded, off, "compressed DNG tile exceeds max_tile_bytes"))
+        }
+        let tbuf = zeroed_u8(len)
+        if len > 0u64 {
+            let dst = tbuf.slice_mut(0u64, len)
+            match worker_proto.read_exact_at(file_id, off, mut dst) {
+                .Ok(()) => {}
+                .Err(ie) => return .Err(raw_from_io_err(ie, off)),
+            }
+        }
+        let (dx, dy, _tw, _th, plane) = d.tile_geom(i)?
+        let tile = decode_dng_tile_bytes(d, i, tbuf.view_of(), limits)?
+        if tile.sample_fmt != d.meta.sample_fmt {
+            return .Err(raw_err(.Malformed, off, "decoded tile sample format mismatch"))
+        }
+        dn_blit_tile(d, tile, dx, dy, plane, mut out, elem)?
+    }
+    .Ok(RawBuffer {
+        width: d.meta.full_w, height: d.meta.full_h,
+        planes: d.meta.planes, bits: d.meta.bits,
+        sample_fmt: d.meta.sample_fmt, data: move out,
+    })
+}
+
+/// Convenience: opens and decodes a DNG from an in-memory `[u8]` slice.
+pub fn decode_dng_slice(
+    data: [u8],
+    limits: RawLimits = RawLimits.default(),
+) -> Result<(DngDoc, RawBuffer), Error> {
+    let d = open_dng_slice(data, limits)?
+    let buf = decode_dng_raw_slice(d, data, limits)?
+    .Ok((move d, move buf))
+}
+
+/// Decodes an auxiliary IFD (transparency mask, depth map, semantic mask, or
+/// output-referred-only gain map) referenced by `d.meta.aux[aux_idx]`.
+pub fn decode_dng_aux_slice(
+    d: DngDoc,
+    data: [u8],
+    aux_idx: u64,
+    limits: RawLimits = RawLimits.default(),
+) -> Result<RawBuffer, Error> {
+    if aux_idx >= d.meta.aux.len() {
+        return .Err(raw_err(.InvalidInput, aux_idx, "aux_idx out of range"))
+    }
+    let a = d.meta.aux[aux_idx]
+    if (a.kind is .GainMap) && !d.meta.colorimetric_ref.is_output_referred() {
+        return .Err(raw_err(.Malformed, a.ifd_offset, "gain-map IFD is forbidden in scene-referred DNG"))
+    }
+    let hdr = match tiff_ifd.parse_header(data, tiff_ifd.MagicPolicy.tiff_only()) {
+        .Ok(h) => h,
+        .Err(te) => return .Err(raw_from_tiff_err(te)),
+    }
+    let ifd = match tiff_ifd.parse_single_ifd(data, hdr, a.ifd_offset, make_tiff_limits(limits, false)) {
+        .Ok(v) => v,
+        .Err(te) => return .Err(raw_from_tiff_err(te)),
+    }
+    let ord = hdr.order
+    let pred: u32 = if ifd.find(TAG_PREDICTOR) is .Some(pe) {
+        let rb = read_entry_slice(pe, data, 16u64)?
+        match tiff_ifd.decode_u64_vec(ord, pe, rb.view_of(), 1u64) {
+            .Ok(v) => if v.is_empty() { PRED_NONE } else { v[0u64].to_u32() },
+            .Err(_) => PRED_NONE,
+        }
+    } else {
+        PRED_NONE
+    }
+    let jt: Vec<u8> = if ifd.find(TAG_JPEG_TABLES) is .Some(je) {
+        read_entry_slice(je, data, 65_536u64)?
+    } else {
+        []
+    }
+    let is_tiled = ifd.has(TAG_TILE_OFFSETS)
+    let fmt = unpacked_sample_fmt(a.bits, a.sample_format == SAMPLE_FORMAT_FLOAT)?
+    let elem = fmt.byte_size()
+    let total_b = checked_mul4(a.width.to_u64(), a.height.to_u64(), a.planes.to_u64(), elem)?
+    if total_b > limits.max_image_bytes {
+        return .Err(raw_err(.LimitExceeded, a.ifd_offset, "aux image exceeds max_image_bytes"))
+    }
+    let (off_tag, cnt_tag) = if is_tiled { (TAG_TILE_OFFSETS, TAG_TILE_BYTE_COUNTS) } else { (TAG_STRIP_OFFSETS, TAG_STRIP_BYTE_COUNTS) }
+    let .Some(oe) = ifd.find(off_tag) else { return .Err(raw_err(.Malformed, a.ifd_offset, "aux IFD missing offsets")) }
+    let .Some(ce) = ifd.find(cnt_tag) else { return .Err(raw_err(.Malformed, a.ifd_offset, "aux IFD missing byte counts")) }
+    let ob = read_entry_slice(oe, data, limits.max_tiles.to_u64() * 8u64)?
+    let cb = read_entry_slice(ce, data, limits.max_tiles.to_u64() * 8u64)?
+    let offs = match tiff_ifd.decode_u64_vec(ord, oe, ob.view_of(), limits.max_tiles.to_u64()) {
+        .Ok(v) => v, .Err(te) => return .Err(raw_from_tiff_err(te)),
+    }
+    let cnts = match tiff_ifd.decode_u64_vec(ord, ce, cb.view_of(), limits.max_tiles.to_u64()) {
+        .Ok(v) => v, .Err(te) => return .Err(raw_from_tiff_err(te)),
+    }
+    if offs.len() != cnts.len() || offs.is_empty() {
+        return .Err(raw_err(.Malformed, a.ifd_offset, "aux IFD offset/count mismatch"))
+    }
+    if !is_tiled && offs.len() == 1u64 {
+        let end = checked_add(offs[0u64], cnts[0u64])?
+        if end > data.len() { return .Err(raw_err(.Truncated, offs[0u64], "aux strip past EOF")) }
+        return dn_decode_chunk(data[offs[0u64]..end], jt.view_of(), a.width, a.height, a.planes,
+            a.bits, a.sample_format, a.compression, pred, ord, false, limits)
+    }
+    let rps: u32 = if !is_tiled {
+        if ifd.find(TAG_ROWS_PER_STRIP) is .Some(re) {
+            let rb = read_entry_slice(re, data, 16u64)?
+            match tiff_ifd.decode_u64_vec(ord, re, rb.view_of(), 1u64) {
+                .Ok(v) => if v.is_empty() || v[0u64] == 0u64 || v[0u64] > a.height.to_u64() { a.height } else { v[0u64].to_u32() },
+                .Err(_) => a.height,
+            }
+        } else { a.height }
+    } else { a.height }
+    let tw: u32 = if is_tiled {
+        let .Some(e) = ifd.find(TAG_TILE_WIDTH) else { return .Err(raw_err(.Malformed, a.ifd_offset, "missing aux TileWidth")) }
+        let rb = read_entry_slice(e, data, 16u64)?
+        let v = match tiff_ifd.decode_u64_vec(ord, e, rb.view_of(), 1u64) { .Ok(x) => x, .Err(te) => return .Err(raw_from_tiff_err(te)) }
+        if v.is_empty() || v[0u64] == 0u64 { return .Err(raw_err(.Malformed, a.ifd_offset, "zero aux TileWidth")) }
+        v[0u64].to_u32()
+    } else { a.width }
+    let th: u32 = if is_tiled {
+        let .Some(e) = ifd.find(TAG_TILE_LENGTH) else { return .Err(raw_err(.Malformed, a.ifd_offset, "missing aux TileLength")) }
+        let rb = read_entry_slice(e, data, 16u64)?
+        let v = match tiff_ifd.decode_u64_vec(ord, e, rb.view_of(), 1u64) { .Ok(x) => x, .Err(te) => return .Err(raw_from_tiff_err(te)) }
+        if v.is_empty() || v[0u64] == 0u64 { return .Err(raw_err(.Malformed, a.ifd_offset, "zero aux TileLength")) }
+        v[0u64].to_u32()
+    } else { rps }
+    let tx = (a.width + tw - 1u32) / tw
+    let out = zeroed_u8(total_b)
+    let px_b = a.planes.to_u64() * elem
+    for i in 0u64..offs.len() {
+        let end = checked_add(offs[i], cnts[i])?
+        if end > data.len() { return .Err(raw_err(.Truncated, offs[i], "aux tile past EOF")) }
+        let gx = (i.to_u32()) % tx
+        let gy = (i.to_u32()) / tx
+        let dx = gx * tw
+        let dy = gy * th
+        if dx >= a.width || dy >= a.height { continue }
+        let cur_h = if is_tiled { th } else if a.height - dy < th { a.height - dy } else { th }
+        let tile = dn_decode_chunk(data[offs[i]..end], jt.view_of(), tw, cur_h, a.planes,
+            a.bits, a.sample_format, a.compression, pred, ord, false, limits)?
+        let cw = if tw < a.width - dx { tw } else { a.width - dx }
+        let ch = if cur_h < a.height - dy { cur_h } else { a.height - dy }
+        for y in 0u64..ch.to_u64() {
+            let so = y * tw.to_u64() * px_b
+            let do_ = (dy.to_u64() + y) * a.width.to_u64() * px_b + dx.to_u64() * px_b
+            for k in 0u64..(cw.to_u64() * px_b) { out[do_ + k] = tile.data[so + k] }
+        }
+    }
+    .Ok(RawBuffer { width: a.width, height: a.height, planes: a.planes, bits: a.bits, sample_fmt: fmt, data: move out })
+}
+
+// ---------------------------------------------------------------------------
+// R0-R1 + OpcodeList1/2: Linearize, MaskedAreas, Black/White normalize
+// ---------------------------------------------------------------------------
+
+/// Iterative Shell sort for small bounded median samples (zero recursion).
+priv fn dn_median_f32(move vals: Vec<f32>) -> f32 {
+    let n = vals.len()
+    if n == 0u64 { return 0.0f32 }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = vals[i]
+            let j = i
+            while j >= gap && vals[j - gap] > tmp {
+                vals[j] = vals[j - gap]
+                j -= gap
+            }
+            vals[j] = tmp
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+    if (n & 1u64) == 1u64 {
+        vals[n / 2u64]
+    } else {
+        0.5f32 * (vals[n / 2u64 - 1u64] + vals[n / 2u64])
+    }
+}
+
+/// Runs `OpcodeList1` -> `LinearizationTable` -> optional `MaskedAreas`
+/// per-CFA-phase median black -> `ActiveArea` crop -> `BlackLevel`
+/// (`RepeatDim` + `DeltaH` + `DeltaV`) -> `WhiteLevel` normalization ->
+/// `LinearResponseLimit` clip-only mask -> `OpcodeList2` (clipping `[0, 1]`
+/// after each opcode).
+pub fn prepare_dng_linear(
+    d: DngDoc,
+    raw: RawBuffer,
+    is_preview: bool = false,
+    limits: RawLimits = RawLimits.default(),
+) -> Result<NormalizedRaw, Error> {
+    let n = checked_mul3(raw.width.to_u64(), raw.height.to_u64(), raw.planes.to_u64())?
+    let need_b = checked_mul(n, 4u64)?
+    if need_b > limits.max_image_bytes {
+        return .Err(raw_err(.LimitExceeded, 0u64, "normalized RAW exceeds max_image_bytes"))
+    }
+    let is_float = raw.sample_fmt.is_float()
+    let fd = std.Vec.with_capacity<f32>(n)
+    for i in 0u64..n { fd.push(sanitize_f32(raw.sample_f64(i).to_f32())) }
+    let stage = F32Image { width: raw.width, height: raw.height, planes: raw.planes.to_u32(), data: move fd }
+
+    // 1. OpcodeList1 (raw-code domain).
+    let s1_max: f32 = if is_float { 65535.0f32 } else if raw.bits > 16u8 { 4294967295.0f32 } else { 65535.0f32 }
+    if !d.opcodes1.is_empty() {
+        let _ = apply_opcode_list_f32(mut stage, d.opcodes1.view_of(), .List1, OpcodeApplyOpts {
+            is_preview, max_work: limits.max_opcode_work, stage1_max: s1_max, defer_warps: false,
+        })?
+    }
+
+    // 2. LinearizationTable (integer sensors).
+    if !is_float && d.meta.lin_table_ref.is_present() {
+        let lut = d.tables.read_u16_vec(d.meta.lin_table_ref)?
+        if !lut.is_empty() {
+            let last = lut.len() - 1u64
+            for i in 0u64..stage.data.len() {
+                let v = clamp_f32(stage.data[i], 0.0f32, 65535.0f32)
+                let idx = std.f32.round(v).to_u64()
+                stage.data[i] = lut[if idx > last { last } else { idx }].to_f32()
+            }
+        }
+    }
+
+    let sw = stage.width
+    let sh = stage.height
+    let pl = stage.planes
+    let pl64 = pl.to_u64()
+
+    // 3. Optional MaskedAreas auto-black when BlackLevel tag is absent.
+    let used_masked = false
+    let br: u64 = if d.meta.black_dim[0u64] == 0u8 { 1u64 } else { d.meta.black_dim[0u64].to_u64() }
+    let bc: u64 = if d.meta.black_dim[1u64] == 0u8 { 1u64 } else { d.meta.black_dim[1u64].to_u64() }
+    let black = d.meta.black_level.clone()
+    if !d.meta.has_black_level && d.meta.masked_areas_ref.is_present() {
+        let rects = d.tables.read_u32_vec(d.meta.masked_areas_ref)?
+        if rects.len() >= 4u64 {
+            let pr: u64 = if d.meta.cfa.h >= 2u8 && pl == 1u32 { d.meta.cfa.h.to_u64() } else { 1u64 }
+            let pc: u64 = if d.meta.cfa.w >= 2u8 && pl == 1u32 { d.meta.cfa.w.to_u64() } else { 1u64 }
+            let ncells = pr * pc * pl64
+            let buckets = std.Vec.with_capacity<Vec<f32>>(ncells)
+            for _ in 0u64..ncells {
+                let b: Vec<f32> = []
+                buckets.push(move b)
+            }
+            let nr = rects.len() / 4u64
+            let cap_per_cell: u64 = 2048u64
+            for ri in 0u64..nr {
+                let rt = rects[ri * 4u64]
+                let rl = rects[ri * 4u64 + 1u64]
+                let rb = if rects[ri * 4u64 + 2u64] < sh { rects[ri * 4u64 + 2u64] } else { sh }
+                let rr = if rects[ri * 4u64 + 3u64] < sw { rects[ri * 4u64 + 3u64] } else { sw }
+                for y in rt..rb {
+                    let row = y.to_u64() * sw.to_u64()
+                    for x in rl..rr {
+                        let base = (row + x.to_u64()) * pl64
+                        for p in 0u64..pl64 {
+                            let ci = ((y.to_u64() % pr) * pc + (x.to_u64() % pc)) * pl64 + p
+                            if buckets[ci].len() < cap_per_cell {
+                                buckets[ci].push(stage.data[base + p])
+                            }
+                        }
+                    }
+                }
+            }
+            let any = false
+            let mb = std.Vec.with_capacity<f32>(ncells)
+            for ci in 0u64..ncells {
+                if !buckets[ci].is_empty() { any = true }
+                let copy = buckets[ci].clone()
+                mb.push(dn_median_f32(move copy))
+            }
+            if any {
+                black = move mb
+                br = pr
+                bc = pc
+                used_masked = true
+            }
+        }
+    }
+
+    // 4. Crop to ActiveArea (clamped if OpcodeList1 ran TrimBounds).
+    let at = if d.meta.active_area[0u64] < sh { d.meta.active_area[0u64] } else { 0u32 }
+    let al = if d.meta.active_area[1u64] < sw { d.meta.active_area[1u64] } else { 0u32 }
+    let ab = if d.meta.active_area[2u64] <= sh && d.meta.active_area[2u64] > at { d.meta.active_area[2u64] } else { sh }
+    let ar = if d.meta.active_area[3u64] <= sw && d.meta.active_area[3u64] > al { d.meta.active_area[3u64] } else { sw }
+    let aw = ar - al
+    let ah = ab - at
+    let cfa_origin: [u8; 2] = [
+        if d.meta.cfa.h > 1u8 { (at % d.meta.cfa.h.to_u32()).to_u8() } else { 0u8 },
+        if d.meta.cfa.w > 1u8 { (al % d.meta.cfa.w.to_u32()).to_u8() } else { 0u8 },
+    ]
+
+    let delta_h = d.tables.read_f32_vec(d.meta.black_delta_h_ref)?
+    let delta_v = d.tables.read_f32_vec(d.meta.black_delta_v_ref)?
+    let clip_thr = clamp_f32(d.meta.linear_limit, 0.0001f32, 1.0f32)
+    let min_denom: f64 = if is_float { 1.0e-12 } else { 1.0 }
+
+    let out_n = checked_mul3(aw.to_u64(), ah.to_u64(), pl64)?
+    let out = std.Vec.with_capacity<f32>(out_n)
+    let clipped = zeroed_u8(out_n)
+    let blen = black.len()
+    let sw64 = sw.to_u64()
+
+    // 5-6. Subtract black & normalize strictly by WhiteLevel (NOT * LinearResponseLimit!).
+    //      Preserve negative values prior to OpcodeList2 to avoid shadow-noise bias.
+    let oi: u64 = 0u64
+    for y in 0u32..ah {
+        let sy = (at + y).to_u64()
+        let dv = if y.to_u64() < delta_v.len() { delta_v[y.to_u64()].to_f64() } else { 0.0 }
+        let by = (if used_masked { sy } else { y.to_u64() }) % br
+        for x in 0u32..aw {
+            let sx = (al + x).to_u64()
+            let dh = if x.to_u64() < delta_h.len() { delta_h[x.to_u64()].to_f64() } else { 0.0 }
+            let bx = (if used_masked { sx } else { x.to_u64() }) % bc
+            let sbase = (sy * sw64 + sx) * pl64
+            for p in 0u64..pl64 {
+                let s = stage.data[sbase + p].to_f64()
+                let b_base = if blen == 0u64 {
+                    0.0
+                } else {
+                    let bi = (by * bc + bx) * pl64 + p
+                    if bi < blen { black[bi].to_f64() } else { black[bi % blen].to_f64() }
+                }
+                let b = b_base + dh + dv
+                let wi = if p < 4u64 { p } else { 3u64 }
+                let w = d.meta.white_level[wi].to_f64()
+                let denom = std.f64.max(w - b, min_denom)
+                let v = sanitize_f32(((s - b) / denom).to_f32())
+                out.push(v)
+                if v >= clip_thr || (!is_float && s >= w) {
+                    clipped[oi] = 1u8
+                }
+                oi += 1u64
+            }
+        }
+    }
+
+    let img = F32Image { width: aw, height: ah, planes: pl, data: move out }
+
+    // 7. OpcodeList2 (clips to [0.0, 1.0] after EACH applied opcode).
+    if !d.opcodes2.is_empty() {
+        let _ = apply_opcode_list_f32(mut img, d.opcodes2.view_of(), .List2, OpcodeApplyOpts {
+            is_preview, max_work: limits.max_opcode_work, stage1_max: 1.0f32, defer_warps: false,
+        })?
+        if img.data.len() != clipped.len() {
+            // TrimBounds inside OpcodeList2 resized the image; recompute clipped mask.
+            let nc = zeroed_u8(img.data.len())
+            for i in 0u64..img.data.len() {
+                if img.data[i] >= clip_thr { nc[i] = 1u8 }
+            }
+            clipped = move nc
+        }
+    }
+
+    .Ok(NormalizedRaw {
+        image: move img,
+        clipped: move clipped,
+        clip_threshold: clip_thr,
+        cfa_origin,
+        active_area: [at, al, ab, ar],
+        used_masked_black: used_masked,
+    })
+}
+
+/// Applies `OpcodeList3` (post-demosaic or Linear DNG) with `[0.0, 1.0]`
+/// clipping after each opcode.
+pub fn apply_dng_opcodes3(
+    d: DngDoc,
+    mut img: F32Image,
+    is_preview: bool = false,
+    defer_warps: bool = false,
+    limits: RawLimits = RawLimits.default(),
+) -> Result<OpcodeStats, Error> {
+    apply_opcode_list_f32(mut img, d.opcodes3.view_of(), .List3, OpcodeApplyOpts {
+        is_preview, max_work: limits.max_opcode_work, stage1_max: 1.0f32, defer_warps,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn dn_test_patch_short_tag(mut dng: Vec<u8>, tag: u16, new_val: u16) -> bool {
+    // Classic LE TIFF with IFD0 at offset 8.
+    let cnt = std.bytes.load_u16_le(dng.view_of(), 8u64).to_u64()
+    for i in 0u64..cnt {
+        let at = 10u64 + i * 12u64
+        if std.bytes.load_u16_le(dng.view_of(), at) == tag {
+            let sl = dng.slice_mut(at + 8u64, at + 10u64)
+            std.bytes.store_u16_le_slice(mut sl, 0u64, new_val)
+            return true
+        }
+    }
+    false
+}
+
+priv fn dn_test_build_single_strip_dng(w: u32, h: u32, spp: u16, bits: u16, comp: u16, photo: u16, payload: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_byte('I'); b.push_byte('I'); b.push_u16_le(0x002Au16); b.push_u32_le(8u32)
+    let nent: u16 = 10u16
+    let data_off: u32 = 8u32 + 2u32 + nent.to_u32() * 12u32 + 4u32
+    let bps_out = spp > 2u16
+    let pay_off = if bps_out { data_off + spp.to_u32() * 2u32 } else { data_off }
+    b.push_u16_le(nent)
+    b.push_u16_le(TAG_NEW_SUBFILE_TYPE); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(0u32)
+    b.push_u16_le(TAG_IMAGE_WIDTH); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(w)
+    b.push_u16_le(TAG_IMAGE_LENGTH); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(h)
+    b.push_u16_le(TAG_BITS_PER_SAMPLE); b.push_u16_le(3u16); b.push_u32_le(spp.to_u32())
+    if bps_out {
+        b.push_u32_le(data_off)
+    } else if spp == 2u16 {
+        b.push_u16_le(bits); b.push_u16_le(bits)
+    } else {
+        b.push_u16_le(bits); b.push_u16_le(0u16)
+    }
+    b.push_u16_le(TAG_COMPRESSION); b.push_u16_le(3u16); b.push_u32_le(1u32); b.push_u16_le(comp); b.push_u16_le(0u16)
+    b.push_u16_le(TAG_PHOTOMETRIC); b.push_u16_le(3u16); b.push_u32_le(1u32); b.push_u16_le(photo); b.push_u16_le(0u16)
+    b.push_u16_le(TAG_STRIP_OFFSETS); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(pay_off)
+    b.push_u16_le(TAG_SAMPLES_PER_PIXEL); b.push_u16_le(3u16); b.push_u32_le(1u32); b.push_u16_le(spp); b.push_u16_le(0u16)
+    b.push_u16_le(TAG_STRIP_BYTE_COUNTS); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(payload.len().to_u32())
+    b.push_u16_le(TAG_DNG_VERSION); b.push_u16_le(1u16); b.push_u32_le(4u32)
+    b.push_byte(1u8); b.push_byte(7u8); b.push_byte(1u8); b.push_byte(0u8)
+    b.push_u32_le(0u32)
+    if bps_out {
+        for _ in 0u16..spp { b.push_u16_le(bits) }
+    }
+    for i in 0u64..payload.len() { b.push_byte(payload[i]) }
+    b
+}
+
+test "raw.dng WhiteLevel + LinearResponseLimit clip-only, BlackLevel, MaskedAreas, ActiveArea, and host_buf_id" {
+    // 4x4 image, ActiveArea = [1, 1, 3, 3] (odd origin -> cfa_origin [1, 1]!),
+    // 2x2 BlackLevel + DeltaH + DeltaV, WhiteLevel = 1100, LinearResponseLimit = 0.8.
+    let px = std.Vec.with_capacity_u8(32u64)
+    // Active 2x2 at (1,1)=90 (below black -> negative!), (1,2)=850, (2,1)=950, (2,2)=1100.
+    // With black=100, white=1100 -> denom=1000:
+    //   (0,0): (90 - 100)/1000 = -0.01 (NOT clamped!)
+    //   (0,1): (850 - 100)/1000 = 0.75 (NOT clipped since 0.75 < 0.8!)
+    //   (1,0): (950 - 100)/1000 = 0.85 (NOT rescaled to 0.85/0.8! clipped == 1 since 0.85 >= 0.8!)
+    //   (1,1): (1100 - 100)/1000 = 1.0 (clipped == 1!)
+    for y in 0u32..4u32 {
+        for x in 0u32..4u32 {
+            let v: u16 = if y == 1u32 && x == 1u32 { 90u16 }
+                else if y == 1u32 && x == 2u32 { 855u16 } // +5 from DeltaH[1]
+                else if y == 2u32 && x == 1u32 { 947u16 } // -3 from DeltaV[1]
+                else if y == 2u32 && x == 2u32 { 1102u16 } // +5 - 3 = +2
+                else { 50u16 }
+            px.push_u16_le(v)
+        }
+    }
+    // Large 65536-entry identity LinearizationTable to prove RawMeta stays compact via host_buf_id!
+    let lin = std.Vec.with_capacity<u16>(65536u64)
+    for i in 0u64..65536u64 { lin.push(i.to_u16()) }
+    let spec = DngWriteSpec {
+        width: 4u32, height: 4u32, planes: 1u8, bits: 16u8,
+        cfa: CfaPattern.rggb(),
+        active_area: .Some([1u32, 1u32, 3u32, 3u32]),
+        default_crop: .Some([0.0, 0.0, 2.0, 2.0]),
+        black_dim: [2u8, 2u8],
+        black_level: [100.0f32, 100.0f32, 100.0f32, 100.0f32],
+        black_delta_h: [0.0f32, 5.0f32],
+        black_delta_v: [0.0f32, -3.0f32],
+        white_level: [1100u32],
+        linear_limit: 0.8f32,
+        lin_table: move lin,
+    }
+    let .Ok(bytes) = write_dng(spec, px.view_of()) else { assert false; return }
+    let .Ok((d, raw)) = decode_dng_slice(bytes.view_of()) else { assert false; return }
+    assert d.meta.lin_table_ref.is_present()
+    assert d.tables.total_bytes >= 131_072u64
+    assert d.meta.approx_inline_bytes() < 4096u64
+
+    let .Ok(norm) = prepare_dng_linear(d, raw) else { assert false; return }
+    assert norm.image.width == 2u32 && norm.image.height == 2u32
+    assert norm.cfa_origin == [1u8, 1u8]
+    assert (norm.image.data[0u64] - (-0.01f32)).abs() < 1.0e-5f32 && norm.clipped[0u64] == 0u8
+    // (855 - 105) / (1100 - 105) = 750 / 995 = 0.7537688 (unscaled by 0.8!)
+    assert (norm.image.data[1u64] - (750.0f32 / 995.0f32)).abs() < 1.0e-5f32 && norm.clipped[1u64] == 0u8
+    // (947 - 97) / (1100 - 97) = 850 / 1003 = 0.8474576 (unscaled by 0.8, clipped == 1!)
+    assert (norm.image.data[2u64] - (850.0f32 / 1003.0f32)).abs() < 1.0e-5f32 && norm.clipped[2u64] == 1u8
+    assert norm.clipped[3u64] == 1u8
+
+    // MaskedAreas auto-black when BlackLevel is absent (top 2 rows = 200, active = 1200, white = 1200).
+    let mpx = std.Vec.with_capacity_u8(32u64)
+    for y in 0u32..4u32 {
+        for _x in 0u32..4u32 {
+            mpx.push_u16_le(if y < 2u32 { 200u16 } else { 700u16 })
+        }
+    }
+    let mspec = DngWriteSpec {
+        width: 4u32, height: 4u32, planes: 1u8, bits: 16u8,
+        cfa: CfaPattern.rggb(),
+        active_area: .Some([2u32, 0u32, 4u32, 4u32]),
+        masked_areas: [0u32, 0u32, 2u32, 4u32],
+        white_level: [1200u32],
+    }
+    let .Ok(mb) = write_dng(mspec, mpx.view_of()) else { assert false; return }
+    let .Ok((md, mr)) = decode_dng_slice(mb.view_of()) else { assert false; return }
+    let .Ok(mn) = prepare_dng_linear(md, mr) else { assert false; return }
+    assert mn.used_masked_black
+    assert (mn.image.data[0u64] - 0.5f32).abs() < 1.0e-5f32
+}
+
+test "raw.dng Deflate f16/24/32 + u32, aux mask/depth/semantic, gain-map output-referred-only, lossy JPEG 8-bit, JXL 52546, SOF3 reshape, store, fuzz" {
+    // 1. Linear DNG Deflate f24 + transparency mask + depth map + semantic mask + output-referred gain map.
+    let fpx: Vec<u8> = []
+    for i in 0u64..12u64 { fpx.push_u32_le((0.25f32 + i.to_f32() * 0.1f32).to_bits()) } // 2x2x3
+    let depth_b: Vec<u8> = []
+    for i in 0u64..4u64 { depth_b.push_u16_le((1000u64 + i * 500u64).to_u16()) }
+    let spec = DngWriteSpec {
+        width: 2u32, height: 2u32, planes: 3u8, bits: 24u8, is_float: true,
+        compression: .Deflate, deflate_predictor: PRED_FLOAT_X2,
+        cfa: CfaPattern.linear3(),
+        colorimetric_ref: .OutputReferredHdr,
+        gain_table: .Some(GainTableMap {
+            version: 2u8, data_type: 2u32, points_v: 1u32, points_h: 1u32, points_n: 2u32,
+            spacing_v: 0.0, spacing_h: 0.0, origin_v: 0.0, origin_h: 0.0,
+            weights: [0.33f32, 0.34f32, 0.33f32, 0.0f32, 0.0f32],
+            gamma: 1.0f32, gain_min: 0.0f32, gain_max: 2.0f32,
+            samples: [1.0f32, 1.5f32],
+        }),
+        aux_ifds: [
+            DngAuxWrite { kind: .Transparency, width: 2u32, height: 2u32, planes: 1u8, bits: 8u8, data: [0u8, 128u8, 200u8, 255u8] },
+            DngAuxWrite { kind: .Depth, width: 2u32, height: 2u32, planes: 1u8, bits: 16u8, depth_format: 1u16, data: move depth_b },
+            DngAuxWrite { kind: .SemanticMask, width: 2u32, height: 2u32, planes: 1u8, bits: 8u8, name: "sky", instance_id: "0", data: [255u8, 255u8, 0u8, 0u8] },
+            DngAuxWrite { kind: .GainMap, width: 2u32, height: 2u32, planes: 1u8, bits: 8u8, data: [10u8, 20u8, 30u8, 40u8] },
+        ],
+    }
+    let .Ok(dng_b) = write_dng(spec, fpx.view_of()) else { assert false; return }
+    let .Ok((d, raw)) = decode_dng_slice(dng_b.view_of()) else { assert false; return }
+    assert d.meta.aux.len() == 4u64 && !d.meta.rejected_scene_gain_map
+    assert d.meta.gain_table is .Some(_)
+    for i in 0u64..12u64 {
+        assert (raw.sample_f64(i) - (0.25 + i.to_f64() * 0.1)).abs() < 1.0e-4
+    }
+    let .Ok(am) = decode_dng_aux_slice(d, dng_b.view_of(), 0u64) else { assert false; return }
+    assert am.sample_u32(3u64) == 255u32
+    let .Ok(ad) = decode_dng_aux_slice(d, dng_b.view_of(), 1u64) else { assert false; return }
+    assert ad.sample_u32(2u64) == 2000u32
+    let .Ok(as_) = decode_dng_aux_slice(d, dng_b.view_of(), 2u64) else { assert false; return }
+    assert d.meta.aux[2u64].name == "sky" && as_.sample_u32(0u64) == 255u32
+    let .Ok(ag) = decode_dng_aux_slice(d, dng_b.view_of(), 3u64) else { assert false; return }
+    assert ag.sample_u32(3u64) == 40u32
+
+    // Patch ColorimetricReference from 2 -> 0 (scene-referred): gain-map IFD MUST be rejected/ignored!
+    let scene_b = dng_b.clone()
+    assert dn_test_patch_short_tag(mut scene_b, TAG_COLORIMETRIC_REFERENCE, 0u16)
+    let .Ok(ds) = open_dng_slice(scene_b.view_of()) else { assert false; return }
+    assert ds.meta.rejected_scene_gain_map && ds.meta.aux.len() == 3u64
+    let strict_lim = RawLimits { strict_dng: true }
+    assert open_dng_slice(scene_b.view_of(), strict_lim) is .Err(_)
+
+    // 2. Deflate u32 & 12-bit packed uncompressed & open_dng_store/decode_dng_raw_store.
+    let u32px: Vec<u8> = []
+    for i in 0u64..4u64 { u32px.push_u32_le(100_000u32 + i.to_u32() * 1_000_000u32) }
+    let .Ok(u32_b) = write_dng(DngWriteSpec {
+        width: 2u32, height: 2u32, planes: 1u8, bits: 32u8,
+        compression: .Deflate, deflate_predictor: PRED_HORIZ_X2, cfa: CfaPattern.rggb(),
+    }, u32px.view_of()) else { assert false; return }
+    let store = worker_proto.MemByteStore.new()
+    assert store.put_ro(7u32, u32_b.view_of()) is .Ok(())
+    let sr: Result<RawBuffer, Error> = provide { worker_proto.MemByteStoreLayer(store) } {
+        let r: Result<RawBuffer, Error> = match open_dng_store(7u32) {
+            .Ok(sd) => decode_dng_raw_store(sd, 7u32),
+            .Err(e) => .Err(e),
+        }
+        r
+    }
+    let .Ok(u32_r) = sr else { assert false; return }
+    assert u32_r.sample_u32(3u64) == 3_100_000u32
+    let _ = store.close()
+
+    // 3. SOF3 2-component interleaved Bayer reshape (2x4x2 -> 4x4x1).
+    let b16 = std.Vec.with_capacity<u16>(16u64)
+    for i in 0u64..16u64 { b16.push((i * 4000u64).to_u16()) }
+    let .Ok(lj2) = encode_ljpeg(b16.view_of(), 2u32, 4u32, 2u8, 16u8, 1u8) else { assert false; return }
+    let lj_dng = dn_test_build_single_strip_dng(4u32, 4u32, 1u16, 16u16, COMP_JPEG.to_u16(), PHOTO_CFA, lj2.view_of())
+    let .Ok((_ld, lr)) = decode_dng_slice(lj_dng.view_of()) else { assert false; return }
+    for i in 0u64..16u64 { assert lr.sample_u32(i) == b16[i].to_u32() }
+
+    // 4. 8-bit lossy JPEG (34892 and 7) + reject 12-bit 34892.
+    let rgba = std.Vec.with_capacity_u8(8u64 * 8u64 * 4u64)
+    for _ in 0u64..64u64 { rgba.push_byte(180u8); rgba.push_byte(120u8); rgba.push_byte(60u8); rgba.push_byte(255u8) }
+    let .Ok(jpg) = (try image.jpeg_encode(image.Image { w: 8u32, h: 8u32, pixels: move rgba }, 95u32)) else {
+        assert false; return
+    }
+    let lossy34 = dn_test_build_single_strip_dng(8u32, 8u32, 3u16, 8u16, COMP_LOSSY_JPEG.to_u16(), PHOTO_LINEAR_RAW, jpg.view_of())
+    let .Ok((_jd, jr)) = decode_dng_slice(lossy34.view_of()) else { assert false; return }
+    assert (jr.sample_u32(0u64).to_i32() - 180i32).abs() <= 4i32
+    assert (jr.sample_u32(1u64).to_i32() - 120i32).abs() <= 4i32
+    assert (jr.sample_u32(2u64).to_i32() - 60i32).abs() <= 4i32
+    let lossy7 = dn_test_build_single_strip_dng(8u32, 8u32, 3u16, 8u16, COMP_JPEG.to_u16(), PHOTO_YCBCR, jpg.view_of())
+    assert decode_dng_slice(lossy7.view_of()) is .Ok(_)
+    let lossy12 = dn_test_build_single_strip_dng(8u32, 8u32, 3u16, 12u16, COMP_LOSSY_JPEG.to_u16(), PHOTO_LINEAR_RAW, jpg.view_of())
+    assert decode_dng_slice(lossy12.view_of()) is .Err(_)
+
+    // 5. JXL 52546 graceful reject.
+    let jxl_dng = dn_test_build_single_strip_dng(4u32, 4u32, 1u16, 12u16, COMP_JXL.to_u16(), PHOTO_CFA, [0xFFu8, 0x0Au8, 0x00u8, 0x00u8])
+    let .Ok(jx_doc) = open_dng_slice(jxl_dng.view_of()) else { assert false; return }
+    assert !jx_doc.meta.decode_supported
+    match decode_dng_raw_slice(jx_doc, jxl_dng.view_of()) {
+        .Err(e) => assert e.is_jxl_unsupported() && e.code == 52546u32,
+        .Ok(_) => assert false,
+    }
+
+    // 5b. 12-bit packed uncompressed + Deflate f16 & f32 + OpcodeList2 clip in prepare_dng_linear.
+    let p12: Vec<u8> = []
+    for i in 0u64..16u64 { p12.push_u16_le(((i * 251u64) & 0x0FFFu64).to_u16()) }
+    let .Ok(b12) = write_dng(DngWriteSpec {
+        width: 4u32, height: 4u32, planes: 1u8, bits: 12u8,
+        compression: .Uncompressed, cfa: CfaPattern.rggb(),
+        black_level: [100.0f32], white_level: [4095u32],
+        opcodes2: [OpcodeEntry {
+            id: 12u32, dng_version: DNG_VERSION_1_3_0_0, flags: 0u32,
+            op: .ScalePerRow {
+                area: OpcodeArea { top: 0u32, left: 0u32, bottom: 4u32, right: 4u32, plane: 0u32, planes: 1u32, row_pitch: 1u32, col_pitch: 1u32 },
+                vals: [1.0f32, 1.0f32, 1.0f32, 2.0f32],
+            },
+        }],
+    }, p12.view_of()) else { assert false; return }
+    let .Ok((d12, r12)) = decode_dng_slice(b12.view_of()) else { assert false; return }
+    for i in 0u64..16u64 { assert r12.sample_u32(i) == ((i * 251u64) & 0x0FFFu64).to_u32() }
+    let .Ok(n12) = prepare_dng_linear(d12, r12) else { assert false; return }
+    assert n12.image.data[0u64] == 0.0f32 // negative clipped to 0 by OpcodeList2!
+    assert n12.image.data[15u64] == 1.0f32 // >1 clipped to 1 by OpcodeList2!
+
+    for fb in 0u64..2u64 {
+        let bits: u8 = if fb == 0u64 { 16u8 } else { 32u8 }
+        let .Ok(bf) = write_dng(DngWriteSpec {
+            width: 2u32, height: 2u32, planes: 3u8, bits, is_float: true,
+            compression: .Deflate, deflate_predictor: PRED_FLOAT, cfa: CfaPattern.linear3(),
+        }, fpx.view_of()) else { assert false; return }
+        let .Ok((_df, rf)) = decode_dng_slice(bf.view_of()) else { assert false; return }
+        assert (rf.sample_f64(0u64) - 0.25).abs() < 1.0e-3
+    }
+
+    // 5c. PlanarConfiguration == 2 (3 separate 2x1 8-bit strips -> chunky RGB).
+    let pl_b: Vec<u8> = []
+    pl_b.push_byte('I'); pl_b.push_byte('I'); pl_b.push_u16_le(0x002Au16); pl_b.push_u32_le(8u32)
+    let p_nent: u16 = 11u16
+    let p_data: u32 = 8u32 + 2u32 + 11u32 * 12u32 + 4u32 // 146
+    let p_bps_off = p_data          // 6 bytes (146..152)
+    let p_so_off = p_data + 6u32    // 12 bytes (152..164)
+    let p_sc_off = p_data + 18u32   // 12 bytes (164..176)
+    let p_px_off = p_data + 30u32   // 6 bytes (176..182)
+    pl_b.push_u16_le(p_nent)
+    pl_b.push_u16_le(TAG_NEW_SUBFILE_TYPE); pl_b.push_u16_le(4u16); pl_b.push_u32_le(1u32); pl_b.push_u32_le(0u32)
+    pl_b.push_u16_le(TAG_IMAGE_WIDTH); pl_b.push_u16_le(4u16); pl_b.push_u32_le(1u32); pl_b.push_u32_le(2u32)
+    pl_b.push_u16_le(TAG_IMAGE_LENGTH); pl_b.push_u16_le(4u16); pl_b.push_u32_le(1u32); pl_b.push_u32_le(1u32)
+    pl_b.push_u16_le(TAG_BITS_PER_SAMPLE); pl_b.push_u16_le(3u16); pl_b.push_u32_le(3u32); pl_b.push_u32_le(p_bps_off)
+    pl_b.push_u16_le(TAG_COMPRESSION); pl_b.push_u16_le(3u16); pl_b.push_u32_le(1u32); pl_b.push_u16_le(1u16); pl_b.push_u16_le(0u16)
+    pl_b.push_u16_le(TAG_PHOTOMETRIC); pl_b.push_u16_le(3u16); pl_b.push_u32_le(1u32); pl_b.push_u16_le(PHOTO_LINEAR_RAW); pl_b.push_u16_le(0u16)
+    pl_b.push_u16_le(TAG_STRIP_OFFSETS); pl_b.push_u16_le(4u16); pl_b.push_u32_le(3u32); pl_b.push_u32_le(p_so_off)
+    pl_b.push_u16_le(TAG_SAMPLES_PER_PIXEL); pl_b.push_u16_le(3u16); pl_b.push_u32_le(1u32); pl_b.push_u16_le(3u16); pl_b.push_u16_le(0u16)
+    pl_b.push_u16_le(TAG_STRIP_BYTE_COUNTS); pl_b.push_u16_le(4u16); pl_b.push_u32_le(3u32); pl_b.push_u32_le(p_sc_off)
+    pl_b.push_u16_le(TAG_PLANAR_CONFIG); pl_b.push_u16_le(3u16); pl_b.push_u32_le(1u32); pl_b.push_u16_le(2u16); pl_b.push_u16_le(0u16)
+    pl_b.push_u16_le(TAG_DNG_VERSION); pl_b.push_u16_le(1u16); pl_b.push_u32_le(4u32)
+    pl_b.push_byte(1u8); pl_b.push_byte(4u8); pl_b.push_byte(0u8); pl_b.push_byte(0u8)
+    pl_b.push_u32_le(0u32)
+    pl_b.push_u16_le(8u16); pl_b.push_u16_le(8u16); pl_b.push_u16_le(8u16)
+    pl_b.push_u32_le(p_px_off); pl_b.push_u32_le(p_px_off + 2u32); pl_b.push_u32_le(p_px_off + 4u32)
+    pl_b.push_u32_le(2u32); pl_b.push_u32_le(2u32); pl_b.push_u32_le(2u32)
+    pl_b.push_byte(10u8); pl_b.push_byte(11u8) // R
+    pl_b.push_byte(20u8); pl_b.push_byte(21u8) // G
+    pl_b.push_byte(30u8); pl_b.push_byte(31u8) // B
+    let .Ok((_pd, pr)) = decode_dng_slice(pl_b.view_of()) else { assert false; return }
+    assert pr.sample_u32(0u64) == 10u32 && pr.sample_u32(1u64) == 20u32 && pr.sample_u32(2u64) == 30u32
+    assert pr.sample_u32(3u64) == 11u32 && pr.sample_u32(4u64) == 21u32 && pr.sample_u32(5u64) == 31u32
+    // 5d. Lenient firmware quirks: BlackLevelRepeatDim count=1 and ActiveArea-sized
+    // single-strip uncompressed StripByteCounts (both rejected under strict_dng).
+    let strict_lim = RawLimits { strict_dng: true }
+    let q_px: Vec<u8> = []
+    for i in 0u64..8u64 { q_px.push_u16_le((100u64 + i * 10u64).to_u16()) } // 4x2 u16 = 16 B
+    let q_b: Vec<u8> = []
+    q_b.push_byte('I'); q_b.push_byte('I'); q_b.push_u16_le(0x002Au16); q_b.push_u32_le(8u32)
+    let q_nent: u16 = 12u16
+    let q_aa_off: u32 = 8u32 + 2u32 + 12u32 * 12u32 + 4u32 // 158
+    let q_px_off: u32 = q_aa_off + 8u32                    // 166
+    q_b.push_u16_le(q_nent)
+    q_b.push_u16_le(TAG_NEW_SUBFILE_TYPE); q_b.push_u16_le(4u16); q_b.push_u32_le(1u32); q_b.push_u32_le(0u32)
+    q_b.push_u16_le(TAG_IMAGE_WIDTH); q_b.push_u16_le(4u16); q_b.push_u32_le(1u32); q_b.push_u32_le(4u32)
+    q_b.push_u16_le(TAG_IMAGE_LENGTH); q_b.push_u16_le(4u16); q_b.push_u32_le(1u32); q_b.push_u32_le(2u32)
+    q_b.push_u16_le(TAG_BITS_PER_SAMPLE); q_b.push_u16_le(3u16); q_b.push_u32_le(1u32); q_b.push_u16_le(16u16); q_b.push_u16_le(0u16)
+    q_b.push_u16_le(TAG_COMPRESSION); q_b.push_u16_le(3u16); q_b.push_u32_le(1u32); q_b.push_u16_le(1u16); q_b.push_u16_le(0u16)
+    q_b.push_u16_le(TAG_PHOTOMETRIC); q_b.push_u16_le(3u16); q_b.push_u32_le(1u32); q_b.push_u16_le(PHOTO_LINEAR_RAW); q_b.push_u16_le(0u16)
+    q_b.push_u16_le(TAG_STRIP_OFFSETS); q_b.push_u16_le(4u16); q_b.push_u32_le(1u32); q_b.push_u32_le(q_px_off)
+    q_b.push_u16_le(TAG_SAMPLES_PER_PIXEL); q_b.push_u16_le(3u16); q_b.push_u32_le(1u32); q_b.push_u16_le(1u16); q_b.push_u16_le(0u16)
+    // ActiveArea width is 3 -> 3*2*2 = 12 bytes instead of full 4*2*2 = 16 bytes.
+    q_b.push_u16_le(TAG_STRIP_BYTE_COUNTS); q_b.push_u16_le(4u16); q_b.push_u32_le(1u32); q_b.push_u32_le(12u32)
+    q_b.push_u16_le(TAG_DNG_VERSION); q_b.push_u16_le(1u16); q_b.push_u32_le(4u32)
+    q_b.push_byte(1u8); q_b.push_byte(4u8); q_b.push_byte(0u8); q_b.push_byte(0u8)
+    // BlackLevelRepeatDim SHORT[1] = [1].
+    q_b.push_u16_le(TAG_BLACK_LEVEL_REPEAT_DIM); q_b.push_u16_le(3u16); q_b.push_u32_le(1u32); q_b.push_u16_le(1u16); q_b.push_u16_le(0u16)
+    q_b.push_u16_le(TAG_ACTIVE_AREA); q_b.push_u16_le(3u16); q_b.push_u32_le(4u32); q_b.push_u32_le(q_aa_off)
+    q_b.push_u32_le(0u32)
+    q_b.push_u16_le(0u16); q_b.push_u16_le(0u16); q_b.push_u16_le(2u16); q_b.push_u16_le(3u16)
+    for i in 0u64..q_px.len() { q_b.push_byte(q_px[i]) }
+    let .Ok((qd, qr)) = decode_dng_slice(q_b.view_of()) else { assert false; return }
+    assert qd.meta.black_dim == [1u8, 1u8] && qd.tile_byte_counts[0u64] == 16u64
+    assert qd.warnings.len() == 2u64 && qr.sample_u32(7u64) == 170u32
+    assert open_dng_slice(q_b.view_of(), strict_lim) is .Err(_)
+    // Truncated file (only 12 of 16 bytes present) must still fail to decode.
+    assert decode_dng_slice(q_b.view_of()[0u64..q_b.len() - 4u64]) is .Err(_)
+    // Unrelated short StripByteCounts (10 != 12) must not be extended.
+    let q_bad = q_b.clone()
+    assert dn_test_patch_short_tag(mut q_bad, TAG_STRIP_BYTE_COUNTS, 10u16)
+    assert decode_dng_slice(q_bad.view_of()) is .Err(_)
+    // Extended tail overlapping an out-of-line tag value (ActiveArea placed at tail) must not be extended.
+    let q_ov = q_b.clone()
+    let q_ov_aa = q_px_off + 12u32
+    {
+        let sl = q_ov.slice_mut(10u64 + 11u64 * 12u64 + 8u64, 10u64 + 11u64 * 12u64 + 12u64)
+        std.bytes.store_u32_le_slice(mut sl, 0u64, q_ov_aa)
+    }
+    q_ov.push_u16_le(2u16); q_ov.push_u16_le(3u16)
+    {
+        let sl = q_ov.slice_mut(q_ov_aa.to_u64(), q_ov_aa.to_u64() + 4u64)
+        std.bytes.store_u16_le_slice(mut sl, 0u64, 0u16)
+        std.bytes.store_u16_le_slice(mut sl, 2u64, 0u16)
+    }
+    assert decode_dng_slice(q_ov.view_of()) is .Err(_)
+    // With valid BlackLevelRepeatDim count=2, strict_dng still rejects short StripByteCounts.
+    let q_st = q_b.clone()
+    {
+        let at = 10u64 + 10u64 * 12u64
+        let sl = q_st.slice_mut(at + 4u64, at + 12u64)
+        std.bytes.store_u32_le_slice(mut sl, 0u64, 2u32)
+        std.bytes.store_u16_le_slice(mut sl, 4u64, 1u16)
+        std.bytes.store_u16_le_slice(mut sl, 6u64, 1u16)
+    }
+    assert decode_dng_slice(q_st.view_of(), strict_lim) is .Err(_)
+    // 6. Deterministic mutation fuzz across full DNG decode (0 traps).
+    let flim = RawLimits.compact(256u64, 16_384u64)
+    let rng: u64 = 0xDEAD_C0DE_7777_1111u64
+    for iter in 0u64..200u64 {
+        let m = if (iter & 1u64) == 0u64 { dng_b.clone() } else { lj_dng.clone() }
+        let edits = 1u64 + (ty_xorshift64(mut rng) % 4u64)
+        for _ in 0u64..edits {
+            let idx = ty_xorshift64(mut rng) % m.len()
+            m[idx] = (ty_xorshift64(mut rng) & 0xFFu64).to_u8()
+        }
+        let cut = if (iter & 7u64) == 0u64 { ty_xorshift64(mut rng) % (m.len() + 1u64) } else { m.len() }
+        if decode_dng_slice(m.view_of()[0u64..cut], flim) is .Ok((fd, fr)) {
+            let _ = prepare_dng_linear(fd, fr, false, flim)
+        }
+    }
+}

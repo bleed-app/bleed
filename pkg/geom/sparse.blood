@@ -1,0 +1,1609 @@
+/// Pure-Blood sparse symmetric `LDL^T` / square-root-free Cholesky and
+/// Jacobi-preconditioned CG solvers for ARAP pin warp, mesh deformation, and
+/// symmetric elliptic systems.
+///
+/// Design invariants:
+/// - 100% iterative (zero recursion; safe on the 1 MiB wasm32 shadow stack).
+/// - Clean-room algorithms: up-looking simplicial `LDL^T` (elimination-tree
+///   symbolic count + numeric factor), Reverse Cuthill-McKee (RCM), and
+///   Approximate Minimum Degree (AMD, Amestoy-Davis-Duff 1996 quotient graph)
+///   with dense-row deferral and a strict work budget.
+/// - Checked `u64` arithmetic, strict `SparseBudget` caps before allocation,
+///   NaN/Inf rejection on all inputs and outputs, and zero runtime traps.
+namespace geom
+
+/// Default minimum clamped positive edge weight for ARAP / cotangent Laplacians.
+pub const DEFAULT_MIN_EDGE_WEIGHT: f64 = 1.0e-6
+
+/// Default maximum clamped positive edge weight for ARAP / cotangent Laplacians.
+pub const DEFAULT_MAX_EDGE_WEIGHT: f64 = 1.0e6
+
+/// Default pivot tolerance below which a diagonal pivot is treated as singular.
+pub const DEFAULT_PIVOT_TOL: f64 = 1.0e-12
+
+priv const SP_NONE: u32 = 0xffff_ffffu32
+
+/// Error returned by sparse matrix assembly, factorization, or solve.
+@derive(Copy, Eq, Show)
+pub enum SparseError {
+    Empty
+    InvalidDim
+    IndexOutOfBounds
+    InvalidStructure
+    InvalidPermutation
+    RhsLenMismatch
+    NonFinite
+    Singular { pub index: u32 }
+    NotPositiveDefinite { pub index: u32 }
+    BudgetExceeded
+}
+
+/// How input entries are interpreted when constructing a symmetric upper `SymCsc`.
+@derive(Copy, Eq, Show)
+pub enum SymInput {
+    /// Keep only entries with `row <= col` (sum duplicates).
+    Upper
+    /// Keep only entries with `row >= col`, transposed to upper (sum duplicates).
+    Lower
+    /// Symmetrize a full matrix via `0.5 * (A + A^T)` (diagonal summed as-is).
+    FullAverage
+    /// Fold every entry `(r, c, v)` into `(min(r, c), max(r, c))` by summing.
+    Fold
+}
+
+/// Fill-reducing symmetric permutation strategy.
+@derive(Copy, Eq, Show)
+pub enum SparseOrder {
+    /// Identity ordering (`P = I`).
+    Natural
+    /// Reverse Cuthill-McKee bandwidth-reducing ordering.
+    Rcm
+    /// Approximate Minimum Degree (falls back to RCM if `max_order_work` is hit).
+    Amd
+}
+
+/// Hard memory and compute caps enforced before allocating or factoring.
+@derive(Copy, Eq, Show)
+pub struct SparseBudget {
+    pub max_n: u32 = 262_144u32
+    pub max_nnz: u64 = 4_000_000u64
+    pub max_factor_nnz: u64 = 16_000_000u64
+    pub max_flops: u64 = 500_000_000u64
+    pub max_order_work: u64 = 50_000_000u64
+}
+
+pub fn SparseBudget.default() -> SparseBudget {
+    SparseBudget {}
+}
+
+/// Options controlling sparse `LDL^T` / Cholesky factorization.
+@derive(Copy, Eq, Show)
+pub struct SparseOpts {
+    pub order: SparseOrder = .Amd
+    /// When `true`, rejects negative pivots (square-root-free Cholesky for SPD).
+    pub require_spd: bool = false
+    /// Absolute threshold below which `|d[k]|` is considered singular.
+    pub pivot_tol: f64 = DEFAULT_PIVOT_TOL
+    /// Uniform shift added to every diagonal entry before factoring (`>= 0` for SPD).
+    pub diag_shift: f64 = 0.0
+    /// When `true`, replaces singular (or non-positive if `require_spd`) pivots
+    /// with `anchor_pivot` instead of failing, anchoring nullspace DOFs (such as
+    /// 0-pin, disconnected-island, or 1-pin 2D similarity-invariant ARAP systems).
+    pub anchor_singular: bool = false
+    /// Replacement pivot value used when `anchor_singular` triggers (must be `> 0`).
+    pub anchor_pivot: f64 = 1.0
+    pub budget: SparseBudget = SparseBudget {}
+}
+
+pub fn SparseOpts.default() -> SparseOpts {
+    SparseOpts {}
+}
+
+pub fn SparseOpts.spd() -> SparseOpts {
+    SparseOpts { require_spd: true }
+}
+
+pub fn SparseOpts.anchored(anchor_pivot: f64 = 1.0) -> SparseOpts {
+    let ap = if std.f64.is_finite(anchor_pivot) && anchor_pivot > 0.0 { anchor_pivot } else { 1.0 }
+    SparseOpts { require_spd: true, anchor_singular: true, anchor_pivot: ap }
+}
+
+/// Clamps a raw Laplacian/edge weight into `[min_w, max_w]` with NaN/Inf safety.
+///
+/// Negative, zero, and NaN weights map to `min_w`; `+Inf` maps to `max_w`.
+/// If `min_w`/`max_w` are invalid, falls back to `[DEFAULT_MIN_EDGE_WEIGHT, DEFAULT_MAX_EDGE_WEIGHT]`.
+@inline
+pub fn clamp_edge_weight(
+    w: f64,
+    min_w: f64 = DEFAULT_MIN_EDGE_WEIGHT,
+    max_w: f64 = DEFAULT_MAX_EDGE_WEIGHT,
+) -> f64 {
+    let lo = if std.f64.is_finite(min_w) && min_w > 0.0 { min_w } else { DEFAULT_MIN_EDGE_WEIGHT }
+    let hi = if std.f64.is_finite(max_w) && max_w >= lo { max_w } else { lo }
+    if std.f64.is_nan(w) { return lo }
+    if w <= lo { lo } else if w >= hi { hi } else { w }
+}
+
+/// Computes the clamped half-cotangent weight `0.5 * cot(angle at c)` for the
+/// triangle edge `(a, b)` opposite vertex `c`. Safe on degenerate/obtuse triangles.
+pub fn cotan_weight(
+    a: Pt,
+    b: Pt,
+    c: Pt,
+    min_w: f64 = DEFAULT_MIN_EDGE_WEIGHT,
+    max_w: f64 = DEFAULT_MAX_EDGE_WEIGHT,
+) -> f64 {
+    let ux = a.x - c.x
+    let uy = a.y - c.y
+    let vx = b.x - c.x
+    let vy = b.y - c.y
+    let dot = ux * vx + uy * vy
+    let area2 = std.f64.abs(ux * vy - uy * vx)
+    if !std.f64.is_finite(dot) || !std.f64.is_finite(area2) || area2 <= 1.0e-30 {
+        return clamp_edge_weight(if dot > 0.0 { max_w } else { min_w }, min_w, max_w)
+    }
+    clamp_edge_weight(0.5 * (dot / area2), min_w, max_w)
+}
+
+/// A single `(row, col, val)` coordinate-format entry.
+@derive(Copy, Eq, Show)
+pub struct Triplet {
+    pub row: u32
+    pub col: u32
+    pub val: f64
+}
+
+/// Coordinate-format (COO) square sparse matrix builder.
+pub struct TripletMat {
+    pub n: u32
+    pub entries: Vec<Triplet>
+}
+
+pub fn TripletMat.new(n: u32) -> TripletMat {
+    TripletMat { n, entries: [] }
+}
+
+pub fn TripletMat.with_capacity(n: u32, cap: u64) -> TripletMat {
+    TripletMat { n, entries: std.Vec.with_capacity<Triplet>(cap) }
+}
+
+/// Appends one entry `(row, col, val)` after bounds and finiteness checks.
+pub fn TripletMat.push(mut m: TripletMat, row: u32, col: u32, val: f64) -> Result<(), SparseError> {
+    if row >= m.n || col >= m.n { return .Err(.IndexOutOfBounds) }
+    if !std.f64.is_finite(val) { return .Err(.NonFinite) }
+    m.entries.push(Triplet { row, col, val })
+    .Ok(())
+}
+
+/// Appends a symmetric pair `(i, j, val)` and `(j, i, val)` (or once if `i == j`).
+pub fn TripletMat.push_sym(mut m: TripletMat, i: u32, j: u32, val: f64) -> Result<(), SparseError> {
+    m.push(i, j, val)?
+    if i != j { m.push(j, i, val)? }
+    .Ok(())
+}
+
+/// Adds a clamped positive-weight undirected graph-Laplacian edge between `i` and `j`:
+/// `L[i,i] += w`, `L[j,j] += w`, `L[i,j] -= w`, `L[j,i] -= w`. Self-loops are ignored.
+pub fn TripletMat.add_laplacian_edge(
+    mut m: TripletMat,
+    i: u32,
+    j: u32,
+    raw_weight: f64,
+    min_w: f64 = DEFAULT_MIN_EDGE_WEIGHT,
+    max_w: f64 = DEFAULT_MAX_EDGE_WEIGHT,
+) -> Result<(), SparseError> {
+    if i >= m.n || j >= m.n { return .Err(.IndexOutOfBounds) }
+    if i == j { return .Ok(()) }
+    let w = clamp_edge_weight(raw_weight, min_w, max_w)
+    m.entries.push(Triplet { row: i, col: i, val: w })
+    m.entries.push(Triplet { row: j, col: j, val: w })
+    m.entries.push(Triplet { row: i, col: j, val: -w })
+    m.entries.push(Triplet { row: j, col: i, val: -w })
+    .Ok(())
+}
+
+/// Adds a soft-pin diagonal constraint `A[idx, idx] += weight` (requires finite `weight > 0`).
+pub fn TripletMat.add_pin(mut m: TripletMat, idx: u32, weight: f64) -> Result<(), SparseError> {
+    if idx >= m.n { return .Err(.IndexOutOfBounds) }
+    if !std.f64.is_finite(weight) { return .Err(.NonFinite) }
+    if weight <= 0.0 { return .Err(.NotPositiveDefinite { index: idx }) }
+    m.entries.push(Triplet { row: idx, col: idx, val: weight })
+    .Ok(())
+}
+
+/// Iterative union-find root lookup with path halving.
+priv fn sp_uf_find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let cur = x
+    while parent[cur.to_u64()] != cur {
+        let p = parent[cur.to_u64()]
+        let gp = parent[p.to_u64()]
+        parent[cur.to_u64()] = gp
+        cur = gp
+    }
+    cur
+}
+
+/// Ensures every connected component of `m` has at least one pinned vertex by
+/// adding `anchor_weight` to the diagonal of the lowest-indexed vertex in each
+/// unpinned component. Returns the list of newly anchored vertex indices so the
+/// caller can add `anchor_weight * rest[v]` to the corresponding RHS entries.
+pub fn TripletMat.add_component_anchors(
+    mut m: TripletMat,
+    pinned: [u32],
+    anchor_weight: f64,
+) -> Result<Vec<u32>, SparseError> {
+    if m.n == 0u32 { return .Ok([]) }
+    if !std.f64.is_finite(anchor_weight) || anchor_weight <= 0.0 {
+        return .Err(.NonFinite)
+    }
+    let nu = m.n.to_u64()
+    let parent = std.Vec.with_capacity<u32>(nu)
+    for i in 0u32..m.n { parent.push(i) }
+    for k in 0u64..m.entries.len() {
+        let e = m.entries[k]
+        if e.row >= m.n || e.col >= m.n { return .Err(.IndexOutOfBounds) }
+        if e.row != e.col && e.val != 0.0 {
+            let ra = sp_uf_find(mut parent, e.row)
+            let rb = sp_uf_find(mut parent, e.col)
+            if ra != rb {
+                if ra < rb { parent[rb.to_u64()] = ra } else { parent[ra.to_u64()] = rb }
+            }
+        }
+    }
+    let has_pin = std.Vec.filled<bool>(nu, false)
+    for k in 0u64..pinned.len {
+        let p = pinned[k]
+        if p >= m.n { return .Err(.IndexOutOfBounds) }
+        let r = sp_uf_find(mut parent, p)
+        has_pin[r.to_u64()] = true
+    }
+    let anchored: Vec<u32> = []
+    for i in 0u32..m.n {
+        let r = sp_uf_find(mut parent, i)
+        if !has_pin[r.to_u64()] {
+            has_pin[r.to_u64()] = true
+            m.entries.push(Triplet { row: i, col: i, val: anchor_weight })
+            anchored.push(i)
+        }
+    }
+    .Ok(move anchored)
+}
+
+/// Builds a clamped-weight graph Laplacian with soft pins and automatic
+/// per-component single-pin anchoring for any unpinned component (or 0-pin mesh).
+/// Returns `(matrix, extra_anchored_vertices)`.
+pub fn build_anchored_laplacian(
+    n: u32,
+    edges: [(u32, u32, f64)],
+    pins: [u32],
+    pin_weight: f64,
+    anchor_weight: f64,
+    min_w: f64 = DEFAULT_MIN_EDGE_WEIGHT,
+    max_w: f64 = DEFAULT_MAX_EDGE_WEIGHT,
+) -> Result<(TripletMat, Vec<u32>), SparseError> {
+    if n == 0u32 { return .Err(.Empty) }
+    if n == SP_NONE { return .Err(.InvalidDim) }
+    let cap = std.u64.checked_mul(edges.len, 4u64) catch { _ => return .Err(.BudgetExceeded) }
+    let cap2 = std.u64.checked_add(cap, pins.len) catch { _ => return .Err(.BudgetExceeded) }
+    let m = TripletMat.with_capacity(n, cap2)
+    for k in 0u64..edges.len {
+        let (i, j, w) = edges[k]
+        m.add_laplacian_edge(i, j, w, min_w, max_w)?
+    }
+    for k in 0u64..pins.len {
+        m.add_pin(pins[k], pin_weight)?
+    }
+    let extra = m.add_component_anchors(pins, anchor_weight)?
+    .Ok((move m, move extra))
+}
+
+/// Canonical symmetric sparse matrix stored in upper-triangular CSC format.
+///
+/// Invariants:
+/// - `col_ptr.len() == n + 1`, `col_ptr[0] == 0`, monotonically non-decreasing.
+/// - For each column `j`, `row_idx[col_ptr[j]..col_ptr[j+1]]` is strictly
+///   ascending and every `row <= j`.
+/// - Every `vals[p]` is finite.
+pub struct SymCsc {
+    pub n: u32
+    pub col_ptr: Vec<u64>
+    pub row_idx: Vec<u32>
+    pub vals: Vec<f64>
+}
+
+pub fn SymCsc.nnz(a: SymCsc) -> u64 {
+    a.vals.len()
+}
+
+/// Two-pass `O(n + m)` counting sort (by row, then by col) + duplicate merge
+/// into canonical upper-triangular `SymCsc`. Zero recursion.
+priv fn sp_pack_upper(
+    n: u32,
+    raw_r: Vec<u32>,
+    raw_c: Vec<u32>,
+    raw_v: Vec<f64>,
+    budget: SparseBudget,
+) -> Result<SymCsc, SparseError> {
+    if n == 0u32 { return .Err(.Empty) }
+    if n == SP_NONE || n > budget.max_n { return .Err(.BudgetExceeded) }
+    let m = raw_r.len()
+    if m > budget.max_nnz { return .Err(.BudgetExceeded) }
+    let nu = n.to_u64()
+
+    // Pass 1: bucket by row so entries are ordered by ascending row.
+    let rcnt = std.Vec.filled<u64>(nu + 1u64, 0u64)
+    for k in 0u64..m {
+        let r = raw_r[k].to_u64()
+        rcnt[r + 1u64] += 1u64
+    }
+    for i in 0u64..nu { rcnt[i + 1u64] += rcnt[i] }
+    let sr = std.Vec.filled<u32>(m, 0u32)
+    let sc = std.Vec.filled<u32>(m, 0u32)
+    let sv = std.Vec.filled<f64>(m, 0.0)
+    let rpos = rcnt.clone()
+    for k in 0u64..m {
+        let r = raw_r[k]
+        let dst = rpos[r.to_u64()]
+        rpos[r.to_u64()] = dst + 1u64
+        sr[dst] = r
+        sc[dst] = raw_c[k]
+        sv[dst] = raw_v[k]
+    }
+
+    // Pass 2: stable bucket by col -> within each column, rows are non-decreasing.
+    let ccnt = std.Vec.filled<u64>(nu + 1u64, 0u64)
+    for k in 0u64..m {
+        let c = sc[k].to_u64()
+        ccnt[c + 1u64] += 1u64
+    }
+    for j in 0u64..nu { ccnt[j + 1u64] += ccnt[j] }
+    let tr = std.Vec.filled<u32>(m, 0u32)
+    let tv = std.Vec.filled<f64>(m, 0.0)
+    let cpos = ccnt.clone()
+    for k in 0u64..m {
+        let c = sc[k].to_u64()
+        let dst = cpos[c]
+        cpos[c] = dst + 1u64
+        tr[dst] = sr[k]
+        tv[dst] = sv[k]
+    }
+
+    // Pass 3: merge duplicate `(row, col)` entries per column.
+    let col_ptr = std.Vec.with_capacity<u64>(nu + 1u64)
+    let row_idx = std.Vec.with_capacity<u32>(m)
+    let vals = std.Vec.with_capacity<f64>(m)
+    col_ptr.push(0u64)
+    for j in 0u64..nu {
+        let p0 = ccnt[j]
+        let p1 = ccnt[j + 1u64]
+        let p = p0
+        while p < p1 {
+            let r = tr[p]
+            let acc = tv[p]
+            p += 1u64
+            while p < p1 && tr[p] == r {
+                acc = acc + tv[p]
+                p += 1u64
+            }
+            if !std.f64.is_finite(acc) { return .Err(.NonFinite) }
+            if acc != 0.0 || r.to_u64() == j {
+                row_idx.push(r)
+                vals.push(acc)
+            }
+        }
+        col_ptr.push(row_idx.len())
+    }
+    .Ok(SymCsc { n, col_ptr: move col_ptr, row_idx: move row_idx, vals: move vals })
+}
+
+@inline
+priv fn sp_emit_mode(
+    r: u32,
+    c: u32,
+    v: f64,
+    mode: SymInput,
+    mut out_r: Vec<u32>,
+    mut out_c: Vec<u32>,
+    mut out_v: Vec<f64>,
+) {
+    match mode {
+        .Upper => {
+            if r <= c { out_r.push(r); out_c.push(c); out_v.push(v) }
+        }
+        .Lower => {
+            if r >= c { out_r.push(c); out_c.push(r); out_v.push(v) }
+        }
+        .FullAverage => {
+            if r == c {
+                out_r.push(r); out_c.push(c); out_v.push(v)
+            } else if r < c {
+                out_r.push(r); out_c.push(c); out_v.push(0.5 * v)
+            } else {
+                out_r.push(c); out_c.push(r); out_v.push(0.5 * v)
+            }
+        }
+        .Fold => {
+            if r <= c {
+                out_r.push(r); out_c.push(c); out_v.push(v)
+            } else {
+                out_r.push(c); out_c.push(r); out_v.push(v)
+            }
+        }
+    }
+}
+
+/// Builds a canonical upper-triangular `SymCsc` from coordinate triplets.
+pub fn SymCsc.from_triplets(
+    m: TripletMat,
+    mode: SymInput = .FullAverage,
+    budget: SparseBudget = SparseBudget.default(),
+) -> Result<SymCsc, SparseError> {
+    if m.n == 0u32 { return .Err(.Empty) }
+    if m.n == SP_NONE || m.n > budget.max_n { return .Err(.BudgetExceeded) }
+    let cnt = m.entries.len()
+    if cnt > budget.max_nnz { return .Err(.BudgetExceeded) }
+    let rr = std.Vec.with_capacity<u32>(cnt)
+    let rc = std.Vec.with_capacity<u32>(cnt)
+    let rv = std.Vec.with_capacity<f64>(cnt)
+    for k in 0u64..cnt {
+        let e = m.entries[k]
+        if e.row >= m.n || e.col >= m.n { return .Err(.IndexOutOfBounds) }
+        if !std.f64.is_finite(e.val) { return .Err(.NonFinite) }
+        sp_emit_mode(e.row, e.col, e.val, mode, mut rr, mut rc, mut rv)
+    }
+    sp_pack_upper(m.n, rr, rc, rv, budget)
+}
+
+/// Builds a canonical upper-triangular `SymCsc` from validated CSC arrays.
+pub fn SymCsc.from_csc(
+    n: u32,
+    col_ptr: [u64],
+    row_idx: [u32],
+    vals: [f64],
+    mode: SymInput = .Upper,
+    budget: SparseBudget = SparseBudget.default(),
+) -> Result<SymCsc, SparseError> {
+    if n == 0u32 { return .Err(.Empty) }
+    if n == SP_NONE || n > budget.max_n { return .Err(.BudgetExceeded) }
+    let nu = n.to_u64()
+    if col_ptr.len != nu + 1u64 || row_idx.len != vals.len { return .Err(.InvalidStructure) }
+    if col_ptr[0u64] != 0u64 || col_ptr[nu] != row_idx.len { return .Err(.InvalidStructure) }
+    if row_idx.len > budget.max_nnz { return .Err(.BudgetExceeded) }
+    let rr = std.Vec.with_capacity<u32>(row_idx.len)
+    let rc = std.Vec.with_capacity<u32>(row_idx.len)
+    let rv = std.Vec.with_capacity<f64>(row_idx.len)
+    for j in 0u64..nu {
+        let p0 = col_ptr[j]
+        let p1 = col_ptr[j + 1u64]
+        if p1 < p0 || p1 > row_idx.len { return .Err(.InvalidStructure) }
+        let c = j.to_u32()
+        for p in p0..p1 {
+            let r = row_idx[p]
+            if r >= n { return .Err(.IndexOutOfBounds) }
+            let v = vals[p]
+            if !std.f64.is_finite(v) { return .Err(.NonFinite) }
+            sp_emit_mode(r, c, v, mode, mut rr, mut rc, mut rv)
+        }
+    }
+    sp_pack_upper(n, rr, rc, rv, budget)
+}
+
+/// Builds a canonical upper-triangular `SymCsc` from validated CSR arrays.
+pub fn SymCsc.from_csr(
+    n: u32,
+    row_ptr: [u64],
+    col_idx: [u32],
+    vals: [f64],
+    mode: SymInput = .FullAverage,
+    budget: SparseBudget = SparseBudget.default(),
+) -> Result<SymCsc, SparseError> {
+    if n == 0u32 { return .Err(.Empty) }
+    if n == SP_NONE || n > budget.max_n { return .Err(.BudgetExceeded) }
+    let nu = n.to_u64()
+    if row_ptr.len != nu + 1u64 || col_idx.len != vals.len { return .Err(.InvalidStructure) }
+    if row_ptr[0u64] != 0u64 || row_ptr[nu] != col_idx.len { return .Err(.InvalidStructure) }
+    if col_idx.len > budget.max_nnz { return .Err(.BudgetExceeded) }
+    let rr = std.Vec.with_capacity<u32>(col_idx.len)
+    let rc = std.Vec.with_capacity<u32>(col_idx.len)
+    let rv = std.Vec.with_capacity<f64>(col_idx.len)
+    for i in 0u64..nu {
+        let p0 = row_ptr[i]
+        let p1 = row_ptr[i + 1u64]
+        if p1 < p0 || p1 > col_idx.len { return .Err(.InvalidStructure) }
+        let r = i.to_u32()
+        for p in p0..p1 {
+            let c = col_idx[p]
+            if c >= n { return .Err(.IndexOutOfBounds) }
+            let v = vals[p]
+            if !std.f64.is_finite(v) { return .Err(.NonFinite) }
+            sp_emit_mode(r, c, v, mode, mut rr, mut rc, mut rv)
+        }
+    }
+    sp_pack_upper(n, rr, rc, rv, budget)
+}
+
+/// Validates a `SymCsc` header and entries (defensive for caller-constructed structs).
+priv fn sp_validate_csc(a: SymCsc, budget: SparseBudget) -> Result<(), SparseError> {
+    if a.n == 0u32 { return .Err(.Empty) }
+    if a.n == SP_NONE || a.n > budget.max_n { return .Err(.BudgetExceeded) }
+    let nu = a.n.to_u64()
+    if a.col_ptr.len() != nu + 1u64 || a.row_idx.len() != a.vals.len() {
+        return .Err(.InvalidStructure)
+    }
+    let nnz = a.vals.len()
+    if nnz > budget.max_nnz { return .Err(.BudgetExceeded) }
+    if a.col_ptr[0u64] != 0u64 || a.col_ptr[nu] != nnz { return .Err(.InvalidStructure) }
+    for j in 0u64..nu {
+        let p0 = a.col_ptr[j]
+        let p1 = a.col_ptr[j + 1u64]
+        if p1 < p0 || p1 > nnz { return .Err(.InvalidStructure) }
+        let prev = SP_NONE
+        for p in p0..p1 {
+            let r = a.row_idx[p]
+            if r.to_u64() > j { return .Err(.InvalidStructure) }
+            if prev != SP_NONE && r <= prev { return .Err(.InvalidStructure) }
+            if !std.f64.is_finite(a.vals[p]) { return .Err(.NonFinite) }
+            prev = r
+        }
+    }
+    .Ok(())
+}
+
+/// Computes `y = A * x` for a symmetric matrix stored in upper-triangular `SymCsc`.
+pub fn SymCsc.mul_vec(a: SymCsc, x: [f64]) -> Result<Vec<f64>, SparseError> {
+    let nu = a.n.to_u64()
+    if nu == 0u64 { return .Err(.Empty) }
+    if x.len != nu { return .Err(.RhsLenMismatch) }
+    if a.col_ptr.len() != nu + 1u64 || a.row_idx.len() != a.vals.len() {
+        return .Err(.InvalidStructure)
+    }
+    for i in 0u64..nu {
+        if !std.f64.is_finite(x[i]) { return .Err(.NonFinite) }
+    }
+    let y = std.Vec.filled<f64>(nu, 0.0)
+    for j in 0u64..nu {
+        let p0 = a.col_ptr[j]
+        let p1 = a.col_ptr[j + 1u64]
+        if p1 < p0 || p1 > a.vals.len() { return .Err(.InvalidStructure) }
+        let xj = x[j]
+        let yj = y[j]
+        for p in p0..p1 {
+            let i = a.row_idx[p].to_u64()
+            if i > j { return .Err(.InvalidStructure) }
+            let v = a.vals[p]
+            if i == j {
+                yj = yj + v * xj
+            } else {
+                y[i] = y[i] + v * xj
+                yj = yj + v * x[i]
+            }
+        }
+        y[j] = yj
+    }
+    for i in 0u64..nu {
+        if !std.f64.is_finite(y[i]) { return .Err(.NonFinite) }
+    }
+    .Ok(move y)
+}
+
+priv fn sp_invert_perm(n: u32, perm: [u32]) -> Result<Vec<u32>, SparseError> {
+    let nu = n.to_u64()
+    if perm.len != nu { return .Err(.InvalidPermutation) }
+    let inv = std.Vec.filled<u32>(nu, SP_NONE)
+    for k in 0u64..nu {
+        let old = perm[k]
+        if old >= n { return .Err(.InvalidPermutation) }
+        if inv[old.to_u64()] != SP_NONE { return .Err(.InvalidPermutation) }
+        inv[old.to_u64()] = k.to_u32()
+    }
+    .Ok(move inv)
+}
+
+/// Computes `P A P^T` where `perm[new_idx] = old_idx`.
+pub fn SymCsc.permute(
+    a: SymCsc,
+    perm: [u32],
+    budget: SparseBudget = SparseBudget.default(),
+) -> Result<SymCsc, SparseError> {
+    sp_validate_csc(a, budget)?
+    let inv = sp_invert_perm(a.n, perm)?
+    let nnz = a.vals.len()
+    let rr = std.Vec.with_capacity<u32>(nnz)
+    let rc = std.Vec.with_capacity<u32>(nnz)
+    let rv = std.Vec.with_capacity<f64>(nnz)
+    let nu = a.n.to_u64()
+    for j in 0u64..nu {
+        let nj = inv[j]
+        let p0 = a.col_ptr[j]
+        let p1 = a.col_ptr[j + 1u64]
+        for p in p0..p1 {
+            let ni = inv[a.row_idx[p].to_u64()]
+            let v = a.vals[p]
+            if ni <= nj {
+                rr.push(ni); rc.push(nj); rv.push(v)
+            } else {
+                rr.push(nj); rc.push(ni); rv.push(v)
+            }
+        }
+    }
+    sp_pack_upper(a.n, rr, rc, rv, budget)
+}
+
+/// Builds symmetric adjacency lists (excluding diagonal) as flat CSR `(ptr, idx)`.
+priv fn sp_build_adj(a: SymCsc) -> (Vec<u64>, Vec<u32>) {
+    let nu = a.n.to_u64()
+    let ptr = std.Vec.filled<u64>(nu + 1u64, 0u64)
+    for j in 0u64..nu {
+        for p in a.col_ptr[j]..a.col_ptr[j + 1u64] {
+            let i = a.row_idx[p].to_u64()
+            if i < j {
+                ptr[i + 1u64] += 1u64
+                ptr[j + 1u64] += 1u64
+            }
+        }
+    }
+    for i in 0u64..nu { ptr[i + 1u64] += ptr[i] }
+    let idx = std.Vec.filled<u32>(ptr[nu], 0u32)
+    let pos = ptr.clone()
+    for j in 0u64..nu {
+        for p in a.col_ptr[j]..a.col_ptr[j + 1u64] {
+            let i = a.row_idx[p].to_u64()
+            if i < j {
+                let pi = pos[i]; pos[i] = pi + 1u64; idx[pi] = j.to_u32()
+                let pj = pos[j]; pos[j] = pj + 1u64; idx[pj] = i.to_u32()
+            }
+        }
+    }
+    (move ptr, move idx)
+}
+
+/// Iterative shell sort of `nbrs` by ascending `(deg[v], v)`.
+priv fn sp_sort_by_deg(mut nbrs: Vec<u32>, deg: Vec<u32>) {
+    let m = nbrs.len()
+    if m <= 1u64 { return }
+    let gap = m / 2u64
+    while gap > 0u64 {
+        for i in gap..m {
+            let key = nbrs[i]
+            let kd = deg[key.to_u64()]
+            let j = i
+            while j >= gap {
+                let cur = nbrs[j - gap]
+                let cd = deg[cur.to_u64()]
+                if cd > kd || (cd == kd && cur > key) {
+                    nbrs[j] = cur
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            nbrs[j] = key
+        }
+        gap = gap / 2u64
+    }
+}
+
+/// Computes a deterministic Reverse Cuthill-McKee permutation `perm[new] = old`.
+pub fn order_rcm(a: SymCsc) -> Vec<u32> {
+    let nu = a.n.to_u64()
+    if nu <= 2u64 || sp_validate_csc(a, SparseBudget.default()) is .Err(_) {
+        let out = std.Vec.with_capacity<u32>(nu)
+        for i in 0u32..a.n { out.push(i) }
+        return out
+    }
+    let (ptr, idx) = sp_build_adj(a)
+    let deg = std.Vec.with_capacity<u32>(nu)
+    for i in 0u64..nu { deg.push((ptr[i + 1u64] - ptr[i]).to_u32()) }
+    // Order seed candidates by ascending degree via counting sort.
+    let dcnt = std.Vec.filled<u64>(nu + 1u64, 0u64)
+    for i in 0u64..nu { dcnt[deg[i].to_u64() + 1u64] += 1u64 }
+    for d in 0u64..nu { dcnt[d + 1u64] += dcnt[d] }
+    let seeds = std.Vec.filled<u32>(nu, 0u32)
+    for i in 0u64..nu {
+        let d = deg[i].to_u64()
+        let dst = dcnt[d]
+        dcnt[d] = dst + 1u64
+        seeds[dst] = i.to_u32()
+    }
+    let visited = std.Vec.filled<bool>(nu, false)
+    let perm = std.Vec.with_capacity<u32>(nu)
+    let nbrs: Vec<u32> = []
+    for s in 0u64..nu {
+        let start = seeds[s]
+        if visited[start.to_u64()] { continue }
+        let comp_start = perm.len()
+        visited[start.to_u64()] = true
+        perm.push(start)
+        let qh = comp_start
+        while qh < perm.len() {
+            let u = perm[qh].to_u64()
+            qh += 1u64
+            nbrs.clear()
+            for p in ptr[u]..ptr[u + 1u64] {
+                let v = idx[p]
+                if !visited[v.to_u64()] {
+                    visited[v.to_u64()] = true
+                    nbrs.push(v)
+                }
+            }
+            sp_sort_by_deg(mut nbrs, deg)
+            for k in 0u64..nbrs.len() { perm.push(nbrs[k]) }
+        }
+        // Reverse this connected component in place.
+        let lo = comp_start
+        let hi = perm.len() - 1u64
+        while lo < hi {
+            let tmp = perm[lo]
+            perm[lo] = perm[hi]
+            perm[hi] = tmp
+            lo += 1u64
+            hi -= 1u64
+        }
+    }
+    perm
+}
+
+@inline
+priv fn sp_bucket_insert(
+    v: u32,
+    d: u32,
+    mut head: Vec<u32>,
+    mut prev: Vec<u32>,
+    mut next: Vec<u32>,
+) {
+    let du = d.to_u64()
+    let vu = v.to_u64()
+    let h = head[du]
+    prev[vu] = SP_NONE
+    next[vu] = h
+    if h != SP_NONE { prev[h.to_u64()] = v }
+    head[du] = v
+}
+
+@inline
+priv fn sp_bucket_remove(
+    v: u32,
+    d: u32,
+    mut head: Vec<u32>,
+    mut prev: Vec<u32>,
+    mut next: Vec<u32>,
+) {
+    let du = d.to_u64()
+    let vu = v.to_u64()
+    let p = prev[vu]
+    let nx = next[vu]
+    if p != SP_NONE { next[p.to_u64()] = nx } else if head[du] == v { head[du] = nx }
+    if nx != SP_NONE { prev[nx.to_u64()] = p }
+    prev[vu] = SP_NONE
+    next[vu] = SP_NONE
+}
+
+/// Computes a deterministic Approximate Minimum Degree permutation `perm[new] = old`
+/// using a quotient graph with element absorption and dense-row deferral.
+/// Falls back to `order_rcm` if the work counter exceeds `max_work`.
+pub fn order_amd(a: SymCsc, max_work: u64 = 50_000_000u64) -> Vec<u32> {
+    let nu = a.n.to_u64()
+    if nu <= 2u64 || sp_validate_csc(a, SparseBudget.default()) is .Err(_) {
+        let out = std.Vec.with_capacity<u32>(nu)
+        for i in 0u32..a.n { out.push(i) }
+        return out
+    }
+    let (ptr, idx) = sp_build_adj(a)
+    let sqrt_n = std.f64.ceil(std.f64.sqrt(nu.to_f64())).to_u64()
+    let dense_raw = std.u64.saturating_mul(10u64, sqrt_n)
+    let dense_lim = if dense_raw < 16u64 { 16u64 } else { dense_raw }
+
+    let alive = std.Vec.filled<bool>(nu, true)
+    let dense: Vec<u32> = []
+    let active_count: u64 = 0u64
+    for i in 0u64..nu {
+        let d = ptr[i + 1u64] - ptr[i]
+        if d > dense_lim || (nu > 16u64 && d + 1u64 >= nu) {
+            alive[i] = false
+            dense.push(i.to_u32())
+        } else {
+            active_count += 1u64
+        }
+    }
+
+    let var_adj = std.Vec.with_capacity<Vec<u32>>(nu)
+    let elem_adj = std.Vec.with_capacity<Vec<u32>>(nu)
+    let deg = std.Vec.filled<u32>(nu, 0u32)
+    let head = std.Vec.filled<u32>(nu, SP_NONE)
+    let prev = std.Vec.filled<u32>(nu, SP_NONE)
+    let next = std.Vec.filled<u32>(nu, SP_NONE)
+    let work: u64 = 0u64
+
+    for i in 0u64..nu {
+        let va: Vec<u32> = []
+        if alive[i] {
+            for p in ptr[i]..ptr[i + 1u64] {
+                let v = idx[p]
+                if alive[v.to_u64()] { va.push(v) }
+                work += 1u64
+            }
+            let d = va.len().to_u32()
+            deg[i] = d
+        }
+        var_adj.push(move va)
+        elem_adj.push([])
+    }
+    if work > max_work { return order_rcm(a) }
+
+    // Insert in reverse index order so lowest index pops first on ties.
+    let min_deg: u64 = nu
+    let ri = nu
+    while ri > 0u64 {
+        ri -= 1u64
+        if alive[ri] {
+            let d = deg[ri]
+            sp_bucket_insert(ri.to_u32(), d, mut head, mut prev, mut next)
+            if d.to_u64() < min_deg { min_deg = d.to_u64() }
+        }
+    }
+
+    let elems: Vec<Vec<u32>> = []
+    let elem_alive: Vec<bool> = []
+    let elem_ext: Vec<u32> = []
+    let elem_seen: Vec<u32> = []
+    let mark = std.Vec.filled<u32>(nu, 0u32)
+    let vstamp: u32 = 0u32
+    let estamp: u32 = 0u32
+
+    let perm = std.Vec.with_capacity<u32>(nu)
+    let rem = active_count
+    while rem > 0u64 {
+        while min_deg < nu && head[min_deg] == SP_NONE {
+            min_deg += 1u64
+        }
+        if min_deg >= nu { return order_rcm(a) }
+        let p = head[min_deg]
+        let pu = p.to_u64()
+        sp_bucket_remove(p, deg[pu], mut head, mut prev, mut next)
+        alive[pu] = false
+        rem -= 1u64
+        perm.push(p)
+
+        if vstamp >= 0xffff_fff0u32 {
+            for k in 0u64..nu { mark[k] = 0u32 }
+            vstamp = 0u32
+        }
+        vstamp += 1u32
+        mark[pu] = vstamp
+
+        // Assemble new element L_p and absorb every element containing p.
+        let lp: Vec<u32> = []
+        let vp_len = var_adj[pu].len()
+        for k in 0u64..vp_len {
+            let u = var_adj[pu][k]
+            let uu = u.to_u64()
+            if alive[uu] && mark[uu] != vstamp {
+                mark[uu] = vstamp
+                lp.push(u)
+            }
+            work += 1u64
+        }
+        let ep_len = elem_adj[pu].len()
+        for k in 0u64..ep_len {
+            let e = elem_adj[pu][k].to_u64()
+            if elem_alive[e] {
+                let elen = elems[e].len()
+                for m in 0u64..elen {
+                    let u = elems[e][m]
+                    let uu = u.to_u64()
+                    if alive[uu] && mark[uu] != vstamp {
+                        mark[uu] = vstamp
+                        lp.push(u)
+                    }
+                    work += 1u64
+                }
+                elem_alive[e] = false
+                elems[e] = []
+            }
+            work += 1u64
+        }
+        var_adj[pu] = []
+        elem_adj[pu] = []
+        if work > max_work { return order_rcm(a) }
+
+        let lp_len = lp.len()
+        if lp_len == 0u64 { continue }
+
+        // Remove affected vertices from degree buckets and compute |L_e \ L_p|.
+        if estamp >= 0xffff_fff0u32 {
+            for k in 0u64..elem_seen.len() { elem_seen[k] = 0u32 }
+            estamp = 0u32
+        }
+        estamp += 1u32
+        for k in 0u64..lp_len {
+            let u = lp[k]
+            let uu = u.to_u64()
+            sp_bucket_remove(u, deg[uu], mut head, mut prev, mut next)
+            let eu_len = elem_adj[uu].len()
+            for m in 0u64..eu_len {
+                let e = elem_adj[uu][m].to_u64()
+                if elem_alive[e] {
+                    if elem_seen[e] != estamp {
+                        elem_seen[e] = estamp
+                        elem_ext[e] = elems[e].len().to_u32()
+                    }
+                    if elem_ext[e] > 0u32 { elem_ext[e] -= 1u32 }
+                }
+                work += 1u64
+            }
+        }
+        if work > max_work { return order_rcm(a) }
+
+        let keep_elem = lp_len > 1u64
+        let new_e = elems.len().to_u32()
+        if keep_elem {
+            elems.push(lp.clone())
+            elem_alive.push(true)
+            elem_ext.push(0u32)
+            elem_seen.push(0u32)
+        }
+
+        let lp_ext = lp_len - 1u64
+        let max_possible = if rem > 0u64 { rem - 1u64 } else { 0u64 }
+        for k in 0u64..lp_len {
+            let u = lp[k]
+            let uu = u.to_u64()
+            // Compact var_adj[u], dropping dead vertices and vertices absorbed into L_p.
+            let old_va = std.Vec.replace(mut var_adj, uu, []) ?? []
+            let new_va: Vec<u32> = []
+            for m in 0u64..old_va.len() {
+                let w = old_va[m]
+                let wu = w.to_u64()
+                if alive[wu] && mark[wu] != vstamp {
+                    new_va.push(w)
+                }
+                work += 1u64
+            }
+            let a_ext = new_va.len()
+            var_adj[uu] = move new_va
+
+            // Compact elem_adj[u], summing |L_e \ L_p|.
+            let old_ea = std.Vec.replace(mut elem_adj, uu, []) ?? []
+            let new_ea: Vec<u32> = []
+            let e_sum: u64 = 0u64
+            for m in 0u64..old_ea.len() {
+                let e = old_ea[m]
+                let eu = e.to_u64()
+                if elem_alive[eu] {
+                    new_ea.push(e)
+                    e_sum = std.u64.saturating_add(e_sum, elem_ext[eu].to_u64())
+                }
+                work += 1u64
+            }
+            if keep_elem { new_ea.push(new_e) }
+            elem_adj[uu] = move new_ea
+
+            let bound1 = std.u64.saturating_add(lp_ext, std.u64.saturating_add(a_ext, e_sum))
+            let bound2 = std.u64.saturating_add(deg[uu].to_u64(), lp_ext)
+            let d_new = if bound1 < bound2 { bound1 } else { bound2 }
+            if d_new > max_possible { d_new = max_possible }
+            let d32 = d_new.to_u32()
+            deg[uu] = d32
+            sp_bucket_insert(u, d32, mut head, mut prev, mut next)
+            if d_new < min_deg { min_deg = d_new }
+        }
+        if work > max_work { return order_rcm(a) }
+    }
+
+    for k in 0u64..dense.len() { perm.push(dense[k]) }
+    perm
+}
+
+/// Prefactored sparse symmetric `P A P^T = L D L^T` decomposition.
+///
+/// `L` is unit lower-triangular with only strictly lower entries stored in CSC
+/// `(lp, li, lx)`. When `is_spd` is `true`, every `d[k] > 0`, so this is also
+/// the square-root-free Cholesky factor (`L_chol = L * diag(sqrt(D))`).
+pub struct LdlFactor {
+    pub n: u32
+    pub perm: Vec<u32>
+    pub inv_perm: Vec<u32>
+    pub parent: Vec<u32>
+    pub lp: Vec<u64>
+    pub li: Vec<u32>
+    pub lx: Vec<f64>
+    pub d: Vec<f64>
+    pub anchored_pivots: u32
+    pub is_spd: bool
+}
+
+/// Returns the number of strictly lower-triangular nonzeros in `L`.
+pub fn LdlFactor.factor_nnz(f: LdlFactor) -> u64 {
+    f.lx.len()
+}
+
+/// Iterative elimination-tree and column-count symbolic analysis.
+priv fn sp_ldl_symbolic(a: SymCsc, max_factor_nnz: u64) -> Result<(Vec<u32>, Vec<u64>), SparseError> {
+    let nu = a.n.to_u64()
+    let parent = std.Vec.filled<u32>(nu, SP_NONE)
+    let flag = std.Vec.filled<u32>(nu, SP_NONE)
+    let lnz = std.Vec.filled<u64>(nu, 0u64)
+    let total: u64 = 0u64
+    for k in 0u64..nu {
+        let k32 = k.to_u32()
+        parent[k] = SP_NONE
+        flag[k] = k32
+        lnz[k] = 0u64
+        for p in a.col_ptr[k]..a.col_ptr[k + 1u64] {
+            let cur = a.row_idx[p]
+            if cur >= k32 { continue }
+            while flag[cur.to_u64()] != k32 {
+                let cu = cur.to_u64()
+                if parent[cu] == SP_NONE { parent[cu] = k32 }
+                if total >= max_factor_nnz { return .Err(.BudgetExceeded) }
+                lnz[cu] += 1u64
+                total += 1u64
+                flag[cu] = k32
+                cur = parent[cu]
+            }
+        }
+    }
+    let lp = std.Vec.with_capacity<u64>(nu + 1u64)
+    lp.push(0u64)
+    let acc: u64 = 0u64
+    for k in 0u64..nu {
+        acc = std.u64.checked_add(acc, lnz[k]) catch { _ => return .Err(.BudgetExceeded) }
+        lp.push(acc)
+    }
+    .Ok((move parent, move lp))
+}
+
+/// Iterative up-looking numeric `LDL^T` factorization of permuted upper `SymCsc`.
+priv fn sp_ldl_numeric(
+    a: SymCsc,
+    parent: Vec<u32>,
+    lp: Vec<u64>,
+    opts: SparseOpts,
+) -> Result<(Vec<u32>, Vec<f64>, Vec<f64>, u32, bool), SparseError> {
+    let nu = a.n.to_u64()
+    let total_lnz = lp[nu]
+    if total_lnz > opts.budget.max_factor_nnz { return .Err(.BudgetExceeded) }
+    if !std.f64.is_finite(opts.pivot_tol) || opts.pivot_tol < 0.0 { return .Err(.NonFinite) }
+    if !std.f64.is_finite(opts.diag_shift) { return .Err(.NonFinite) }
+    if opts.anchor_singular && (!std.f64.is_finite(opts.anchor_pivot) || opts.anchor_pivot <= 0.0) {
+        return .Err(.NonFinite)
+    }
+
+    let li = std.Vec.filled<u32>(total_lnz, 0u32)
+    let lx = std.Vec.filled<f64>(total_lnz, 0.0)
+    let d = std.Vec.filled<f64>(nu, 0.0)
+    let y = std.Vec.filled<f64>(nu, 0.0)
+    let pattern = std.Vec.filled<u32>(nu, 0u32)
+    let flag = std.Vec.filled<u32>(nu, SP_NONE)
+    let lnz = std.Vec.filled<u64>(nu, 0u64)
+
+    let flops: u64 = 0u64
+    let anchored: u32 = 0u32
+    let all_pos = true
+
+    for k in 0u64..nu {
+        let k32 = k.to_u32()
+        y[k] = 0.0
+        let top = nu
+        flag[k] = k32
+        lnz[k] = 0u64
+        for p in a.col_ptr[k]..a.col_ptr[k + 1u64] {
+            let i = a.row_idx[p]
+            let iu = i.to_u64()
+            let v = a.vals[p]
+            if i == k32 {
+                y[k] = y[k] + v
+            } else if i < k32 {
+                y[iu] = y[iu] + v
+                let cur = i
+                let len: u64 = 0u64
+                while flag[cur.to_u64()] != k32 {
+                    let cu = cur.to_u64()
+                    let par = parent[cu]
+                    if par == SP_NONE || par > k32 || len >= top { return .Err(.InvalidStructure) }
+                    pattern[len] = cur
+                    len += 1u64
+                    flag[cu] = k32
+                    cur = par
+                }
+                while len > 0u64 {
+                    len -= 1u64
+                    top -= 1u64
+                    pattern[top] = pattern[len]
+                }
+            }
+        }
+
+        let dk = y[k] + opts.diag_shift
+        y[k] = 0.0
+        for idx in top..nu {
+            let iu = pattern[idx].to_u64()
+            let yi = y[iu]
+            y[iu] = 0.0
+            let p0 = lp[iu]
+            let p2 = p0 + lnz[iu]
+            if p2 >= lp[iu + 1u64] { return .Err(.InvalidStructure) }
+            let span = p2 - p0
+            flops = std.u64.checked_add(flops, span) catch { _ => return .Err(.BudgetExceeded) }
+            if flops > opts.budget.max_flops { return .Err(.BudgetExceeded) }
+            let l_ki = yi / d[iu]
+            if !std.f64.is_finite(l_ki) { return .Err(.NonFinite) }
+            let p = p0
+            while p < p2 {
+                let r = li[p].to_u64()
+                y[r] = y[r] - lx[p] * yi
+                p += 1u64
+            }
+            dk = dk - l_ki * yi
+            li[p2] = k32
+            lx[p2] = l_ki
+            lnz[iu] += 1u64
+        }
+
+        if !std.f64.is_finite(dk) { return .Err(.NonFinite) }
+        if opts.require_spd {
+            if dk <= opts.pivot_tol {
+                if opts.anchor_singular {
+                    dk = opts.anchor_pivot
+                    anchored += 1u32
+                } else if dk < -opts.pivot_tol {
+                    return .Err(.NotPositiveDefinite { index: k32 })
+                } else {
+                    return .Err(.Singular { index: k32 })
+                }
+            }
+        } else if std.f64.abs(dk) <= opts.pivot_tol {
+            if opts.anchor_singular {
+                dk = opts.anchor_pivot
+                anchored += 1u32
+            } else {
+                return .Err(.Singular { index: k32 })
+            }
+        }
+        if dk <= 0.0 { all_pos = false }
+        d[k] = dk
+    }
+
+    // Verify symbolic and numeric counts matched (important for `refactor`).
+    for k in 0u64..nu {
+        if lp[k] + lnz[k] != lp[k + 1u64] { return .Err(.InvalidStructure) }
+    }
+    .Ok((move li, move lx, move d, anchored, all_pos))
+}
+
+/// Factors a symmetric matrix `A` as `P A P^T = L D L^T`.
+pub fn factor_ldl(a: SymCsc, opts: SparseOpts = SparseOpts.default()) -> Result<LdlFactor, SparseError> {
+    sp_validate_csc(a, opts.budget)?
+    let perm = match opts.order {
+        .Natural => {
+            let p = std.Vec.with_capacity<u32>(a.n.to_u64())
+            for i in 0u32..a.n { p.push(i) }
+            p
+        }
+        .Rcm => order_rcm(a),
+        .Amd => order_amd(a, opts.budget.max_order_work),
+    }
+    let inv_perm = sp_invert_perm(a.n, perm.view_of())?
+    let pa = if opts.order is .Natural {
+        SymCsc {
+            n: a.n,
+            col_ptr: a.col_ptr.clone(),
+            row_idx: a.row_idx.clone(),
+            vals: a.vals.clone(),
+        }
+    } else {
+        a.permute(perm.view_of(), opts.budget)?
+    }
+    let (parent, lp) = sp_ldl_symbolic(pa, opts.budget.max_factor_nnz)?
+    let (li, lx, d, anchored, is_spd) = sp_ldl_numeric(pa, parent, lp, opts)?
+    .Ok(LdlFactor {
+        n: a.n,
+        perm: move perm,
+        inv_perm: move inv_perm,
+        parent: move parent,
+        lp: move lp,
+        li: move li,
+        lx: move lx,
+        d: move d,
+        anchored_pivots: anchored,
+        is_spd,
+    })
+}
+
+/// Factors a symmetric positive-definite matrix `A` (square-root-free Cholesky).
+pub fn factor_cholesky(a: SymCsc, opts: SparseOpts = SparseOpts.spd()) -> Result<LdlFactor, SparseError> {
+    let o = opts
+    o.require_spd = true
+    factor_ldl(a, o)
+}
+
+/// Re-factors `a` reusing `f`'s symbolic permutation, elimination tree, and `lp`.
+/// Fails with `.InvalidStructure` if `a`'s sparsity pattern differs from `f`.
+pub fn LdlFactor.refactor(mut f: LdlFactor, a: SymCsc, opts: SparseOpts = SparseOpts.default()) -> Result<(), SparseError> {
+    if a.n != f.n { return .Err(.InvalidDim) }
+    let pa = a.permute(f.perm.view_of(), opts.budget)?
+    let (li, lx, d, anchored, is_spd) = sp_ldl_numeric(pa, f.parent, f.lp, opts)?
+    f.li = move li
+    f.lx = move lx
+    f.d = move d
+    f.anchored_pivots = anchored
+    f.is_spd = is_spd
+    .Ok(())
+}
+
+/// Solves `A x = b` into caller-owned `x` and `work` buffers (reused across
+/// interactive drag frames without re-allocating once sized to `f.n`).
+pub fn LdlFactor.solve_into(
+    f: LdlFactor,
+    b: [f64],
+    mut x: Vec<f64>,
+    mut work: Vec<f64>,
+) -> Result<(), SparseError> {
+    let nu = f.n.to_u64()
+    if nu == 0u64 { return .Err(.Empty) }
+    if b.len != nu { return .Err(.RhsLenMismatch) }
+    if f.perm.len() != nu || f.d.len() != nu || f.lp.len() != nu + 1u64 {
+        return .Err(.InvalidStructure)
+    }
+    if work.len() != nu { work = std.Vec.filled<f64>(nu, 0.0) }
+    if x.len() != nu { x = std.Vec.filled<f64>(nu, 0.0) }
+
+    for k in 0u64..nu {
+        let bk = b[f.perm[k].to_u64()]
+        if !std.f64.is_finite(bk) { return .Err(.NonFinite) }
+        work[k] = bk
+    }
+    // Forward substitution: L y = P b.
+    for j in 0u64..nu {
+        let yj = work[j]
+        for p in f.lp[j]..f.lp[j + 1u64] {
+            let r = f.li[p].to_u64()
+            work[r] = work[r] - f.lx[p] * yj
+        }
+    }
+    // Diagonal solve: D z = y.
+    for j in 0u64..nu {
+        let dj = f.d[j]
+        if dj == 0.0 || !std.f64.is_finite(dj) { return .Err(.Singular { index: j.to_u32() }) }
+        work[j] = work[j] / dj
+    }
+    // Back substitution: L^T w = z.
+    let j = nu
+    while j > 0u64 {
+        j -= 1u64
+        let wj = work[j]
+        for p in f.lp[j]..f.lp[j + 1u64] {
+            wj = wj - f.lx[p] * work[f.li[p].to_u64()]
+        }
+        work[j] = wj
+    }
+    // Unpermute: x = P^T w.
+    for k in 0u64..nu {
+        let wk = work[k]
+        if !std.f64.is_finite(wk) { return .Err(.NonFinite) }
+        x[f.perm[k].to_u64()] = wk
+    }
+    .Ok(())
+}
+
+/// Solves `A x = b` and returns `x`.
+pub fn LdlFactor.solve(f: LdlFactor, b: [f64]) -> Result<Vec<f64>, SparseError> {
+    let nu = f.n.to_u64()
+    let x = std.Vec.filled<f64>(nu, 0.0)
+    let work = std.Vec.filled<f64>(nu, 0.0)
+    f.solve_into(b, mut x, mut work)?
+    .Ok(move x)
+}
+
+/// Solves two RHS vectors `(bx, by)` sharing one factorization (2D ARAP step).
+pub fn LdlFactor.solve_2(f: LdlFactor, bx: [f64], by: [f64]) -> Result<(Vec<f64>, Vec<f64>), SparseError> {
+    let nu = f.n.to_u64()
+    let x = std.Vec.filled<f64>(nu, 0.0)
+    let y = std.Vec.filled<f64>(nu, 0.0)
+    let work = std.Vec.filled<f64>(nu, 0.0)
+    f.solve_into(bx, mut x, mut work)?
+    f.solve_into(by, mut y, mut work)?
+    .Ok((move x, move y))
+}
+
+/// Convenience one-shot factor + solve for `A x = b`.
+pub fn solve_symmetric(
+    a: SymCsc,
+    b: [f64],
+    opts: SparseOpts = SparseOpts.default(),
+) -> Result<Vec<f64>, SparseError> {
+    let f = factor_ldl(a, opts)?
+    f.solve(b)
+}
+
+/// Output of `solve_pcg`.
+pub struct PcgResult {
+    pub x: Vec<f64>
+    pub iters: u32
+    pub residual_norm: f64
+    pub converged: bool
+}
+
+/// Jacobi-preconditioned Conjugate Gradient solver for large SPD systems.
+/// Pass an empty `x0` slice to start from zero.
+pub fn solve_pcg(
+    a: SymCsc,
+    b: [f64],
+    x0: [f64],
+    tol: f64 = 1.0e-8,
+    max_iters: u32 = 1000u32,
+) -> Result<PcgResult, SparseError> {
+    sp_validate_csc(a, SparseBudget.default())?
+    let nu = a.n.to_u64()
+    if b.len != nu { return .Err(.RhsLenMismatch) }
+    if x0.len != 0u64 && x0.len != nu { return .Err(.RhsLenMismatch) }
+    if !std.f64.is_finite(tol) || tol < 0.0 { return .Err(.NonFinite) }
+
+    let x = std.Vec.filled<f64>(nu, 0.0)
+    if x0.len == nu {
+        for i in 0u64..nu {
+            if !std.f64.is_finite(x0[i]) { return .Err(.NonFinite) }
+            x[i] = x0[i]
+        }
+    }
+    let b_sq = 0.0
+    for i in 0u64..nu {
+        if !std.f64.is_finite(b[i]) { return .Err(.NonFinite) }
+        b_sq = b_sq + b[i] * b[i]
+    }
+    if !std.f64.is_finite(b_sq) { return .Err(.NonFinite) }
+    let b_norm = std.f64.sqrt(b_sq)
+    let target = if b_norm > 0.0 { tol * b_norm } else { tol }
+
+    // Extract inverse diagonal preconditioner (1.0 fallback for tiny/zero diag).
+    let inv_d = std.Vec.filled<f64>(nu, 1.0)
+    for j in 0u64..nu {
+        let p0 = a.col_ptr[j]
+        let p1 = a.col_ptr[j + 1u64]
+        if p1 > p0 && a.row_idx[p1 - 1u64].to_u64() == j {
+            let dj = a.vals[p1 - 1u64]
+            if dj <= 0.0 { return .Err(.NotPositiveDefinite { index: j.to_u32() }) }
+            let inv = 1.0 / dj
+            if !std.f64.is_finite(inv) { return .Err(.Singular { index: j.to_u32() }) }
+            inv_d[j] = inv
+        } else {
+            return .Err(.Singular { index: j.to_u32() })
+        }
+    }
+
+    let ax = a.mul_vec(x.view_of())?
+    let r = std.Vec.filled<f64>(nu, 0.0)
+    let z = std.Vec.filled<f64>(nu, 0.0)
+    let p = std.Vec.filled<f64>(nu, 0.0)
+    let r_sq = 0.0
+    let rz = 0.0
+    for i in 0u64..nu {
+        let ri = b[i] - ax[i]
+        let zi = inv_d[i] * ri
+        r[i] = ri
+        z[i] = zi
+        p[i] = zi
+        r_sq = r_sq + ri * ri
+        rz = rz + ri * zi
+    }
+    let r_norm = std.f64.sqrt(r_sq)
+    if !std.f64.is_finite(r_norm) { return .Err(.NonFinite) }
+    if r_norm <= target {
+        return .Ok(PcgResult { x: move x, iters: 0u32, residual_norm: r_norm, converged: true })
+    }
+
+    let it: u32 = 0u32
+    while it < max_iters {
+        it += 1u32
+        let ap = a.mul_vec(p.view_of())?
+        let pap = 0.0
+        for i in 0u64..nu { pap = pap + p[i] * ap[i] }
+        if !std.f64.is_finite(pap) { return .Err(.NonFinite) }
+        if pap <= 0.0 { return .Err(.NotPositiveDefinite { index: 0u32 }) }
+        let alpha = rz / pap
+        let next_r_sq = 0.0
+        let next_rz = 0.0
+        for i in 0u64..nu {
+            x[i] = x[i] + alpha * p[i]
+            let ri = r[i] - alpha * ap[i]
+            let zi = inv_d[i] * ri
+            r[i] = ri
+            z[i] = zi
+            next_r_sq = next_r_sq + ri * ri
+            next_rz = next_rz + ri * zi
+        }
+        r_norm = std.f64.sqrt(next_r_sq)
+        if !std.f64.is_finite(r_norm) || !std.f64.is_finite(next_rz) { return .Err(.NonFinite) }
+        if r_norm <= target {
+            return .Ok(PcgResult { x: move x, iters: it, residual_norm: r_norm, converged: true })
+        }
+        if rz <= 0.0 { break }
+        let beta = next_rz / rz
+        for i in 0u64..nu { p[i] = z[i] + beta * p[i] }
+        rz = next_rz
+    }
+    .Ok(PcgResult { x: move x, iters: it, residual_norm: r_norm, converged: false })
+}
+
+test "geom sparse SPD solve across triplet, CSC, CSR, orderings, and PCG" {
+    // 2D 8x8 grid Laplacian + diagonal pin at (0, 0) and (7, 7).
+    let g: u32 = 8u32
+    let n: u32 = g * g
+    let tm = TripletMat.new(n)
+    for y in 0u32..g {
+        for x in 0u32..g {
+            let u = y * g + x
+            if x + 1u32 < g { assert tm.add_laplacian_edge(u, u + 1u32, 1.0) is .Ok(_) }
+            if y + 1u32 < g { assert tm.add_laplacian_edge(u, u + g, 1.5) is .Ok(_) }
+        }
+    }
+    assert tm.add_pin(0u32, 100.0) is .Ok(_)
+    assert tm.add_pin(n - 1u32, 100.0) is .Ok(_)
+    let .Ok(a) = SymCsc.from_triplets(tm, .FullAverage) else { assert false; return }
+
+    // Known solution x_true[i] = (i % 7) * 0.25 - 0.5.
+    let x_true = std.Vec.with_capacity<f64>(n.to_u64())
+    for i in 0u32..n { x_true.push((i % 7u32).to_f64() * 0.25 - 0.5) }
+    let .Ok(b) = a.mul_vec(x_true.view_of()) else { assert false; return }
+
+    for ord in [SparseOrder.Natural, SparseOrder.Rcm, SparseOrder.Amd] {
+        let opts = SparseOpts { order: ord, require_spd: true }
+        let .Ok(fac) = factor_cholesky(a, opts) else { assert false; return }
+        assert fac.is_spd
+        assert fac.anchored_pivots == 0u32
+        let .Ok(x) = fac.solve(b.view_of()) else { assert false; return }
+        for i in 0u64..n.to_u64() {
+            assert std.f64.abs(x[i] - x_true[i]) < 1.0e-10
+        }
+    }
+
+    // PCG matches direct solver.
+    let empty: [f64; 0] = []
+    let .Ok(pcg) = solve_pcg(a, b.view_of(), empty, 1.0e-10, 500u32) else { assert false; return }
+    assert pcg.converged
+    for i in 0u64..n.to_u64() {
+        assert std.f64.abs(pcg.x[i] - x_true[i]) < 1.0e-8
+    }
+
+    // CSC and CSR constructors agree on a 3x3 SPD matrix.
+    // A = [[4, -1, 0], [-1, 4, -1], [0, -1, 4]]
+    let .Ok(from_csc) = SymCsc.from_csc(
+        3u32,
+        [0u64, 1u64, 3u64, 5u64],
+        [0u32, 0u32, 1u32, 1u32, 2u32],
+        [4.0, -1.0, 4.0, -1.0, 4.0],
+        .Upper,
+    ) else { assert false; return }
+    let .Ok(from_csr) = SymCsc.from_csr(
+        3u32,
+        [0u64, 2u64, 5u64, 7u64],
+        [0u32, 1u32, 0u32, 1u32, 2u32, 1u32, 2u32],
+        [4.0, -1.0, -1.0, 4.0, -1.0, -1.0, 4.0],
+        .FullAverage,
+    ) else { assert false; return }
+    let rhs: [f64; 3] = [3.0, 2.0, 3.0]
+    let .Ok(xc) = solve_symmetric(from_csc, rhs) else { assert false; return }
+    let .Ok(xr) = solve_symmetric(from_csr, rhs) else { assert false; return }
+    for i in 0u64..3u64 {
+        assert std.f64.abs(xc[i] - 1.0) < 1.0e-12
+        assert std.f64.abs(xr[i] - 1.0) < 1.0e-12
+    }
+}
+
+test "geom sparse AMD and RCM eliminate arrow-matrix fill-in" {
+    let n: u32 = 32u32
+    let tm = TripletMat.new(n)
+    assert tm.push(0u32, 0u32, 100.0) is .Ok(_)
+    for i in 1u32..n {
+        assert tm.push(i, i, 2.0) is .Ok(_)
+        assert tm.push_sym(0u32, i, -1.0) is .Ok(_)
+    }
+    let .Ok(a) = SymCsc.from_triplets(tm, .FullAverage) else { assert false; return }
+    let .Ok(fnat) = factor_cholesky(a, SparseOpts { order: .Natural, require_spd: true }) else { assert false; return }
+    let .Ok(famd) = factor_cholesky(a, SparseOpts { order: .Amd, require_spd: true }) else { assert false; return }
+    let .Ok(frcm) = factor_cholesky(a, SparseOpts { order: .Rcm, require_spd: true }) else { assert false; return }
+    // Natural fills the whole 31x31 lower triangle (496 entries); AMD/RCM keep 31.
+    assert fnat.factor_nnz() == 496u64
+    assert famd.factor_nnz() == 31u64
+    assert frcm.factor_nnz() == 31u64
+}
+
+test "geom sparse clamped weights, singular Laplacian, and single-pin anchor" {
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    assert clamp_edge_weight(-5.0) == DEFAULT_MIN_EDGE_WEIGHT
+    assert clamp_edge_weight(nan) == DEFAULT_MIN_EDGE_WEIGHT
+    assert clamp_edge_weight(inf) == DEFAULT_MAX_EDGE_WEIGHT
+    assert clamp_edge_weight(2.5) == 2.5
+
+    // Obtuse & degenerate triangles stay strictly positive and finite.
+    let w_obtuse = cotan_weight(Pt.new(0.0, 0.0), Pt.new(10.0, 0.0), Pt.new(5.0, 0.1))
+    let w_degen = cotan_weight(Pt.new(0.0, 0.0), Pt.new(1.0, 0.0), Pt.new(2.0, 0.0))
+    assert w_obtuse == DEFAULT_MIN_EDGE_WEIGHT
+    assert std.f64.is_finite(w_degen) && w_degen >= DEFAULT_MIN_EDGE_WEIGHT
+
+    // Unpinned 3-vertex Laplacian is singular (strict mode rejects, anchored succeeds).
+    let raw = TripletMat.new(3u32)
+    assert raw.add_laplacian_edge(0u32, 1u32, -10.0) is .Ok(_) // clamped positive!
+    assert raw.add_laplacian_edge(1u32, 2u32, 2.0) is .Ok(_)
+    let .Ok(lsing) = SymCsc.from_triplets(raw, .FullAverage) else { assert false; return }
+    assert factor_cholesky(lsing, SparseOpts.spd()) is .Err(.Singular { .. })
+    let .Ok(lanc) = factor_cholesky(lsing, SparseOpts.anchored(1.0)) else { assert false; return }
+    assert lanc.anchored_pivots == 1u32
+    let .Ok(xa) = lanc.solve([0.0, 0.0, 0.0]) else { assert false; return }
+    for i in 0u64..3u64 { assert std.f64.is_finite(xa[i]) && std.f64.abs(xa[i]) < 1.0e-12 }
+
+    // Single pin on a disconnected 2-island mesh: island 0 {0,1,2} pinned at 0,
+    // island 1 {3,4} automatically anchored at 3.
+    let edges: [(u32, u32, f64); 3] = [
+        (0u32, 1u32, 1.0),
+        (1u32, 2u32, 1.0),
+        (3u32, 4u32, 2.0),
+    ]
+    let w_pin = 1.0e6
+    let w_anc = 1.0
+    let .Ok((tm, extra)) = build_anchored_laplacian(5u32, edges, [0u32], w_pin, w_anc) else { assert false; return }
+    assert extra.len() == 1u64 && extra[0u64] == 3u32
+    let .Ok(am) = SymCsc.from_triplets(tm, .FullAverage) else { assert false; return }
+    let .Ok(fac) = factor_cholesky(am, SparseOpts.spd()) else { assert false; return }
+    // Move pin 0 to x=10, y=-4; keep anchored island 1 at rest (x=50, y=20).
+    let bx = [w_pin * 10.0, 0.0, 0.0, w_anc * 50.0, 0.0]
+    let by = [w_pin * -4.0, 0.0, 0.0, w_anc * 20.0, 0.0]
+    let .Ok((sx, sy)) = fac.solve_2(bx, by) else { assert false; return }
+    assert std.f64.abs(sx[0u64] - 10.0) < 1.0e-9 && std.f64.abs(sx[2u64] - 10.0) < 1.0e-9
+    assert std.f64.abs(sx[3u64] - 50.0) < 1.0e-9 && std.f64.abs(sx[4u64] - 50.0) < 1.0e-9
+    assert std.f64.abs(sy[1u64] + 4.0) < 1.0e-9 && std.f64.abs(sy[4u64] - 20.0) < 1.0e-9
+}
+
+test "geom sparse rejects NaN, Inf, indefinite Cholesky, bad structure, and budget overflow" {
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    assert SymCsc.from_triplets(TripletMat.new(0u32)) is .Err(.Empty)
+
+    let tm = TripletMat.new(2u32)
+    assert tm.push(0u32, 0u32, nan) is .Err(.NonFinite)
+    assert tm.push(0u32, 1u32, inf) is .Err(.NonFinite)
+    assert tm.push(2u32, 0u32, 1.0) is .Err(.IndexOutOfBounds)
+
+    // Indefinite symmetric matrix: LDL^T succeeds, Cholesky rejects.
+    let ind = TripletMat.new(2u32)
+    assert ind.push(0u32, 0u32, 1.0) is .Ok(_)
+    assert ind.push(1u32, 1u32, -2.0) is .Ok(_)
+    let .Ok(ai) = SymCsc.from_triplets(ind, .Upper) else { assert false; return }
+    assert factor_cholesky(ai, SparseOpts.spd()) is .Err(.NotPositiveDefinite { .. })
+    let .Ok(fi) = factor_ldl(ai, SparseOpts.default()) else { assert false; return }
+    assert !fi.is_spd
+    let .Ok(xi) = fi.solve([3.0, -4.0]) else { assert false; return }
+    assert std.f64.abs(xi[0u64] - 3.0) < 1.0e-12 && std.f64.abs(xi[1u64] - 2.0) < 1.0e-12
+    assert fi.solve([nan, 0.0]) is .Err(.NonFinite)
+    assert fi.solve([1.0]) is .Err(.RhsLenMismatch)
+
+    // Duplicate sum overflowing to Inf is rejected cleanly.
+    let ov = TripletMat.new(1u32)
+    assert ov.push(0u32, 0u32, 1.0e308) is .Ok(_)
+    assert ov.push(0u32, 0u32, 1.0e308) is .Ok(_)
+    assert SymCsc.from_triplets(ov, .Upper) is .Err(.NonFinite)
+
+    // Budget cap on factor_nnz and flops.
+    let btm = TripletMat.new(4u32)
+    for i in 0u32..4u32 { assert btm.push(i, i, 10.0) is .Ok(_) }
+    for i in 1u32..4u32 { assert btm.push_sym(0u32, i, -1.0) is .Ok(_) }
+    let .Ok(ab) = SymCsc.from_triplets(btm, .FullAverage) else { assert false; return }
+    let tight_nnz = SparseOpts { order: .Natural, budget: SparseBudget { max_factor_nnz: 2u64 } }
+    assert factor_ldl(ab, tight_nnz) is .Err(.BudgetExceeded)
+    let tight_flops = SparseOpts { order: .Natural, budget: SparseBudget { max_flops: 1u64 } }
+    assert factor_ldl(ab, tight_flops) is .Err(.BudgetExceeded)
+
+    // Malformed CSC rejected without trapping.
+    assert SymCsc.from_csc(2u32, [0u64, 2u64, 1u64], [0u32], [1.0]) is .Err(.InvalidStructure)
+    assert SymCsc.from_csr(2u32, [0u64, 1u64, 1u64], [5u32], [1.0]) is .Err(.IndexOutOfBounds)
+
+    // Refactor with updated values and same pattern.
+    let ind2 = TripletMat.new(2u32)
+    assert ind2.push(0u32, 0u32, 5.0) is .Ok(_)
+    assert ind2.push(1u32, 1u32, 4.0) is .Ok(_)
+    let .Ok(ai2) = SymCsc.from_triplets(ind2, .Upper) else { assert false; return }
+    assert fi.refactor(ai2, SparseOpts.spd()) is .Ok(_)
+    let .Ok(xi2) = fi.solve([10.0, 12.0]) else { assert false; return }
+    assert std.f64.abs(xi2[0u64] - 2.0) < 1.0e-12 && std.f64.abs(xi2[1u64] - 3.0) < 1.0e-12
+}

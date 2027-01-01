@@ -1,0 +1,2620 @@
+/// Pure sans-I/O `PhotoWorker` engine over `worker_proto.ByteStore` and
+/// `worker_proto.JobSink` (zero FFI, `caps: []`, shared by `apps/workers/photo`
+/// and native hosts).
+///
+/// Implements all common `WorkerShell` ops plus Wave 4 (`W4.13a`) heavy photo,
+/// CMS, quantization, and retouch ops (`0x0001_0001..=0x0001_000B`).
+/// Keeping `photo.{poisson,retouch_v2}` and `photo_heavy` wired here allows
+/// `editor.wasm` dead-code elimination to drop them from the main module.
+namespace worker_photo_core
+
+// ---------------------------------------------------------------------------
+// Constants & small helpers
+// ---------------------------------------------------------------------------
+
+priv const PW_MAX_JOBS: u64 = 16u64
+priv const PW_CANCEL_RING: u64 = 16u64
+priv const PW_SCRATCH_FETCH_BATCH: u64 = 16u64
+priv const PW_DEFAULT_ARENA_BYTES: u64 = 268_435_456u64     // 256 MiB
+priv const PW_DEFAULT_STAGE_RAM_BYTES: u64 = 134_217_728u64 // 128 MiB
+priv const PW_MAX_BPC_CACHE: u64 = 64u64
+priv const PW_MAX_TILES_PER_STEP: u64 = 8u64
+priv const PW_MAX_EMIT_PER_STEP: u64 = 16u64
+priv const PW_MAX_LUT_SLICES_PER_STEP: u32 = 16u32
+priv const PW_MAX_ICC_BYTES: u64 = 33_554_432u64
+priv const PW_MAX_ICC_EXPANDED: u64 = 67_108_864u64
+
+priv fn pw_copy_vec(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    if !src.is_empty() { b.push_bytes(src) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pw_emit_err(job_id: u32, status: u32, code: str, detail: str) needs { worker_proto.JobSink } {
+    let pl = worker_proto.encode_worker_err(status, code, detail)
+    let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, pl.view_of())
+}
+
+priv fn pw_emit_progress(job_id: u32, done: u64, total: u64) needs { worker_proto.JobSink } {
+    let t = if total == 0u64 { 1u64 } else { total }
+    let d = if done > t { t } else { done }
+    let t32 = if t > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { t.to_u32() }
+    let d32 = if d > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { d.to_u32() }
+    let pl = worker_proto.encode_progress(d32, t32)
+    let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_PROGRESS, job_id, pl.view_of())
+}
+
+priv fn pw_bdt_codec(v: u8) -> photo.BdtCodec {
+    match v {
+        0u8 => .Raw,
+        2u8 => .DeflateRaw,
+        4u8 => .Zstd,
+        _ => .Lz4Block,
+    }
+}
+
+priv fn pw_job_ram_cap(max_heap: u64) -> u64 {
+    if max_heap == 0u64 { return PW_DEFAULT_ARENA_BYTES }
+    let h = (max_heap / 4u64) * 3u64
+    if h == 0u64 { max_heap } else { h }
+}
+
+priv fn pw_stage_ram_cap(max_heap: u64) -> u64 {
+    if max_heap == 0u64 { return PW_DEFAULT_STAGE_RAM_BYTES }
+    let h = max_heap / 2u64
+    if h < PW_DEFAULT_STAGE_RAM_BYTES { h } else { PW_DEFAULT_STAGE_RAM_BYTES }
+}
+
+priv fn pw_sort_dedup_u64(move ids_in: Vec<u64>) -> Vec<u64> {
+    let ids = move ids_in
+    if ids.len() <= 1u64 {
+        if ids.len() == 1u64 && ids[0u64] == 0u64 { return [] }
+        return ids
+    }
+    std.Vec.sort_by(mut ids) { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let out: Vec<u64> = Vec.with_capacity(ids.len())
+    let prev = 0u64
+    for i in 0u64..ids.len() {
+        let v = ids[i]
+        if v != 0u64 && v != prev {
+            out.push(v)
+            prev = v
+        }
+    }
+    out
+}
+
+priv fn pw_sort_keys(move keys_in: Vec<u64>) -> Vec<u64> {
+    let keys = move keys_in
+    if keys.len() <= 1u64 { return keys }
+    std.Vec.sort_by(mut keys) { a, b =>
+        let (ax, ay) = photo.unpack_tile_key(a)
+        let (bx, by) = photo.unpack_tile_key(b)
+        if ay < by { .Less }
+        else if ay > by { .Greater }
+        else if ax < bx { .Less }
+        else if ax > bx { .Greater }
+        else { .Equal }
+    }
+    keys
+}
+
+priv fn pw_push_tile_scratch(mut out: Vec<u64>, refs: [worker_proto.PsdWriteTileRef]) {
+    for i in 0u64..refs.len() {
+        if refs[i].file_id == 0u32 && refs[i].scratch_id != 0u64 {
+            out.push(refs[i].scratch_id)
+        }
+    }
+}
+
+priv fn pw_push_data_scratch(mut out: Vec<u64>, r: worker_proto.W4DataRef) {
+    if r.kind == 4u8 {
+        for i in 0u64..r.chunk_scratch_ids.len() {
+            out.push(r.chunk_scratch_ids[i])
+        }
+    }
+}
+
+priv fn pw_retouch_err(e: photo.RetouchError) -> (u32, str, str) {
+    match e {
+        .InvalidInput => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid retouch input"),
+        .UnsupportedFormat => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "unsupported pixel format for retouch op"),
+        .BudgetExceeded => (worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "retouch ROI exceeds memory or pixel budget"),
+        .NoValidSource => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_NO_SOURCE, "no valid source pixels outside mask"),
+        .MissingSource | .Inactive => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "missing retouch source"),
+        .Paging { .. } | .Tile(_) => (worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_TILE_ERROR, "tile read or allocation failed during retouch"),
+    }
+}
+
+priv fn pw_poisson_err(e: photo.PoissonError) -> (u32, str, str) {
+    match e {
+        .InvalidInput => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid Poisson blend input"),
+        .BudgetExceeded => (worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "Poisson ROI exceeds solver budget"),
+        .UnsupportedFormat => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "unsupported pixel format for Poisson blend"),
+        .Paging { .. } | .Tile(_) => (worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_TILE_ERROR, "tile read or allocation failed during Poisson blend"),
+    }
+}
+
+priv fn pw_cms_err(e: photo_heavy.CmsJobError) -> (u32, str, str) {
+    let msg = e.message()
+    match e {
+        .Tile(_) => (worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_TILE_ERROR, msg),
+        .UnsupportedFormat(_) => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, msg),
+        .Cancelled => (worker_proto.WORKER_STATUS_CANCELLED, worker_proto.ERR_WORKER_BAD_ARG, msg),
+        _ => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_ICC_ERROR, msg),
+    }
+}
+
+priv fn pw_stack_err(e: photo_heavy.StackError) -> (u32, str, str) {
+    let msg = e.message()
+    match e {
+        .DimensionMismatch => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_DIMENSION_MISMATCH, msg),
+        .UnsupportedFormat | .FormatMismatch => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, msg),
+        .Tile(_) => (worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_TILE_ERROR, msg),
+        _ => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_STACK, msg),
+    }
+}
+
+priv fn pw_quant_err(e: photo_heavy.QuantizeError) -> (u32, str, str) {
+    let msg = e.message()
+    match e {
+        .UnsupportedFormat => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, msg),
+        .Tile(_) => (worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_TILE_ERROR, msg),
+        _ => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_QUANTIZE, msg),
+    }
+}
+
+priv fn pw_px_eq(a: [u8; 16], b: [u8; 16], n: u64) -> bool {
+    let cnt = if n > 16u64 { 16u64 } else { n }
+    for i in 0u64..cnt {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Scratch prefetch staging & input loading
+// ---------------------------------------------------------------------------
+
+priv struct PwStagedRec {
+    scratch_id: u64
+    data: Vec<u8> = []
+}
+
+priv struct PwFetch {
+    needed_ids: Vec<u64> = []
+    next_req_idx: u64 = 0u64
+    in_flight: Vec<u64> = []
+    recs: Vec<PwStagedRec> = []
+    ram_bytes: u64 = 0u64
+    ram_cap: u64 = PW_DEFAULT_STAGE_RAM_BYTES
+    oom: bool = false
+}
+
+priv fn pw_find_rec(recs: [PwStagedRec], sid: u64) -> Option<u64> {
+    for i in 0u64..recs.len() {
+        if recs[i].scratch_id == sid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pw_fetch_feed(mut f: PwFetch, sid: u64, move data: Vec<u8>) {
+    if f.oom || (pw_find_rec(f.recs.view_of(), sid) is .Some(_)) { return }
+    let n = data.len()
+    if std.u64.saturating_add(f.ram_bytes, n) > f.ram_cap {
+        f.oom = true
+        return
+    }
+    f.ram_bytes += n
+    f.recs.push(PwStagedRec { scratch_id: sid, data: move data })
+}
+
+/// Returns `.Ok(true)` when all needed scratch records are staged, `.Ok(false)`
+/// after emitting `BDW_EMIT_NEED_SCRATCH_REQ` (caller returns `BDW_STEP_NEED_SCRATCH`).
+priv fn pw_fetch_step(mut f: PwFetch, job_id: u32) -> Result<bool, (u32, str, str)> needs { worker_proto.JobSink } {
+    if f.oom {
+        return .Err((worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "staged scratch input exceeds worker RAM cap"))
+    }
+    if !f.in_flight.is_empty() {
+        let missing: Vec<u64> = []
+        for i in 0u64..f.in_flight.len() {
+            let sid = f.in_flight[i]
+            if pw_find_rec(f.recs.view_of(), sid) is .None { missing.push(sid) }
+        }
+        if !missing.is_empty() {
+            let .Ok(pl) = worker_proto.encode_scratch_ids(missing.view_of()) else {
+                return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "scratch request overflow"))
+            }
+            if !worker_proto.JobSink.emit(worker_proto.BDW_EMIT_NEED_SCRATCH_REQ, job_id, pl.view_of()).is_ok_or_bp() {
+                return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "failed emitting NeedScratchReq"))
+            }
+            f.in_flight = move missing
+            return .Ok(false)
+        }
+        f.in_flight = []
+    }
+    let total = f.needed_ids.len()
+    if f.next_req_idx < total {
+        let batch: Vec<u64> = []
+        while f.next_req_idx < total && batch.len() < PW_SCRATCH_FETCH_BATCH {
+            let sid = f.needed_ids[f.next_req_idx]
+            f.next_req_idx += 1u64
+            if pw_find_rec(f.recs.view_of(), sid) is .None { batch.push(sid) }
+        }
+        if !batch.is_empty() {
+            let .Ok(pl) = worker_proto.encode_scratch_ids(batch.view_of()) else {
+                return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "scratch request overflow"))
+            }
+            if !worker_proto.JobSink.emit(worker_proto.BDW_EMIT_NEED_SCRATCH_REQ, job_id, pl.view_of()).is_ok_or_bp() {
+                return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "failed emitting NeedScratchReq"))
+            }
+            f.in_flight = move batch
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+priv fn pw_read_data_ref(
+    r: worker_proto.W4DataRef,
+    recs: [PwStagedRec],
+    max_bytes: u64,
+) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore } {
+    match r.kind {
+        0u8 => .Ok([]),
+        2u8 => {
+            if r.inline_bytes.len() > max_bytes {
+                return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "inline data exceeds limit"))
+            }
+            .Ok(pw_copy_vec(r.inline_bytes.view_of()))
+        }
+        3u8 => {
+            if r.byte_len > max_bytes {
+                return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "file span exceeds limit"))
+            }
+            let out = Vec.zeroed_u8(r.byte_len)
+            if r.byte_len > 0u64 {
+                let sl = out.slice_mut(0u64, r.byte_len)
+                if worker_proto.read_exact_at(r.file_id, r.file_offset, mut sl) is .Err(ie) {
+                    return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "failed reading data ref from ByteStore"))
+                }
+            }
+            .Ok(move out)
+        }
+        4u8 => {
+            if r.byte_len > max_bytes {
+                return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "scratch data exceeds limit"))
+            }
+            let out = std.bytes.Bytes.with_capacity(r.byte_len)
+            for i in 0u64..r.chunk_scratch_ids.len() {
+                let .Some(ri) = pw_find_rec(recs, r.chunk_scratch_ids[i]) else {
+                    return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SCRATCH_FAILED, "missing staged data chunk"))
+                }
+                let rem = r.byte_len - out.len()
+                let clen = recs[ri].data.len()
+                let take = if clen < rem { clen } else { rem }
+                if take > 0u64 { out.push_bytes(recs[ri].data.view_of()[0u64..take]) }
+                if out.len() == r.byte_len { break }
+            }
+            if out.len() != r.byte_len {
+                return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "scratch data chunks shorter than declared byte_len"))
+            }
+            .Ok(std.bytes.Bytes.into_vec(move out))
+        }
+        _ => .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "unexpected data ref kind")),
+    }
+}
+
+priv fn pw_load_icc(
+    r: worker_proto.W4DataRef,
+    recs: [PwStagedRec],
+    max_heap: u64,
+) -> Result<cms.IccProfile, (u32, str, str)> needs { worker_proto.ByteStore } {
+    if r.kind == 1u8 {
+        return match cms.builtin_profile(r.builtin_id) {
+            .Some(p) => .Ok(move p),
+            .None => .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_ICC_ERROR, "unknown built-in ICC profile id")),
+        }
+    }
+    let cap = if max_heap > 0u64 && max_heap / 2u64 < PW_MAX_ICC_BYTES { max_heap / 2u64 } else { PW_MAX_ICC_BYTES }
+    let exp_cap = if max_heap > 0u64 && max_heap < PW_MAX_ICC_EXPANDED { max_heap } else { PW_MAX_ICC_EXPANDED }
+    let raw = pw_read_data_ref(r, recs, cap)?
+    if raw.is_empty() {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_ICC_ERROR, "empty ICC profile"))
+    }
+    let opts = cms.ParseOpts { max_bytes: cap, max_expanded: exp_cap }
+    match cms.parse_icc(raw.view_of(), opts) {
+        .Ok(p) => .Ok(move p),
+        .Err(e) => .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_ICC_ERROR, e.msg)),
+    }
+}
+
+priv fn pw_alloc_tile_from_ref(
+    mut arena: photo.TileArena,
+    t: worker_proto.PsdWriteTileRef,
+    recs: [PwStagedRec],
+    expected_fmt: doc.PixelFormat,
+) -> Result<photo.TileHandle, (u32, str, str)> needs { worker_proto.ByteStore } {
+    let h_res: Result<photo.TileHandle, photo.TileFault> = if t.file_id != 0u32 {
+        let n = t.byte_len.to_u64()
+        let buf = Vec.zeroed_u8(n)
+        let sl = buf.slice_mut(0u64, n)
+        if worker_proto.read_exact_at(t.file_id, t.file_offset, mut sl) is .Err(ie) {
+            return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "failed reading BDT2 tile from ByteStore"))
+        }
+        arena.alloc_from_bdt(buf.view_of(), true)
+    } else {
+        let .Some(ri) = pw_find_rec(recs, t.scratch_id) else {
+            return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SCRATCH_FAILED, "missing staged BDT2 tile"))
+        }
+        arena.alloc_from_bdt(recs[ri].data.view_of(), true)
+    }
+    let .Ok(h) = h_res else {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_TILE_ERROR, "invalid or oversized BDT2 tile"))
+    }
+    let .Some(ent) = arena.entry(h) else {
+        let _ = arena.release_live(h)
+        return .Err((worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_PHOTO_TILE_ERROR, "invalid allocated tile handle"))
+    }
+    if ent.fmt != expected_fmt {
+        let _ = arena.release_live(h)
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "BDT2 tile format does not match surface spec"))
+    }
+    .Ok(h)
+}
+
+priv fn pw_tile_in_bounds(tx: i32, ty: i32, w: u32, h: u32) -> bool {
+    if tx < 0i32 || ty < 0i32 { return false }
+    let ntx = (w.to_u64() + 255u64) / 256u64
+    let nty = (h.to_u64() + 255u64) / 256u64
+    tx.to_u64() < ntx && ty.to_u64() < nty
+}
+
+priv fn pw_charge_surface_tiles(
+    mut budget: worker_proto.JobBudget,
+    spec: worker_proto.W4SurfaceSpec,
+    refs: [worker_proto.PsdWriteTileRef],
+) -> Result<u64, (u32, str, str)> {
+    let .Some(fmt) = doc.PixelFormat.from_u8(spec.fmt) else {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid PixelFormat"))
+    }
+    let tb = fmt.tile_bytes()
+    let cnt = 0u64
+    for i in 0u64..refs.len() {
+        if refs[i].surface_tag == spec.surface_tag {
+            if !pw_tile_in_bounds(refs[i].tx, refs[i].ty, spec.width, spec.height) {
+                return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "tile coordinate out of surface bounds"))
+            }
+            if !budget.try_charge_bytes(tb) {
+                return .Err((worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "input tiles exceed per-job memory budget"))
+            }
+            cnt += 1u64
+        }
+    }
+    .Ok(cnt)
+}
+
+priv fn pw_load_v2(
+    mut arena: photo.TileArena,
+    spec: worker_proto.W4SurfaceSpec,
+    refs: [worker_proto.PsdWriteTileRef],
+    recs: [PwStagedRec],
+    clear_dirty: bool,
+) -> Result<photo.TileSurfaceV2, (u32, str, str)> needs { worker_proto.ByteStore } {
+    let .Some(fmt) = doc.PixelFormat.from_u8(spec.fmt) else {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid PixelFormat"))
+    }
+    let .Some(am) = doc.AlphaMode.from_u8(spec.alpha_mode) else {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid AlphaMode"))
+    }
+    let s = match spec.linear {
+        1u8 => photo.TileSurfaceV2.with_linear(mut arena, spec.surface_tag.to_u64(), spec.width, spec.height, fmt, am, false),
+        2u8 => photo.TileSurfaceV2.with_linear(mut arena, spec.surface_tag.to_u64(), spec.width, spec.height, fmt, am, true),
+        _ => photo.TileSurfaceV2.new(mut arena, spec.surface_tag.to_u64(), spec.width, spec.height, fmt, am),
+    }
+    if spec.has_default_px { s.default_px = spec.default_px }
+    for i in 0u64..refs.len() {
+        let t = refs[i]
+        if t.surface_tag != spec.surface_tag { continue }
+        match pw_alloc_tile_from_ref(mut arena, t, recs, fmt) {
+            .Ok(h) => {
+                if !s.put_tile_handle(mut arena, t.tx, t.ty, h) {
+                    let _ = arena.release_live(h)
+                    s.release_surface(mut arena)
+                    return .Err((worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_PHOTO_TILE_ERROR, "failed inserting tile into surface"))
+                }
+            }
+            .Err(e) => {
+                s.release_surface(mut arena)
+                return .Err(e)
+            }
+        }
+    }
+    if clear_dirty && !s.dirty_mips.is_empty() {
+        s.dirty_mips[0u64].clear()
+    }
+    .Ok(move s)
+}
+
+priv fn pw_load_v1(
+    mut arena: photo.TileArena,
+    spec: worker_proto.W4SurfaceSpec,
+    refs: [worker_proto.PsdWriteTileRef],
+    recs: [PwStagedRec],
+) -> Result<photo.TileSurface, (u32, str, str)> needs { worker_proto.ByteStore } {
+    if spec.fmt != 0u8 {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "operation requires Rgba8 surface"))
+    }
+    let s = photo.TileSurface.new_in(mut arena, spec.surface_tag.to_u64(), spec.width, spec.height)
+    for i in 0u64..refs.len() {
+        let t = refs[i]
+        if t.surface_tag != spec.surface_tag { continue }
+        match pw_alloc_tile_from_ref(mut arena, t, recs, .Rgba8) {
+            .Ok(h) => s.put_tile_handle(mut arena, t.tx, t.ty, h),
+            .Err(e) => {
+                s.release_surface(mut arena)
+                return .Err(e)
+            }
+        }
+    }
+    let _ = s.take_dirty()
+    .Ok(move s)
+}
+
+priv fn pw_load_mask(
+    mut arena: photo.TileArena,
+    spec: worker_proto.W4SurfaceSpec,
+    refs: [worker_proto.PsdWriteTileRef],
+    recs: [PwStagedRec],
+) -> Result<photo.MaskSurface, (u32, str, str)> needs { worker_proto.ByteStore } {
+    if spec.fmt != 1u8 {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "mask surface must be Mask8"))
+    }
+    let def_v = if spec.has_default_px { spec.default_px[0u64] } else { 0u8 }
+    let m = photo.MaskSurface.new_in(mut arena, spec.surface_tag.to_u64(), spec.width, spec.height, def_v)
+    for i in 0u64..refs.len() {
+        let t = refs[i]
+        if t.surface_tag != spec.surface_tag { continue }
+        match pw_alloc_tile_from_ref(mut arena, t, recs, .Mask8) {
+            .Ok(h) => m.put_tile_handle(mut arena, t.tx, t.ty, h),
+            .Err(e) => {
+                m.release_mask(mut arena)
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(move m)
+}
+
+priv fn pw_release_v2_vec(mut list: Vec<photo.TileSurfaceV2>, mut arena: photo.TileArena) {
+    let i = 0u64
+    while i < list.len() {
+        list[i].release_surface(mut arena)
+        i += 1u64
+    }
+    list = []
+}
+
+priv fn pw_release_opt_v2(mut opt: Option<photo.TileSurfaceV2>, mut arena: photo.TileArena) {
+    if std.mem.replace(mut opt, .None) is .Some(s) {
+        let ss = move s
+        ss.release_surface(mut arena)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cooperative tile & LUT emission
+// ---------------------------------------------------------------------------
+
+priv enum PwDoneKind {
+    Surface
+    Quantize { transparent_index: i16, is_exact: bool, palette: Vec<geom.Color> }
+    Retouch(worker_proto.PhotoRetouchRes)
+}
+
+priv struct PwEmitV2 {
+    surf: Option<photo.TileSurfaceV2>
+    keys: Vec<u64>
+    cursor: u64 = 0u64
+    alpha: Option<photo.TileSurfaceV2> = .None
+    alpha_keys: Vec<u64> = []
+    alpha_cursor: u64 = 0u64
+    bdt_codec: photo.BdtCodec = .Lz4Block
+    emit_default_solid: bool = false
+    res: worker_proto.PhotoSurfaceRes
+    done: PwDoneKind
+}
+
+priv struct PwEmitV1 {
+    surf: Option<photo.TileSurface>
+    keys: Vec<u64>
+    cursor: u64 = 0u64
+    bdt_codec: photo.BdtCodec = .Lz4Block
+    emit_default_solid: bool = false
+    res: worker_proto.PhotoSurfaceRes
+    done: PwDoneKind
+}
+
+priv struct PwEmitLut {
+    res: worker_proto.PhotoBakeLutRes
+    data: Vec<u8>
+    sha256_hex: str = ""
+    chunk_idx: u32 = 0u32
+    offset: u64 = 0u64
+    host_buf_sent: bool = false
+}
+
+priv fn pw_encode_handle(
+    mut arena: photo.TileArena,
+    h: photo.TileHandle,
+    codec: photo.BdtCodec,
+    default_px: [u8; 16],
+    emit_default_solid: bool,
+) -> Result<Option<(Vec<u8>, bool)>, str> {
+    let .Some(ent) = arena.entry(h) else { return .Err("invalid output tile handle") }
+    let linear = (ent.flags & photo.TILE_FLAG_LINEAR) != 0u16
+    if arena.solid_px(h) is .Some(px) {
+        if !emit_default_solid && pw_px_eq(px, default_px, ent.fmt.solid_payload_bytes().to_u64()) {
+            return .Ok(.None)
+        }
+        let b = photo.encode_bdt2_solid(ent.fmt, ent.alpha_mode, px, linear, false, 0u8)?
+        return .Ok(.Some((move b, true)))
+    }
+    if codec is .Lz4Block {
+        let .Ok(b) = arena.encode_for_spill(h) else { return .Err("failed encoding BDT2 tile") }
+        let is_solid = match photo.parse_bdt2_header(b.view_of()) {
+            .Ok(m) => m.is_solid(),
+            .Err(_) => false,
+        }
+        if is_solid && !emit_default_solid {
+            if photo.decode_bdt_solid_px(b.view_of()) is .Ok(.Some((_m, px))) {
+                if pw_px_eq(px, default_px, ent.fmt.solid_payload_bytes().to_u64()) {
+                    return .Ok(.None)
+                }
+            }
+        }
+        return .Ok(.Some((move b, is_solid)))
+    }
+    let raw = Vec.zeroed_u8(ent.fmt.tile_bytes())
+    let sl = raw.slice_mut(0u64, raw.len())
+    if arena.read_into(h, mut sl) is .Err(_) { return .Err("failed reading output tile") }
+    if !emit_default_solid {
+        if photo.is_solid_tile(raw.view_of(), ent.fmt) is .Some(px) {
+            if pw_px_eq(px, default_px, ent.fmt.solid_payload_bytes().to_u64()) {
+                return .Ok(.None)
+            }
+        }
+    }
+    let opts = photo.BdtEncodeOpts {
+        fmt: ent.fmt,
+        alpha_mode: ent.alpha_mode,
+        codec,
+        filter: photo.default_bdt_filter(ent.fmt),
+        linear,
+        allow_solid: true,
+        allow_raw_fallback: true,
+    }
+    let b = photo.encode_bdt2(raw.view_of(), opts)?
+    let is_solid = match photo.parse_bdt2_header(b.view_of()) {
+        .Ok(m) => m.is_solid(),
+        .Err(_) => false,
+    }
+    .Ok(.Some((move b, is_solid)))
+}
+
+priv fn pw_send_tile(
+    job_id: u32,
+    surface_tag: u32,
+    fmt: doc.PixelFormat,
+    tx: i32,
+    ty: i32,
+    bdt2: [u8],
+) -> Result<bool, (u32, str, str)> needs { worker_proto.JobSink } {
+    let hdr = worker_proto.ScratchPutHdr {
+        surface_tag, mip: 0u8, fmt: fmt.to_u8(), flags: 0u16, tx, ty,
+    }
+    let .Ok(frame) = worker_proto.encode_scratch_put(hdr, bdt2) else {
+        return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "failed encoding ScratchPut"))
+    }
+    match worker_proto.JobSink.emit(worker_proto.BDW_EMIT_SCRATCH_PUT, job_id, frame.view_of()) {
+        .Ok => .Ok(false),
+        .Backpressure => .Ok(true),
+        .TooLarge => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "host sink reported tile too large")),
+        .Err => .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "host sink rejected tile")),
+    }
+}
+
+priv fn pw_emit_done_surface(
+    job_id: u32,
+    sres: worker_proto.PhotoSurfaceRes,
+    move done: PwDoneKind,
+) -> u32 needs { worker_proto.JobSink } {
+    let enc_res = match move done {
+        .Surface => worker_proto.encode_photo_surface_res(sres),
+        .Quantize { transparent_index, is_exact, palette } => {
+            worker_proto.encode_photo_quantize_res(worker_proto.PhotoQuantizeRes {
+                surface: sres, transparent_index, is_exact, palette: move palette,
+            })
+        }
+        .Retouch(rr) => {
+            let out = move rr
+            out.surface = sres
+            worker_proto.encode_photo_retouch_res(out)
+        }
+    }
+    let .Ok(enc) = enc_res else {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_WORKER_IO, "failed encoding photo response")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+priv fn pw_make_emit_v2(
+    move surf: photo.TileSurfaceV2,
+    move alpha: Option<photo.TileSurfaceV2>,
+    out_tag: u32,
+    out_alpha_tag: u32,
+    bdt_codec: photo.BdtCodec,
+    emit_default_solid: bool,
+    dirty_only: bool,
+    move done: PwDoneKind,
+) -> PwEmitV2 {
+    let keys: Vec<u64> = if dirty_only && !surf.dirty_mips.is_empty() {
+        let dv = surf.dirty_mips[0u64].items_view()
+        let v: Vec<u64> = Vec.with_capacity(dv.len())
+        for i in 0u64..dv.len() { v.push(dv[i]) }
+        v
+    } else if !surf.mips.is_empty() {
+        let kv = surf.mips[0u64].keys_view()
+        let v: Vec<u64> = Vec.with_capacity(kv.len())
+        for i in 0u64..kv.len() { v.push(kv[i]) }
+        v
+    } else { [] }
+    keys = pw_sort_keys(move keys)
+    let alpha_keys: Vec<u64> = []
+    let fl = 0u32
+    if surf.linear { fl = fl | worker_proto.PHOTO_RES_FLAG_LINEAR }
+    if dirty_only { fl = fl | worker_proto.PHOTO_RES_FLAG_DIRTY_ONLY }
+    let afmt = 0u8
+    let atag = 0u32
+    let adef_u8 = surf.default_alpha_u8()
+    if alpha is .Some(ap) && out_alpha_tag != 0u32 {
+        fl = fl | worker_proto.PHOTO_RES_FLAG_HAS_ALPHA_PLANE
+        afmt = ap.fmt.to_u8()
+        atag = out_alpha_tag
+        adef_u8 = ap.default_alpha_u8()
+        if !ap.mips.is_empty() {
+            let akv = ap.mips[0u64].keys_view()
+            let av: Vec<u64> = Vec.with_capacity(akv.len())
+            for i in 0u64..akv.len() { av.push(akv[i]) }
+            alpha_keys = pw_sort_keys(move av)
+        }
+    }
+    let res = worker_proto.PhotoSurfaceRes {
+        out_surface_tag: out_tag,
+        out_alpha_surface_tag: atag,
+        width: surf.width,
+        height: surf.height,
+        fmt: surf.fmt.to_u8(),
+        alpha_mode: surf.alpha_mode.to_u8(),
+        alpha_fmt: afmt,
+        flags: fl,
+        default_px: surf.default_px,
+        alpha_default_u8: adef_u8,
+    }
+    PwEmitV2 {
+        surf: .Some(move surf), keys: move keys,
+        alpha: move alpha, alpha_keys: move alpha_keys,
+        bdt_codec, emit_default_solid, res, done: move done,
+    }
+}
+
+priv fn pw_make_emit_v1(
+    move surf: photo.TileSurface,
+    out_tag: u32,
+    bdt_codec: photo.BdtCodec,
+    emit_default_solid: bool,
+    dirty_only: bool,
+    move done: PwDoneKind,
+) -> PwEmitV1 {
+    let s = move surf
+    let coords = if dirty_only { s.take_dirty() } else { s.tile_coords() }
+    let keys: Vec<u64> = Vec.with_capacity(coords.len())
+    for i in 0u64..coords.len() { keys.push(photo.tile_key(coords[i].tx, coords[i].ty)) }
+    keys = pw_sort_keys(move keys)
+    let fl = if dirty_only { worker_proto.PHOTO_RES_FLAG_DIRTY_ONLY } else { 0u32 }
+    let res = worker_proto.PhotoSurfaceRes {
+        out_surface_tag: out_tag,
+        width: s.width,
+        height: s.height,
+        fmt: doc.PixelFormat.Rgba8.to_u8(),
+        alpha_mode: doc.AlphaMode.Straight.to_u8(),
+        flags: fl,
+    }
+    PwEmitV1 { surf: .Some(move s), keys: move keys, bdt_codec, emit_default_solid, res, done: move done }
+}
+
+priv fn pw_step_emit_v2(
+    job_id: u32,
+    mut ev: PwEmitV2,
+    mut arena: photo.TileArena,
+    budget_ms: u32,
+    t0: f64,
+) -> u32 needs { worker_proto.JobSink } {
+    let sent = 0u64
+    if std.mem.replace(mut ev.surf, .None) is .Some(s_in) {
+        let s = move s_in
+        while ev.cursor < ev.keys.len() {
+            if worker_proto.JobSink.is_cancelled(job_id) {
+                s.release_surface(mut arena)
+                pw_release_opt_v2(mut ev.alpha, mut arena)
+                return worker_proto.BDW_STEP_CANCELLED
+            }
+            let (tx, ty) = photo.unpack_tile_key(ev.keys[ev.cursor])
+            ev.cursor += 1u64
+            let .Some(h) = s.get_tile(0u8, tx, ty) else { continue }
+            let enc = match pw_encode_handle(mut arena, h, ev.bdt_codec, s.default_px, ev.emit_default_solid) {
+                .Ok(v) => v,
+                .Err(m) => {
+                    s.release_surface(mut arena)
+                    pw_release_opt_v2(mut ev.alpha, mut arena)
+                    pw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_PHOTO_TILE_ERROR, m)
+                    return worker_proto.BDW_STEP_ERR
+                }
+            }
+            let _ = s.remove_tile(mut arena, tx, ty)
+            if enc is .Some((bdt2, is_solid)) {
+                let bp = match pw_send_tile(job_id, ev.res.out_surface_tag, s.fmt, tx, ty, bdt2.view_of()) {
+                    .Ok(v) => v,
+                    .Err((st, code, m)) => {
+                        s.release_surface(mut arena)
+                        pw_release_opt_v2(mut ev.alpha, mut arena)
+                        pw_emit_err(job_id, st, code, m)
+                        return worker_proto.BDW_STEP_ERR
+                    }
+                }
+                ev.res.emitted_tiles += 1u64
+                if is_solid { ev.res.solid_tiles += 1u64 }
+                sent += 1u64
+                if bp || sent >= PW_MAX_EMIT_PER_STEP
+                    || (budget_ms > 0u32 && worker_proto.JobSink.now_ms() - t0 >= budget_ms.to_f64())
+                {
+                    if ev.cursor < ev.keys.len() {
+                        ev.surf = .Some(move s)
+                    } else {
+                        s.release_surface(mut arena)
+                    }
+                    return worker_proto.BDW_STEP_MORE
+                }
+            }
+        }
+        s.release_surface(mut arena)
+    }
+    if std.mem.replace(mut ev.alpha, .None) is .Some(a_in) {
+        let a = move a_in
+        if ev.res.out_alpha_surface_tag != 0u32 {
+            while ev.alpha_cursor < ev.alpha_keys.len() {
+                if worker_proto.JobSink.is_cancelled(job_id) {
+                    a.release_surface(mut arena)
+                    return worker_proto.BDW_STEP_CANCELLED
+                }
+                let (tx, ty) = photo.unpack_tile_key(ev.alpha_keys[ev.alpha_cursor])
+                ev.alpha_cursor += 1u64
+                let .Some(h) = a.get_tile(0u8, tx, ty) else { continue }
+                let enc = match pw_encode_handle(mut arena, h, ev.bdt_codec, a.default_px, ev.emit_default_solid) {
+                    .Ok(v) => v,
+                    .Err(m) => {
+                        a.release_surface(mut arena)
+                        pw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_PHOTO_TILE_ERROR, m)
+                        return worker_proto.BDW_STEP_ERR
+                    }
+                }
+                let _ = a.remove_tile(mut arena, tx, ty)
+                if enc is .Some((bdt2, _is_solid)) {
+                    let bp = match pw_send_tile(job_id, ev.res.out_alpha_surface_tag, a.fmt, tx, ty, bdt2.view_of()) {
+                        .Ok(v) => v,
+                        .Err((st, code, m)) => {
+                            a.release_surface(mut arena)
+                            pw_emit_err(job_id, st, code, m)
+                            return worker_proto.BDW_STEP_ERR
+                        }
+                    }
+                    ev.res.alpha_emitted_tiles += 1u64
+                    sent += 1u64
+                    if bp || sent >= PW_MAX_EMIT_PER_STEP
+                        || (budget_ms > 0u32 && worker_proto.JobSink.now_ms() - t0 >= budget_ms.to_f64())
+                    {
+                        if ev.alpha_cursor < ev.alpha_keys.len() {
+                            ev.alpha = .Some(move a)
+                        } else {
+                            a.release_surface(mut arena)
+                        }
+                        return worker_proto.BDW_STEP_MORE
+                    }
+                }
+            }
+        }
+        a.release_surface(mut arena)
+    }
+    let tot = ev.keys.len() + ev.alpha_keys.len()
+    pw_emit_progress(job_id, tot, tot)
+    let done = std.mem.replace(mut ev.done, .Surface)
+    pw_emit_done_surface(job_id, ev.res, move done)
+}
+
+priv fn pw_step_emit_v1(
+    job_id: u32,
+    mut ev: PwEmitV1,
+    mut arena: photo.TileArena,
+    budget_ms: u32,
+    t0: f64,
+) -> u32 needs { worker_proto.JobSink } {
+    let sent = 0u64
+    let zero_px: [u8; 16] = [0u8; 16]
+    if std.mem.replace(mut ev.surf, .None) is .Some(s_in) {
+        let s = move s_in
+        while ev.cursor < ev.keys.len() {
+            if worker_proto.JobSink.is_cancelled(job_id) {
+                s.release_surface(mut arena)
+                return worker_proto.BDW_STEP_CANCELLED
+            }
+            let (tx, ty) = photo.unpack_tile_key(ev.keys[ev.cursor])
+            ev.cursor += 1u64
+            let h = s.tile_handle_at(tx, ty)
+            if h.is_none() { continue }
+            let enc = match pw_encode_handle(mut arena, h, ev.bdt_codec, zero_px, ev.emit_default_solid) {
+                .Ok(v) => v,
+                .Err(m) => {
+                    s.release_surface(mut arena)
+                    pw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_PHOTO_TILE_ERROR, m)
+                    return worker_proto.BDW_STEP_ERR
+                }
+            }
+            s.remove_tile(mut arena, tx, ty)
+            if enc is .Some((bdt2, is_solid)) {
+                let bp = match pw_send_tile(job_id, ev.res.out_surface_tag, .Rgba8, tx, ty, bdt2.view_of()) {
+                    .Ok(v) => v,
+                    .Err((st, code, m)) => {
+                        s.release_surface(mut arena)
+                        pw_emit_err(job_id, st, code, m)
+                        return worker_proto.BDW_STEP_ERR
+                    }
+                }
+                ev.res.emitted_tiles += 1u64
+                if is_solid { ev.res.solid_tiles += 1u64 }
+                sent += 1u64
+                if bp || sent >= PW_MAX_EMIT_PER_STEP
+                    || (budget_ms > 0u32 && worker_proto.JobSink.now_ms() - t0 >= budget_ms.to_f64())
+                {
+                    if ev.cursor < ev.keys.len() { ev.surf = .Some(move s) } else { s.release_surface(mut arena) }
+                    return worker_proto.BDW_STEP_MORE
+                }
+            }
+        }
+        s.release_surface(mut arena)
+    }
+    pw_emit_progress(job_id, ev.keys.len(), ev.keys.len())
+    let done = std.mem.replace(mut ev.done, .Surface)
+    pw_emit_done_surface(job_id, ev.res, move done)
+}
+
+priv fn pw_make_emit_lut(
+    kind: u8,
+    req_deliv: u8,
+    dims: u8,
+    shaper: u8,
+    grid: u32,
+    width: u32,
+    height: u32,
+    tiles_x: u32,
+    tiles_y: u32,
+    move data: Vec<u8>,
+) -> PwEmitLut {
+    let n = data.len()
+    let is_gpu = kind == worker_proto.PHOTO_LUT_KIND_GPU_ATLAS || kind == worker_proto.PHOTO_LUT_KIND_SOFT_PROOF_GPU_ATLAS
+    let deliv = if req_deliv == worker_proto.PHOTO_LUT_DELIV_HOST_BUF {
+        worker_proto.PHOTO_LUT_DELIV_HOST_BUF
+    } else if req_deliv == worker_proto.PHOTO_LUT_DELIV_SCRATCH_BLOB {
+        worker_proto.PHOTO_LUT_DELIV_SCRATCH_BLOB
+    } else if kind == worker_proto.PHOTO_LUT_KIND_SOFT_PROOF_GPU_ATLAS && n <= worker_proto.W4_INLINE_DATA_MAX_BYTES {
+        // R1B-m1: honor inline delivery (delivery == 0) for soft-proof GPU atlases up to 2 MiB.
+        worker_proto.PHOTO_LUT_DELIV_INLINE
+    } else if is_gpu || n > worker_proto.W4_INLINE_LUT_AUTO_BYTES {
+        worker_proto.PHOTO_LUT_DELIV_HOST_BUF
+    } else {
+        worker_proto.PHOTO_LUT_DELIV_INLINE
+    }
+    let sha = if deliv == 2u8 { std.enc.hex_32(std.crypto.sha256(data.view_of())) } else { "" }
+    let res = worker_proto.PhotoBakeLutRes {
+        kind, delivery: deliv, dims, shaper, grid, width, height, tiles_x, tiles_y, byte_len: n,
+    }
+    PwEmitLut { res: move res, data: move data, sha256_hex: sha }
+}
+
+priv fn pw_step_emit_lut(job_id: u32, mut el: PwEmitLut) -> u32 needs { worker_proto.JobSink } {
+    let deliv = el.res.delivery
+    if deliv == 0u8 {
+        el.res.inline_bytes = std.mem.replace(mut el.data, [])
+    } else if deliv == 1u8 {
+        if !el.host_buf_sent {
+            if el.data.len() > worker_proto.MAX_HOST_BUF_BYTES {
+                pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "baked LUT exceeds host buffer limit")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_HOST_BUF_PUT, job_id, el.data.view_of())
+            el.data = []
+            match st {
+                .Ok => { el.host_buf_sent = true }
+                .Backpressure => { el.host_buf_sent = true; return worker_proto.BDW_STEP_MORE }
+                .TooLarge => {
+                    pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "host sink reported LUT buffer too large")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                .Err => {
+                    pw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "host sink rejected LUT buffer")
+                    return worker_proto.BDW_STEP_ERR
+                }
+            }
+        }
+        el.res.host_buf_emit_seq = 0u32
+    } else {
+        let total = el.data.len()
+        let csz = worker_proto.W4_BLOB_CHUNK_BYTES
+        while el.offset < total {
+            let rem = total - el.offset
+            let take = if rem < csz { rem } else { csz }
+            let hdr = worker_proto.ScratchPutHdr {
+                surface_tag: worker_proto.W4_BLOB_SURFACE_TAG,
+                mip: 0u8,
+                fmt: doc.PixelFormat.Mask8.to_u8(),
+                flags: worker_proto.SCRATCH_FLAG_BLOB_CHUNK,
+                tx: 1i32,
+                ty: el.chunk_idx.to_i32(),
+            }
+            let .Ok(frame) = worker_proto.encode_scratch_put(hdr, el.data.view_of()[el.offset..el.offset + take]) else {
+                pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "failed encoding LUT blob chunk")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_SCRATCH_PUT, job_id, frame.view_of())
+            el.offset += take
+            el.chunk_idx += 1u32
+            match st {
+                .Ok => {}
+                .Backpressure => return worker_proto.BDW_STEP_MORE,
+                .TooLarge => {
+                    pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "host sink reported LUT chunk too large")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                .Err => {
+                    pw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "host sink rejected LUT chunk")
+                    return worker_proto.BDW_STEP_ERR
+                }
+            }
+        }
+        el.res.blob = .Some(worker_proto.PsdBlobEntry {
+            blob_id: 1u32,
+            kind: worker_proto.W4_BLOB_KIND_BLUT,
+            sha256_hex: el.sha256_hex.clone(),
+            byte_len: total,
+            chunk_count: el.chunk_idx,
+            chunk_bytes: csz.to_u32(),
+        })
+        el.data = []
+    }
+    let .Ok(enc) = worker_proto.encode_photo_bake_lut_res(el.res) else {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "failed encoding PhotoBakeLutRes")
+        return worker_proto.BDW_STEP_ERR
+    }
+    pw_emit_progress(job_id, 1u64, 1u64)
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+// ---------------------------------------------------------------------------
+// Job state machine
+// ---------------------------------------------------------------------------
+
+priv enum PwReq {
+    Stack(worker_proto.PhotoStackReq)
+    Convert(worker_proto.PhotoConvertProfileReq)
+    BakeLut(worker_proto.PhotoBakeLutReq)
+    Quantize(worker_proto.PhotoQuantizeReq)
+    Bitmap(worker_proto.PhotoBitmapReq)
+    SmartFill(worker_proto.PhotoSmartFillReq)
+    SpotHeal(worker_proto.PhotoSpotHealReq)
+    Patch(worker_proto.PhotoPatchReq)
+    Poisson(worker_proto.PhotoPoissonBlendReq)
+    RedEye(worker_proto.PhotoRedEyeReq)
+    Filter(worker_proto.PhotoHeavyFilterReq)
+}
+
+priv struct PwRunStack {
+    layers: Vec<photo.TileSurfaceV2>
+    job: photo_heavy.StackJob
+    out_tag: u32
+    bdt_codec: photo.BdtCodec
+    emit_default_solid: bool
+}
+
+priv struct PwRunConvert {
+    src: photo.TileSurfaceV2
+    job: photo_heavy.ConvertProfileJob
+    out_tag: u32
+    out_alpha_tag: u32
+    bdt_codec: photo.BdtCodec
+    emit_default_solid: bool
+}
+
+priv struct PwRunLut {
+    job: photo_heavy.LutBakeJob
+    kind: u8
+    delivery: u8
+    shaper: u8
+    grid: u32
+}
+
+priv enum PwPhase {
+    Empty
+    Fetch { req: PwReq, fetch: PwFetch }
+    RunStack(PwRunStack)
+    RunConvert(PwRunConvert)
+    RunLut(PwRunLut)
+    EmitV2(PwEmitV2)
+    EmitV1(PwEmitV1)
+    EmitLut(PwEmitLut)
+}
+
+priv struct PwJob {
+    job_id: u32
+    payload_bytes: u64
+    scratch_failed: bool = false
+    scratch_fail_status: u32 = 0u32
+    phase: PwPhase
+}
+
+priv fn pw_release_phase(move phase: PwPhase, mut arena: photo.TileArena) {
+    match move phase {
+        .Empty | .Fetch { .. } | .EmitLut(_) => {}
+        .RunStack(rs) => {
+            let r = move rs
+            r.job.cancel(mut arena)
+            pw_release_v2_vec(mut r.layers, mut arena)
+        }
+        .RunConvert(rc) => {
+            let r = move rc
+            r.job.cancel(mut arena)
+            r.src.release_surface(mut arena)
+        }
+        .RunLut(rl) => {
+            let r = move rl
+            r.job.cancel()
+        }
+        .EmitV2(ev) => {
+            let e = move ev
+            pw_release_opt_v2(mut e.surf, mut arena)
+            pw_release_opt_v2(mut e.alpha, mut arena)
+        }
+        .EmitV1(ev) => {
+            let e = move ev
+            photo.release_opt_surface(mut e.surf, mut arena)
+        }
+    }
+}
+
+priv fn pw_phase_extra_bytes(p: PwPhase) -> u64 {
+    match p {
+        .Fetch { fetch, .. } => fetch.ram_bytes,
+        .RunLut(rl) => {
+            let g = rl.grid.to_u64()
+            std.u64.saturating_mul(std.u64.saturating_mul(g, g), std.u64.saturating_mul(g, 12u64))
+        }
+        .EmitLut(el) => el.data.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn pw_retouch_res_from_poisson(st: photo.PoissonStats) -> worker_proto.PhotoRetouchRes {
+    let fl = (if st.converged { worker_proto.PHOTO_RETOUCH_RES_CONVERGED } else { 0u32 })
+        | (if st.had_boundary { worker_proto.PHOTO_RETOUCH_RES_HAD_BOUNDARY } else { 0u32 })
+    worker_proto.PhotoRetouchRes {
+        surface: worker_proto.PhotoSurfaceRes { out_surface_tag: 1u32, width: 0u32, height: 0u32, fmt: 0u8, alpha_mode: 0u8 },
+        affected_px: st.masked_px,
+        cycles: st.cycles,
+        levels: st.levels,
+        initial_residual: worker_proto.w4_fin_f32(st.initial_residual, 0.0f32),
+        final_residual: worker_proto.w4_fin_f32(st.final_residual, 0.0f32),
+        flags: fl,
+    }
+}
+
+priv fn pw_start_req(
+    move req: PwReq,
+    recs: [PwStagedRec],
+    mut arena: photo.TileArena,
+    mut bpc_cache: cms.BpcCache,
+    max_heap: u64,
+) -> Result<PwPhase, (u32, str, str)> needs { worker_proto.ByteStore } {
+    let cap = pw_job_ram_cap(max_heap)
+    let budget = worker_proto.JobBudget.new(cap)
+    match move req {
+        .Stack(r) => {
+            let .Some(mode) = worker_proto.w4_stack_mode_from_u8(r.mode) else {
+                return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid StackMode"))
+            }
+            let max_layer_tiles = 0u64
+            for i in 0u64..r.layers.len() {
+                let c = pw_charge_surface_tiles(mut budget, r.layers[i], r.tile_refs.view_of())?
+                if c > max_layer_tiles { max_layer_tiles = c }
+            }
+            let dst_fmt_opt: Option<doc.PixelFormat> = if (r.flags & worker_proto.PHOTO_STACK_FLAG_HAS_DST_FMT) != 0u32 {
+                doc.PixelFormat.from_u8(r.dst_fmt)
+            } else { .None }
+            let out_fmt = dst_fmt_opt ?? (doc.PixelFormat.from_u8(r.layers[0u64].fmt) ?? .Rgba8)
+            if !budget.try_charge_bytes(std.u64.saturating_mul(max_layer_tiles, out_fmt.tile_bytes())) {
+                return .Err((worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "stack output exceeds per-job memory budget"))
+            }
+            let layers: Vec<photo.TileSurfaceV2> = Vec.with_capacity(r.layers.len())
+            for i in 0u64..r.layers.len() {
+                match pw_load_v2(mut arena, r.layers[i], r.tile_refs.view_of(), recs, false) {
+                    .Ok(s) => layers.push(move s),
+                    .Err(e) => { pw_release_v2_vec(mut layers, mut arena); return .Err(e) }
+                }
+            }
+            let (m_scale, m_bias) = if (r.flags & worker_proto.PHOTO_STACK_FLAG_AUTO_SIGNED_BIAS) != 0u32 {
+                let fm = photo_heavy.StackOptions.for_mode(mode, out_fmt)
+                (fm.moment_scale, fm.moment_bias)
+            } else {
+                (r.moment_scale, r.moment_bias)
+            }
+            let opts = photo_heavy.StackOptions {
+                slope_method: if r.slope_method == 1u8 { .LeastSquares } else { .Endpoints },
+                moment_scale: m_scale,
+                moment_bias: m_bias,
+                clamp_float: (r.flags & worker_proto.PHOTO_STACK_FLAG_CLAMP_FLOAT) != 0u32,
+                dst_id: r.out_surface_tag.to_u64(),
+                dst_fmt: dst_fmt_opt,
+            }
+            let sj = match photo_heavy.StackJob.new(mut arena, layers.view_of(), mode, opts) {
+                .Ok(j) => move j,
+                .Err(e) => { pw_release_v2_vec(mut layers, mut arena); return .Err(pw_stack_err(e)) }
+            }
+            .Ok(.RunStack(PwRunStack {
+                layers: move layers, job: move sj, out_tag: r.out_surface_tag,
+                bdt_codec: pw_bdt_codec(r.bdt_codec),
+                emit_default_solid: (r.flags & worker_proto.PHOTO_STACK_FLAG_EMIT_DEFAULT_SOLID) != 0u32,
+            }))
+        }
+        .Convert(r) => {
+            let .Some(dst_fmt) = doc.PixelFormat.from_u8(r.dst_fmt) else {
+                return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid dst_fmt"))
+            }
+            let cnt = pw_charge_surface_tiles(mut budget, r.src, r.tile_refs.view_of())?
+            if !budget.try_charge_bytes(std.u64.saturating_mul(cnt, dst_fmt.tile_bytes())) {
+                return .Err((worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "converted surface exceeds per-job memory budget"))
+            }
+            let src_p = pw_load_icc(r.src_profile, recs, max_heap)?
+            let is_link = (r.flags & worker_proto.PHOTO_CONV_FLAG_DEVICE_LINK) != 0u32
+            let opts = photo_heavy.ConvertProfileOptions {
+                intent: doc.RenderIntent.from_u8(r.intent) ?? .RelativeColorimetric,
+                bpc: (r.flags & worker_proto.PHOTO_CONV_FLAG_BPC) != 0u32,
+                dither: (r.flags & worker_proto.PHOTO_CONV_FLAG_DITHER) != 0u32,
+                preserve_black: (r.flags & worker_proto.PHOTO_CONV_FLAG_PRESERVE_BLACK) != 0u32,
+                unclamped_hdr: (r.flags & worker_proto.PHOTO_CONV_FLAG_UNCLAMPED_HDR) != 0u32,
+                sdr_white_nits: r.sdr_white_nits,
+                hlg_peak_nits: r.hlg_peak_nits,
+                use_cicp: (r.flags & worker_proto.PHOTO_CONV_FLAG_USE_CICP) != 0u32,
+                interp_4d: if r.interp_4d == 1u8 { .LinearTetrahedral } else { .KuhnSimplex },
+                seed: r.seed,
+                dst_alpha_mode: if (r.flags & worker_proto.PHOTO_CONV_FLAG_HAS_DST_ALPHA_MODE) != 0u32 { doc.AlphaMode.from_u8(r.dst_alpha_mode) } else { .None },
+                extract_alpha_plane: (r.flags & worker_proto.PHOTO_CONV_FLAG_EXTRACT_ALPHA) != 0u32,
+                alpha_plane_id: r.out_alpha_surface_tag.to_u64(),
+            }
+            let src = pw_load_v2(mut arena, r.src, r.tile_refs.view_of(), recs, false)?
+            if bpc_cache.len() > PW_MAX_BPC_CACHE { bpc_cache.clear() }
+            let jres = if is_link {
+                photo_heavy.ConvertProfileJob.new_device_link(mut arena, src, src_p, dst_fmt, r.out_surface_tag.to_u64(), opts)
+            } else {
+                let dst_p = match pw_load_icc(r.dst_profile, recs, max_heap) {
+                    .Ok(p) => move p,
+                    .Err(e) => { src.release_surface(mut arena); return .Err(e) }
+                }
+                photo_heavy.ConvertProfileJob.new_with_cache(mut arena, src, src_p, dst_p, dst_fmt, r.out_surface_tag.to_u64(), opts, mut bpc_cache)
+            }
+            let cj = match jres {
+                .Ok(j) => move j,
+                .Err(e) => { src.release_surface(mut arena); return .Err(pw_cms_err(e)) }
+            }
+            .Ok(.RunConvert(PwRunConvert {
+                src: move src, job: move cj,
+                out_tag: r.out_surface_tag, out_alpha_tag: r.out_alpha_surface_tag,
+                bdt_codec: pw_bdt_codec(r.bdt_codec),
+                emit_default_solid: (r.flags & worker_proto.PHOTO_CONV_FLAG_EMIT_DEFAULT_SOLID) != 0u32,
+            }))
+        }
+        .BakeLut(r) => {
+            if r.kind != 1u8 {
+                let g = r.grid.to_u64()
+                let est = std.u64.saturating_mul(std.u64.saturating_mul(g, g), std.u64.saturating_mul(g, 12u64))
+                if !budget.try_charge_bytes(est) {
+                    return .Err((worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "LUT grid exceeds per-job memory budget"))
+                }
+            }
+            let topts = cms.TransformOpts {
+                intent: r.intent,
+                bpc: (r.flags & worker_proto.PHOTO_LUT_FLAG_BPC) != 0u32,
+                dither: false,
+                preserve_black: (r.flags & worker_proto.PHOTO_LUT_FLAG_PRESERVE_BLACK) != 0u32,
+                unclamped_hdr: (r.flags & worker_proto.PHOTO_LUT_FLAG_UNCLAMPED) != 0u32,
+                sdr_white_nits: r.sdr_white_nits,
+                hlg_peak_nits: r.hlg_peak_nits,
+                use_cicp: (r.flags & worker_proto.PHOTO_LUT_FLAG_USE_CICP) != 0u32,
+                interp_4d: if r.interp_4d == 1u8 { .LinearTetrahedral } else { .KuhnSimplex },
+            }
+            let popts = cms.ProofOpts {
+                proof_intent: r.proof_intent,
+                proof_bpc: (r.flags & worker_proto.PHOTO_LUT_FLAG_PROOF_BPC) != 0u32,
+                preserve_numbers: (r.flags & worker_proto.PHOTO_LUT_FLAG_PRESERVE_NUMBERS) != 0u32,
+                simulate_paper: (r.flags & worker_proto.PHOTO_LUT_FLAG_SIMULATE_PAPER) != 0u32,
+                simulate_black_ink: (r.flags & worker_proto.PHOTO_LUT_FLAG_SIMULATE_BLACK_INK) != 0u32,
+                compute_gamut: (r.flags & worker_proto.PHOTO_LUT_FLAG_COMPUTE_GAMUT) != 0u32,
+                prefer_gamt_tag: (r.flags & worker_proto.PHOTO_LUT_FLAG_PREFER_GAMT_TAG) != 0u32,
+            }
+            let bopts = photo_heavy.LutBakeOptions {
+                grid: r.grid, shaper: r.shaper, shaper_size: r.shaper_size,
+                unclamped: (r.flags & worker_proto.PHOTO_LUT_FLAG_UNCLAMPED) != 0u32,
+                domain_min: r.domain_min, domain_max: r.domain_max,
+            }
+            let src_p = pw_load_icc(r.src_profile, recs, max_heap)?
+            if bpc_cache.len() > PW_MAX_BPC_CACHE { bpc_cache.clear() }
+            let xf_res = if r.kind == 3u8 {
+                cms.Transform.new_device_link(src_p, topts)
+            } else if r.kind == 2u8 || r.kind == 5u8 {
+                let dst_p = pw_load_icc(r.dst_profile, recs, max_heap)?
+                let prf_p = pw_load_icc(r.proof_profile, recs, max_heap)?
+                cms.Transform.new_proof(src_p, prf_p, dst_p, topts, popts)
+            } else {
+                let dst_p = pw_load_icc(r.dst_profile, recs, max_heap)?
+                cms.Transform.new_with_cache(src_p, dst_p, topts, mut bpc_cache)
+            }
+            let xf = match xf_res {
+                .Ok(t) => move t,
+                .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_ICC_ERROR, e.msg)),
+            }
+            if r.kind == 4u8 || r.kind == 5u8 {
+                let baked = match photo_heavy.bake_gpu_lut(xf, r.grid, r.shaper) {
+                    .Ok(b) => move b,
+                    .Err(e) => return .Err(pw_cms_err(e)),
+                }
+                return .Ok(.EmitLut(pw_make_emit_lut(
+                    r.kind, r.delivery, baked.dims, baked.shaper, baked.grid,
+                    baked.width, baked.height, baked.tiles_x, baked.tiles_y, move baked.rgba16f,
+                )))
+            }
+            if r.kind == 1u8 || (r.kind == 3u8 && xf.in_ch == 1u8) {
+                let cm: photo.LutClamp = if bopts.unclamped { .Unclamped } else { .ClampSdr }
+                let sz = if r.kind == 1u8 { r.grid } else if r.shaper_size >= 2u32 { r.shaper_size } else { 256u32 }
+                let bl = match photo_heavy.bake_blut_1d(xf, sz, r.domain_min, r.domain_max, cm) {
+                    .Ok(b) => move b,
+                    .Err(e) => return .Err(pw_cms_err(e)),
+                }
+                let bytes = match bl.encode() {
+                    .Ok(v) => move v,
+                    .Err(be) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_ICC_ERROR, be.message())),
+                }
+                return .Ok(.EmitLut(pw_make_emit_lut(r.kind, r.delivery, 1u8, 0u8, sz, 0u32, 0u32, 0u32, 0u32, move bytes)))
+            }
+            let lj = match photo_heavy.LutBakeJob.new(move xf, bopts) {
+                .Ok(j) => move j,
+                .Err(e) => return .Err(pw_cms_err(e)),
+            }
+            .Ok(.RunLut(PwRunLut { job: move lj, kind: r.kind, delivery: r.delivery, shaper: r.shaper, grid: r.grid }))
+        }
+        .Quantize(r) => {
+            let _ = pw_charge_surface_tiles(mut budget, r.src, r.tile_refs.view_of())?
+            let ntx = (r.src.width.to_u64() + 255u64) / 256u64
+            let nty = (r.src.height.to_u64() + 255u64) / 256u64
+            let out_est = std.u64.saturating_mul(std.u64.saturating_mul(ntx, nty), doc.PixelFormat.Indexed8.tile_bytes())
+            if !budget.try_charge_bytes(out_est) {
+                return .Err((worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "quantized output exceeds per-job memory budget"))
+            }
+            let src = pw_load_v2(mut arena, r.src, r.tile_refs.view_of(), recs, false)?
+            let opts = photo_heavy.QuantizeOptions {
+                max_colors: r.max_colors.to_u32(),
+                palette_kind: match r.palette_kind {
+                    1u8 => .Exact, 2u8 => .Web, 3u8 => .Uniform, 4u8 => .Custom, _ => .Wu,
+                },
+                dither: match r.dither {
+                    1u8 => .FloydSteinberg, 2u8 => .Pattern, 3u8 => .Noise, _ => .None,
+                },
+                dither_amount: r.dither_amount,
+                preserve_exact: (r.flags & worker_proto.PHOTO_QUANT_FLAG_PRESERVE_EXACT) != 0u32,
+                transparency: (r.flags & worker_proto.PHOTO_QUANT_FLAG_TRANSPARENCY) != 0u32,
+                alpha_threshold: r.alpha_threshold,
+                matte: if (r.flags & worker_proto.PHOTO_QUANT_FLAG_HAS_MATTE) != 0u32 { .Some(r.matte) } else { .None },
+                forced: move r.forced,
+                custom_palette: move r.custom_palette,
+                seed: r.seed,
+            }
+            let qres = photo_heavy.quantize_surface_typed(mut arena, src, r.out_surface_tag.to_u64(), opts)
+            src.release_surface(mut arena)
+            let idx = match qres { .Ok(v) => move v, .Err(e) => return .Err(pw_quant_err(e)) }
+            let eds = (r.flags & worker_proto.PHOTO_QUANT_FLAG_EMIT_DEFAULT_SOLID) != 0u32
+            let done = PwDoneKind.Quantize { transparent_index: idx.transparent_index, is_exact: idx.is_exact, palette: move idx.palette }
+            .Ok(.EmitV2(pw_make_emit_v2(move idx.surface, .None, r.out_surface_tag, 0u32, pw_bdt_codec(r.bdt_codec), eds, false, move done)))
+        }
+        .Bitmap(r) => {
+            let _ = pw_charge_surface_tiles(mut budget, r.src, r.tile_refs.view_of())?
+            let ntx = (r.src.width.to_u64() + 255u64) / 256u64
+            let nty = (r.src.height.to_u64() + 255u64) / 256u64
+            let out_est = std.u64.saturating_mul(std.u64.saturating_mul(ntx, nty), doc.PixelFormat.Bitmap1.tile_bytes())
+            if !budget.try_charge_bytes(out_est) {
+                return .Err((worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_PHOTO_BUDGET_EXCEEDED, "bitmap output exceeds per-job memory budget"))
+            }
+            let src = pw_load_v2(mut arena, r.src, r.tile_refs.view_of(), recs, false)?
+            let shape: photo_heavy.HalftoneShape = match r.halftone_shape {
+                1u8 => .Diamond, 2u8 => .Ellipse, 3u8 => .Line, 4u8 => .Square, 5u8 => .Cross, _ => .Round,
+            }
+            let method: photo_heavy.BitmapMethod = match r.method {
+                1u8 => .PatternDither,
+                2u8 => .DiffusionDither,
+                3u8 => .Halftone(photo_heavy.HalftoneScreen { frequency_lpi: r.frequency_lpi, angle_deg: r.angle_deg, shape }),
+                4u8 => .CustomPattern,
+                _ => .Threshold50,
+            }
+            let opts = photo_heavy.BitmapOptions {
+                method, output_ppi: r.output_ppi, threshold: r.threshold,
+                bayer_size: r.bayer_size, pattern_w: r.pattern_w, pattern_h: r.pattern_h,
+                pattern: move r.pattern,
+            }
+            let bres = photo_heavy.to_bitmap_surface_typed(mut arena, src, r.out_surface_tag.to_u64(), opts)
+            src.release_surface(mut arena)
+            let out = match bres { .Ok(v) => move v, .Err(e) => return .Err(pw_quant_err(e)) }
+            let eds = (r.flags & worker_proto.PHOTO_BITMAP_FLAG_EMIT_DEFAULT_SOLID) != 0u32
+            .Ok(.EmitV2(pw_make_emit_v2(move out, .None, r.out_surface_tag, 0u32, pw_bdt_codec(r.bdt_codec), eds, false, .Surface)))
+        }
+        .SmartFill(r) => {
+            let _ = pw_charge_surface_tiles(mut budget, r.src, r.tile_refs.view_of())?
+            let _ = pw_charge_surface_tiles(mut budget, r.hole_mask, r.tile_refs.view_of())?
+            if r.exclude_mask is .Some(em) { let _ = pw_charge_surface_tiles(mut budget, em, r.tile_refs.view_of())? }
+            let s = pw_load_v2(mut arena, r.src, r.tile_refs.view_of(), recs, true)?
+            let hole = match pw_load_mask(mut arena, r.hole_mask, r.tile_refs.view_of(), recs) {
+                .Ok(m) => move m,
+                .Err(e) => { s.release_surface(mut arena); return .Err(e) }
+            }
+            let excl: Option<photo.MaskSurface> = if r.exclude_mask is .Some(ems) {
+                match pw_load_mask(mut arena, ems, r.tile_refs.view_of(), recs) {
+                    .Ok(m) => .Some(move m),
+                    .Err(e) => { hole.release_mask(mut arena); s.release_surface(mut arena); return .Err(e) }
+                }
+            } else { .None }
+            let opts = photo.OffsetFillOptions {
+                search_radius: r.search_radius,
+                max_offsets: r.max_offsets,
+                icm_iters: r.icm_iters,
+                color_adapt: r.color_adapt,
+                diffusion: r.diffusion,
+                feather_px: r.feather_px,
+                max_roi_pixels: if r.max_roi_pixels == 0u64 { photo.RETOUCH_MAX_FILL_PIXELS } else { r.max_roi_pixels },
+            }
+            let tx = photo.TileTxV2.begin(s)
+            let fres = photo.smart_fill_typed(mut arena, mut s, hole, excl, opts, mut tx)
+            tx.release(mut arena)
+            hole.release_mask(mut arena)
+            photo.release_opt_mask(mut excl, mut arena)
+            let st = match fres {
+                .Ok(v) => v,
+                .Err(e) => { s.release_surface(mut arena); return .Err(pw_retouch_err(e)) }
+            }
+            let rr = worker_proto.PhotoRetouchRes {
+                surface: worker_proto.PhotoSurfaceRes { out_surface_tag: r.out_surface_tag, width: s.width, height: s.height, fmt: r.src.fmt, alpha_mode: r.src.alpha_mode },
+                affected_px: st.filled_px, fallback_px: st.fallback_px,
+                offsets_used: st.offsets_used, dominant_dx: st.dominant_dx, dominant_dy: st.dominant_dy,
+                cycles: st.poisson_cycles, final_residual: worker_proto.w4_fin_f32(st.poisson_residual, 0.0f32),
+            }
+            let dirty = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_DIRTY_ONLY) != 0u32
+            let eds = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_EMIT_DEFAULT_SOLID) != 0u32
+            .Ok(.EmitV2(pw_make_emit_v2(move s, .None, r.out_surface_tag, 0u32, pw_bdt_codec(r.bdt_codec), eds, dirty, .Retouch(move rr))))
+        }
+        .SpotHeal(r) => {
+            let _ = pw_charge_surface_tiles(mut budget, r.src, r.tile_refs.view_of())?
+            if r.hole_mask is .Some(hm) { let _ = pw_charge_surface_tiles(mut budget, hm, r.tile_refs.view_of())? }
+            if r.exclude_mask is .Some(em) { let _ = pw_charge_surface_tiles(mut budget, em, r.tile_refs.view_of())? }
+            let is_circle = (r.flags & worker_proto.PHOTO_SPOT_FLAG_CIRCLE) != 0u32
+            let dirty = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_DIRTY_ONLY) != 0u32
+            let eds = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_EMIT_DEFAULT_SOLID) != 0u32
+            if r.src.fmt != 0u8 {
+                // High-bit-depth surfaces support OffsetStats mask mode via smart_fill_typed.
+                if is_circle || r.mode != 0u8 {
+                    return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "circle/proximity/texture spot heal requires Rgba8"))
+                }
+                let .Some(hms) = r.hole_mask else {
+                    return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "missing hole_mask"))
+                }
+                let s = pw_load_v2(mut arena, r.src, r.tile_refs.view_of(), recs, true)?
+                let hole = match pw_load_mask(mut arena, hms, r.tile_refs.view_of(), recs) {
+                    .Ok(m) => move m,
+                    .Err(e) => { s.release_surface(mut arena); return .Err(e) }
+                }
+                let excl: Option<photo.MaskSurface> = if r.exclude_mask is .Some(ems) {
+                    match pw_load_mask(mut arena, ems, r.tile_refs.view_of(), recs) {
+                        .Ok(m) => .Some(move m),
+                        .Err(e) => { hole.release_mask(mut arena); s.release_surface(mut arena); return .Err(e) }
+                    }
+                } else { .None }
+                let tx = photo.TileTxV2.begin(s)
+                let fopts = photo.OffsetFillOptions { search_radius: r.search_radius, diffusion: r.diffusion }
+                let fres = photo.smart_fill_typed(mut arena, mut s, hole, excl, fopts, mut tx)
+                tx.release(mut arena)
+                hole.release_mask(mut arena)
+                photo.release_opt_mask(mut excl, mut arena)
+                let st = match fres { .Ok(v) => v, .Err(e) => { s.release_surface(mut arena); return .Err(pw_retouch_err(e)) } }
+                let rr = worker_proto.PhotoRetouchRes {
+                    surface: worker_proto.PhotoSurfaceRes { out_surface_tag: r.out_surface_tag, width: s.width, height: s.height, fmt: r.src.fmt, alpha_mode: r.src.alpha_mode },
+                    affected_px: st.filled_px, fallback_px: st.fallback_px, offsets_used: st.offsets_used,
+                    dominant_dx: st.dominant_dx, dominant_dy: st.dominant_dy, cycles: st.poisson_cycles,
+                    final_residual: worker_proto.w4_fin_f32(st.poisson_residual, 0.0f32),
+                }
+                return .Ok(.EmitV2(pw_make_emit_v2(move s, .None, r.out_surface_tag, 0u32, pw_bdt_codec(r.bdt_codec), eds, dirty, .Retouch(move rr))))
+            }
+            let s = pw_load_v1(mut arena, r.src, r.tile_refs.view_of(), recs)?
+            let sopts = photo.SpotHealOptions {
+                mode: match r.mode { 1u8 => .ProximityMatch, 2u8 => .CreateTexture, _ => .OffsetStats },
+                diffusion: r.diffusion, search_radius: r.search_radius, seed: r.seed,
+            }
+            let undo = photo.TileUndo.begin(s)
+            let hres = if is_circle {
+                photo.spot_heal_circle(mut arena, mut s, r.cx, r.cy, r.radius, r.hardness, sopts, mut undo)
+            } else {
+                let .Some(hms) = r.hole_mask else {
+                    undo.release(mut arena); s.release_surface(mut arena)
+                    return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "missing hole_mask"))
+                }
+                let hole = match pw_load_mask(mut arena, hms, r.tile_refs.view_of(), recs) {
+                    .Ok(m) => move m,
+                    .Err(e) => { undo.release(mut arena); s.release_surface(mut arena); return .Err(e) }
+                }
+                let excl: Option<photo.MaskSurface> = if r.exclude_mask is .Some(ems) {
+                    match pw_load_mask(mut arena, ems, r.tile_refs.view_of(), recs) {
+                        .Ok(m) => .Some(move m),
+                        .Err(e) => { hole.release_mask(mut arena); undo.release(mut arena); s.release_surface(mut arena); return .Err(e) }
+                    }
+                } else { .None }
+                let rr = photo.spot_heal_mask(mut arena, mut s, hole, excl, sopts, mut undo)
+                hole.release_mask(mut arena)
+                photo.release_opt_mask(mut excl, mut arena)
+                rr
+            }
+            undo.release(mut arena)
+            if hres is .Err(e) { s.release_surface(mut arena); return .Err(pw_retouch_err(e)) }
+            let rr = worker_proto.PhotoRetouchRes {
+                surface: worker_proto.PhotoSurfaceRes { out_surface_tag: r.out_surface_tag, width: s.width, height: s.height, fmt: 0u8, alpha_mode: 0u8 },
+            }
+            .Ok(.EmitV1(pw_make_emit_v1(move s, r.out_surface_tag, pw_bdt_codec(r.bdt_codec), eds, dirty, .Retouch(move rr))))
+        }
+        .Patch(r) => {
+            let _ = pw_charge_surface_tiles(mut budget, r.src, r.tile_refs.view_of())?
+            let _ = pw_charge_surface_tiles(mut budget, r.mask, r.tile_refs.view_of())?
+            let s = pw_load_v2(mut arena, r.src, r.tile_refs.view_of(), recs, true)?
+            let mask = match pw_load_mask(mut arena, r.mask, r.tile_refs.view_of(), recs) {
+                .Ok(m) => move m,
+                .Err(e) => { s.release_surface(mut arena); return .Err(e) }
+            }
+            let opts = photo.PatchOptions {
+                mode: if r.mode == 1u8 { .Destination } else { .Source },
+                diffusion: r.diffusion,
+                transparent: (r.flags & worker_proto.PHOTO_PATCH_FLAG_TRANSPARENT) != 0u32,
+                opacity: r.opacity,
+            }
+            let tx = photo.TileTxV2.begin(s)
+            let pres = photo.patch_apply_typed(mut arena, mut s, mask, r.dx, r.dy, opts, mut tx)
+            tx.release(mut arena)
+            mask.release_mask(mut arena)
+            let st = match pres { .Ok(v) => v, .Err(e) => { s.release_surface(mut arena); return .Err(pw_retouch_err(e)) } }
+            let dirty = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_DIRTY_ONLY) != 0u32
+            let eds = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_EMIT_DEFAULT_SOLID) != 0u32
+            .Ok(.EmitV2(pw_make_emit_v2(move s, .None, r.out_surface_tag, 0u32, pw_bdt_codec(r.bdt_codec), eds, dirty, .Retouch(pw_retouch_res_from_poisson(st)))))
+        }
+        .Poisson(r) => {
+            let _ = pw_charge_surface_tiles(mut budget, r.src, r.tile_refs.view_of())?
+            let _ = pw_charge_surface_tiles(mut budget, r.dst, r.tile_refs.view_of())?
+            let _ = pw_charge_surface_tiles(mut budget, r.mask, r.tile_refs.view_of())?
+            let src = pw_load_v2(mut arena, r.src, r.tile_refs.view_of(), recs, false)?
+            let dst = match pw_load_v2(mut arena, r.dst, r.tile_refs.view_of(), recs, true) {
+                .Ok(s) => move s,
+                .Err(e) => { src.release_surface(mut arena); return .Err(e) }
+            }
+            let mask = match pw_load_mask(mut arena, r.mask, r.tile_refs.view_of(), recs) {
+                .Ok(m) => move m,
+                .Err(e) => { dst.release_surface(mut arena); src.release_surface(mut arena); return .Err(e) }
+            }
+            let mb_req = if r.max_bytes == 0u64 { photo.POISSON_DEFAULT_MAX_BYTES } else { r.max_bytes }
+            let mb = if max_heap > 0u64 && max_heap < mb_req { max_heap } else { mb_req }
+            let cfg = photo.PoissonConfig {
+                mode: match r.mode { 1u8 => .Mixed, 2u8 => .Average, 3u8 => .Harmonic, _ => .Seamless },
+                max_cycles: r.max_cycles, max_levels: r.max_levels,
+                pre_smooth: r.pre_smooth, post_smooth: r.post_smooth, coarse_smooth: r.coarse_smooth,
+                tol: r.tol, screening: r.screening, mix_alpha: r.mix_alpha,
+                hdr: (r.flags & worker_proto.PHOTO_POISSON_FLAG_HDR) != 0u32,
+                max_abs: r.max_abs, max_bytes: mb,
+                smart_init: (r.flags & worker_proto.PHOTO_POISSON_FLAG_SMART_INIT) != 0u32,
+            }
+            let roi = photo.IRect.new(r.roi_x, r.roi_y, r.roi_w, r.roi_h)
+            let tx = photo.TileTxV2.begin(dst)
+            let pres = photo.poisson_blend_typed(mut arena, src, mut dst, mask, roi, r.src_dx, r.src_dy, cfg, r.opacity, mut tx)
+            tx.release(mut arena)
+            mask.release_mask(mut arena)
+            src.release_surface(mut arena)
+            let st = match pres { .Ok(v) => v, .Err(e) => { dst.release_surface(mut arena); return .Err(pw_poisson_err(e)) } }
+            let dirty = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_DIRTY_ONLY) != 0u32
+            let eds = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_EMIT_DEFAULT_SOLID) != 0u32
+            .Ok(.EmitV2(pw_make_emit_v2(move dst, .None, r.out_surface_tag, 0u32, pw_bdt_codec(r.bdt_codec), eds, dirty, .Retouch(pw_retouch_res_from_poisson(st)))))
+        }
+        .RedEye(r) => {
+            let _ = pw_charge_surface_tiles(mut budget, r.src, r.tile_refs.view_of())?
+            let s = pw_load_v2(mut arena, r.src, r.tile_refs.view_of(), recs, true)?
+            let opts = photo.RedEyeOptions {
+                pupil_size: r.pupil_size, darken_amount: r.darken_amount,
+                redness_threshold: r.redness_threshold,
+                preserve_specular: (r.flags & worker_proto.PHOTO_RED_EYE_FLAG_PRESERVE_SPECULAR) != 0u32,
+            }
+            let tx = photo.TileTxV2.begin(s)
+            let rres = photo.red_eye_remove_typed(mut arena, mut s, r.cx, r.cy, r.radius, opts, mut tx)
+            tx.release(mut arena)
+            let changed = match rres { .Ok(v) => v, .Err(e) => { s.release_surface(mut arena); return .Err(pw_retouch_err(e)) } }
+            let rr = worker_proto.PhotoRetouchRes {
+                surface: worker_proto.PhotoSurfaceRes { out_surface_tag: r.out_surface_tag, width: s.width, height: s.height, fmt: r.src.fmt, alpha_mode: r.src.alpha_mode },
+                affected_px: changed,
+            }
+            let dirty = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_DIRTY_ONLY) != 0u32
+            let eds = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_EMIT_DEFAULT_SOLID) != 0u32
+            .Ok(.EmitV2(pw_make_emit_v2(move s, .None, r.out_surface_tag, 0u32, pw_bdt_codec(r.bdt_codec), eds, dirty, .Retouch(move rr))))
+        }
+        .Filter(r) => {
+            let _ = pw_charge_surface_tiles(mut budget, r.src, r.tile_refs.view_of())?
+            if r.mask is .Some(ms) { let _ = pw_charge_surface_tiles(mut budget, ms, r.tile_refs.view_of())? }
+            let dirty = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_DIRTY_ONLY) != 0u32
+            let eds = (r.flags & worker_proto.PHOTO_RETOUCH_FLAG_EMIT_DEFAULT_SOLID) != 0u32
+            if r.adj.kind.is_filter() {
+                let s = pw_load_v1(mut arena, r.src, r.tile_refs.view_of(), recs)?
+                let mask: Option<photo.MaskSurface> = if r.mask is .Some(ms) {
+                    match pw_load_mask(mut arena, ms, r.tile_refs.view_of(), recs) {
+                        .Ok(m) => .Some(move m),
+                        .Err(e) => { s.release_surface(mut arena); return .Err(e) }
+                    }
+                } else { .None }
+                let undo = photo.TileUndo.begin(s)
+                photo.apply_filter(mut arena, mut s, r.adj, mask, mut undo)
+                undo.release(mut arena)
+                photo.release_opt_mask(mut mask, mut arena)
+                return .Ok(.EmitV1(pw_make_emit_v1(move s, r.out_surface_tag, pw_bdt_codec(r.bdt_codec), eds, dirty, .Surface)))
+            }
+            let lut_bytes = pw_read_data_ref(r.lut_data, recs, photo.BLUT_MAX_BYTES)?
+            let s = pw_load_v2(mut arena, r.src, r.tile_refs.view_of(), recs, true)?
+            let mask: Option<photo.MaskSurface> = if r.mask is .Some(ms) {
+                match pw_load_mask(mut arena, ms, r.tile_refs.view_of(), recs) {
+                    .Ok(m) => .Some(move m),
+                    .Err(e) => { s.release_surface(mut arena); return .Err(e) }
+                }
+            } else { .None }
+            let tx = photo.TileTxV2.begin(s)
+            let ares = photo.apply_adjustment_typed_with_lut(mut arena, mut s, r.adj, lut_bytes.view_of(), mask, mut tx)
+            tx.release(mut arena)
+            photo.release_opt_mask(mut mask, mut arena)
+            if ares is .Err(_) {
+                s.release_surface(mut arena)
+                return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_UNSUPPORTED_FMT, "typed adjustment failed or unsupported format"))
+            }
+            .Ok(.EmitV2(pw_make_emit_v2(move s, .None, r.out_surface_tag, 0u32, pw_bdt_codec(r.bdt_codec), eds, dirty, .Surface)))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `PhotoWorker` engine
+// ---------------------------------------------------------------------------
+
+/// Stateful, sans-I/O `photo` worker engine (`mod_id = 1`).
+pub struct PhotoWorker {
+    priv shell: worker_proto.WorkerShell
+    priv shell_ids: Vec<u32> = []
+    priv jobs: Vec<PwJob> = []
+    priv arena: photo.TileArena
+    priv bpc_cache: cms.BpcCache
+    priv recent_cancelled: [u32; 16] = [0u32; 16]
+    priv cancel_cursor: u64 = 0u64
+}
+
+pub fn PhotoWorker.new(cfg: worker_proto.BdwInitCfg) -> PhotoWorker {
+    let acap = if cfg.max_heap_bytes == 0u64 {
+        PW_DEFAULT_ARENA_BYTES
+    } else {
+        let h = pw_job_ram_cap(cfg.max_heap_bytes)
+        if h < 16_777_216u64 { 16_777_216u64 } else { h }
+    }
+    let arena = photo.TileArena.new(acap, 0u64)
+    if cfg.max_heap_bytes >= 33_554_432u64 {
+        arena.pool.set_max_committed_bytes(cfg.max_heap_bytes)
+    }
+    PhotoWorker {
+        shell: worker_proto.WorkerShell.new(.Photo, cfg),
+        arena: move arena,
+        bpc_cache: cms.BpcCache.new(),
+    }
+}
+
+pub fn PhotoWorker.live_bytes(w: PhotoWorker) -> u64 {
+    let acc = std.u64.saturating_add(w.shell.live_bytes(), w.arena.stats().resident_bytes)
+    for i in 0u64..w.jobs.len() {
+        acc = std.u64.saturating_add(acc, w.jobs[i].payload_bytes)
+        acc = std.u64.saturating_add(acc, pw_phase_extra_bytes(w.jobs[i].phase))
+    }
+    acc
+}
+
+pub fn PhotoWorker.active_jobs(w: PhotoWorker) -> u64 {
+    w.shell.active_jobs() + w.jobs.len()
+}
+
+/// Returns `true` if the worker's `TileArena` holds any unreleased tiles or surfaces.
+pub fn PhotoWorker.arena_has_leaks(w: PhotoWorker) -> bool {
+    w.arena.has_leaks()
+}
+
+/// Returns the count of live `TileArena` entries.
+pub fn PhotoWorker.arena_leak_count(w: PhotoWorker) -> u64 {
+    w.arena.leak_count()
+}
+
+priv fn pw_find_job(w: PhotoWorker, job_id: u32) -> Option<u64> {
+    for i in 0u64..w.jobs.len() {
+        if w.jobs[i].job_id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pw_has_shell_id(w: PhotoWorker, job_id: u32) -> bool {
+    for i in 0u64..w.shell_ids.len() {
+        if w.shell_ids[i] == job_id { return true }
+    }
+    false
+}
+
+priv fn pw_take_job(mut jobs: Vec<PwJob>, idx: u64) -> Option<PwJob> {
+    let n = jobs.len()
+    if idx >= n { return .None }
+    let last = jobs.pop() catch { std.NotFound { .. } => return .None }
+    if idx == n - 1u64 { return .Some(move last) }
+    .Some(std.mem.replace(mut jobs[idx], move last))
+}
+
+priv fn pw_drop_shell_id(mut w: PhotoWorker, job_id: u32) {
+    let n = w.shell_ids.len()
+    for i in 0u64..n {
+        if w.shell_ids[i] == job_id {
+            let last = w.shell_ids.pop() catch { std.NotFound { .. } => return }
+            if i < n - 1u64 {
+                w.shell_ids[i] = last
+            }
+            return
+        }
+    }
+}
+
+priv fn pw_clear_cancelled(mut w: PhotoWorker, job_id: u32) -> bool {
+    let found = false
+    for i in 0u64..PW_CANCEL_RING {
+        if w.recent_cancelled[i] == job_id {
+            w.recent_cancelled[i] = 0u32
+            found = true
+        }
+    }
+    found
+}
+
+priv fn pw_record_cancelled(mut w: PhotoWorker, job_id: u32) {
+    w.recent_cancelled[w.cancel_cursor] = job_id
+    w.cancel_cursor = (w.cancel_cursor + 1u64) % PW_CANCEL_RING
+}
+
+priv fn pw_decode_req(op: u32, payload: [u8]) -> Result<(PwReq, Vec<u64>), str> {
+    let ids: Vec<u64> = []
+    match op {
+        0x0001_0001u32 => {
+            let .Ok(r) = worker_proto.decode_photo_stack_req(payload) else { return .Err("malformed PhotoStackReq") }
+            pw_push_tile_scratch(mut ids, r.tile_refs.view_of())
+            .Ok((.Stack(move r), pw_sort_dedup_u64(move ids)))
+        }
+        0x0001_0002u32 => {
+            let .Ok(r) = worker_proto.decode_photo_convert_req(payload) else { return .Err("malformed PhotoConvertProfileReq") }
+            pw_push_data_scratch(mut ids, r.src_profile)
+            pw_push_data_scratch(mut ids, r.dst_profile)
+            pw_push_tile_scratch(mut ids, r.tile_refs.view_of())
+            .Ok((.Convert(move r), pw_sort_dedup_u64(move ids)))
+        }
+        0x0001_0003u32 => {
+            let .Ok(r) = worker_proto.decode_photo_bake_lut_req(payload) else { return .Err("malformed PhotoBakeLutReq") }
+            pw_push_data_scratch(mut ids, r.src_profile)
+            pw_push_data_scratch(mut ids, r.dst_profile)
+            pw_push_data_scratch(mut ids, r.proof_profile)
+            .Ok((.BakeLut(move r), pw_sort_dedup_u64(move ids)))
+        }
+        0x0001_0004u32 => {
+            let .Ok(r) = worker_proto.decode_photo_quantize_req(payload) else { return .Err("malformed PhotoQuantizeReq") }
+            pw_push_tile_scratch(mut ids, r.tile_refs.view_of())
+            .Ok((.Quantize(move r), pw_sort_dedup_u64(move ids)))
+        }
+        0x0001_0005u32 => {
+            let .Ok(r) = worker_proto.decode_photo_bitmap_req(payload) else { return .Err("malformed PhotoBitmapReq") }
+            pw_push_tile_scratch(mut ids, r.tile_refs.view_of())
+            .Ok((.Bitmap(move r), pw_sort_dedup_u64(move ids)))
+        }
+        0x0001_0006u32 => {
+            let .Ok(r) = worker_proto.decode_photo_smart_fill_req(payload) else { return .Err("malformed PhotoSmartFillReq") }
+            pw_push_tile_scratch(mut ids, r.tile_refs.view_of())
+            .Ok((.SmartFill(move r), pw_sort_dedup_u64(move ids)))
+        }
+        0x0001_0007u32 => {
+            let .Ok(r) = worker_proto.decode_photo_spot_heal_req(payload) else { return .Err("malformed PhotoSpotHealReq") }
+            pw_push_tile_scratch(mut ids, r.tile_refs.view_of())
+            .Ok((.SpotHeal(move r), pw_sort_dedup_u64(move ids)))
+        }
+        0x0001_0008u32 => {
+            let .Ok(r) = worker_proto.decode_photo_patch_req(payload) else { return .Err("malformed PhotoPatchReq") }
+            pw_push_tile_scratch(mut ids, r.tile_refs.view_of())
+            .Ok((.Patch(move r), pw_sort_dedup_u64(move ids)))
+        }
+        0x0001_0009u32 => {
+            let .Ok(r) = worker_proto.decode_photo_poisson_req(payload) else { return .Err("malformed PhotoPoissonBlendReq") }
+            pw_push_tile_scratch(mut ids, r.tile_refs.view_of())
+            .Ok((.Poisson(move r), pw_sort_dedup_u64(move ids)))
+        }
+        0x0001_000Au32 => {
+            let .Ok(r) = worker_proto.decode_photo_red_eye_req(payload) else { return .Err("malformed PhotoRedEyeReq") }
+            pw_push_tile_scratch(mut ids, r.tile_refs.view_of())
+            .Ok((.RedEye(move r), pw_sort_dedup_u64(move ids)))
+        }
+        0x0001_000Bu32 => {
+            let .Ok(r) = worker_proto.decode_photo_filter_req(payload) else { return .Err("malformed PhotoHeavyFilterReq") }
+            pw_push_data_scratch(mut ids, r.lut_data)
+            pw_push_tile_scratch(mut ids, r.tile_refs.view_of())
+            .Ok((.Filter(move r), pw_sort_dedup_u64(move ids)))
+        }
+        _ => .Err("unsupported photo op"),
+    }
+}
+
+pub fn PhotoWorker.submit(
+    mut w: PhotoWorker,
+    job_id: u32,
+    op: u32,
+    flags: u32,
+    payload: [u8],
+) -> u32 needs { worker_proto.JobSink } {
+    if !worker_proto.is_photo_w4_op(op) {
+        if pw_find_job(w, job_id) is .Some(_) {
+            pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "duplicate job_id")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        let rc = w.shell.submit(job_id, op, flags, payload)
+        if rc == worker_proto.WORKER_STATUS_OK {
+            let _ = pw_clear_cancelled(mut w, job_id)
+            w.shell_ids.push(job_id)
+        }
+        return rc
+    }
+    if job_id == 0u32 {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid job_id 0")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ worker_proto.BDWK_FLAG_MASK.to_u32())) != 0u32 {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "unknown submit flags")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if payload.len() > worker_proto.W4_MAX_FRAME_PAYLOAD_BYTES {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "submit payload exceeds frame limit")
+        return worker_proto.WORKER_STATUS_TOO_LARGE
+    }
+    if (pw_find_job(w, job_id) is .Some(_)) || pw_has_shell_id(w, job_id) {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "duplicate job_id")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if w.jobs.len() >= PW_MAX_JOBS {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "photo job queue full")
+        return worker_proto.WORKER_STATUS_OOM
+    }
+    let max_heap = w.shell.cfg.max_heap_bytes
+    if max_heap > 0u64 && std.u64.saturating_add(w.live_bytes(), payload.len()) > max_heap {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "photo memory budget exceeded")
+        return worker_proto.WORKER_STATUS_OOM
+    }
+    let (req, needed) = match pw_decode_req(op, payload) {
+        .Ok(pair) => pair,
+        .Err(msg) => {
+            pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, msg)
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+    }
+    let fetch = PwFetch { needed_ids: move needed, ram_cap: pw_stage_ram_cap(max_heap) }
+    let _ = pw_clear_cancelled(mut w, job_id)
+    w.jobs.push(PwJob { job_id, payload_bytes: payload.len(), phase: .Fetch { req: move req, fetch: move fetch } })
+    worker_proto.WORKER_STATUS_OK
+}
+
+priv fn pw_step_phase(
+    job_id: u32,
+    move phase_in: PwPhase,
+    mut arena: photo.TileArena,
+    mut bpc_cache: cms.BpcCache,
+    max_heap: u64,
+    budget_ms: u32,
+) -> (u32, PwPhase) needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let t0 = worker_proto.JobSink.now_ms()
+    let phase = move phase_in
+    // Iterative transition across Fetch -> Run -> Emit within one step budget.
+    for _turn in 0u32..4u32 {
+        if worker_proto.JobSink.is_cancelled(job_id) {
+            pw_release_phase(move phase, mut arena)
+            return (worker_proto.BDW_STEP_CANCELLED, .Empty)
+        }
+        match move phase {
+            .Empty => return (worker_proto.BDW_STEP_ERR, .Empty),
+            .Fetch { req, fetch } => {
+                let f = move fetch
+                match pw_fetch_step(mut f, job_id) {
+                    .Ok(false) => return (worker_proto.BDW_STEP_NEED_SCRATCH, .Fetch { req: move req, fetch: move f }),
+                    .Err((st, code, m)) => {
+                        pw_emit_err(job_id, st, code, m)
+                        return (worker_proto.BDW_STEP_ERR, .Empty)
+                    }
+                    .Ok(true) => {}
+                }
+                let recs = std.mem.replace(mut f.recs, [])
+                match pw_start_req(move req, recs.view_of(), mut arena, mut bpc_cache, max_heap) {
+                    .Ok(next) => { phase = move next }
+                    .Err((st, code, m)) => {
+                        pw_emit_err(job_id, st, code, m)
+                        return (worker_proto.BDW_STEP_ERR, .Empty)
+                    }
+                }
+            }
+            .RunStack(rs_in) => {
+                let rs = move rs_in
+                let done_here = 0u64
+                let state = worker_proto.StepState.More
+                while done_here < PW_MAX_TILES_PER_STEP {
+                    if worker_proto.JobSink.is_cancelled(job_id) {
+                        rs.job.cancel(mut arena)
+                        pw_release_v2_vec(mut rs.layers, mut arena)
+                        return (worker_proto.BDW_STEP_CANCELLED, .Empty)
+                    }
+                    state = rs.job.step(mut arena, rs.layers.view_of(), 1u64)
+                    done_here += 1u64
+                    if !(state is .More) { break }
+                    if budget_ms <= 1u32 { break }
+                    if worker_proto.JobSink.now_ms() - t0 >= budget_ms.to_f64() { break }
+                }
+                let (d, tot) = rs.job.progress()
+                pw_emit_progress(job_id, d, tot)
+                if state is .More {
+                    return (worker_proto.BDW_STEP_MORE, .RunStack(move rs))
+                }
+                if state is .Cancelled {
+                    rs.job.cancel(mut arena)
+                    pw_release_v2_vec(mut rs.layers, mut arena)
+                    return (worker_proto.BDW_STEP_CANCELLED, .Empty)
+                }
+                let res = rs.job.take_result(mut arena)
+                pw_release_v2_vec(mut rs.layers, mut arena)
+                match res {
+                    .Ok(out) => {
+                        let ev = pw_make_emit_v2(move out, .None, rs.out_tag, 0u32, rs.bdt_codec, rs.emit_default_solid, false, .Surface)
+                        if budget_ms <= 1u32 { return (worker_proto.BDW_STEP_MORE, .EmitV2(move ev)) }
+                        phase = .EmitV2(move ev)
+                    }
+                    .Err(e) => {
+                        let (st, code, m) = pw_stack_err(e)
+                        pw_emit_err(job_id, st, code, m)
+                        return (worker_proto.BDW_STEP_ERR, .Empty)
+                    }
+                }
+            }
+            .RunConvert(rc_in) => {
+                let rc = move rc_in
+                let done_here = 0u64
+                let state = worker_proto.StepState.More
+                while done_here < PW_MAX_TILES_PER_STEP {
+                    if worker_proto.JobSink.is_cancelled(job_id) {
+                        rc.job.cancel(mut arena)
+                        rc.src.release_surface(mut arena)
+                        return (worker_proto.BDW_STEP_CANCELLED, .Empty)
+                    }
+                    state = rc.job.step(mut arena, rc.src, 1u64)
+                    done_here += 1u64
+                    if !(state is .More) { break }
+                    if budget_ms <= 1u32 { break }
+                    if worker_proto.JobSink.now_ms() - t0 >= budget_ms.to_f64() { break }
+                }
+                let (d, tot) = rc.job.progress()
+                pw_emit_progress(job_id, d, tot)
+                if state is .More {
+                    return (worker_proto.BDW_STEP_MORE, .RunConvert(move rc))
+                }
+                if state is .Cancelled {
+                    rc.job.cancel(mut arena)
+                    rc.src.release_surface(mut arena)
+                    return (worker_proto.BDW_STEP_CANCELLED, .Empty)
+                }
+                let res = rc.job.take_result(mut arena)
+                rc.src.release_surface(mut arena)
+                match res {
+                    .Ok(out) => {
+                        let adef_u8 = out.alpha_default_u8()
+                        let ev = pw_make_emit_v2(move out.surface, move out.alpha_plane, rc.out_tag, rc.out_alpha_tag, rc.bdt_codec, rc.emit_default_solid, false, .Surface)
+                        ev.res.alpha_default_u8 = adef_u8
+                        if budget_ms <= 1u32 { return (worker_proto.BDW_STEP_MORE, .EmitV2(move ev)) }
+                        phase = .EmitV2(move ev)
+                    }
+                    .Err(e) => {
+                        let (st, code, m) = pw_cms_err(e)
+                        pw_emit_err(job_id, st, code, m)
+                        return (worker_proto.BDW_STEP_ERR, .Empty)
+                    }
+                }
+            }
+            .RunLut(rl_in) => {
+                let rl = move rl_in
+                let done_here = 0u32
+                let step_sz = if budget_ms <= 1u32 || rl.grid >= 49u32 { 1u32 } else { 4u32 }
+                let state = worker_proto.StepState.More
+                while done_here < PW_MAX_LUT_SLICES_PER_STEP {
+                    if worker_proto.JobSink.is_cancelled(job_id) {
+                        rl.job.cancel()
+                        return (worker_proto.BDW_STEP_CANCELLED, .Empty)
+                    }
+                    state = rl.job.step(step_sz)
+                    done_here += step_sz
+                    if !(state is .More) { break }
+                    if budget_ms <= 1u32 { break }
+                    if worker_proto.JobSink.now_ms() - t0 >= budget_ms.to_f64() { break }
+                }
+                let (d, tot) = rl.job.progress()
+                pw_emit_progress(job_id, d.to_u64(), tot.to_u64())
+                if state is .More {
+                    return (worker_proto.BDW_STEP_MORE, .RunLut(move rl))
+                }
+                if state is .Cancelled {
+                    rl.job.cancel()
+                    return (worker_proto.BDW_STEP_CANCELLED, .Empty)
+                }
+                match rl.job.take_blut_bytes() {
+                    .Ok(bytes) => {
+                        let el = pw_make_emit_lut(rl.kind, rl.delivery, 3u8, rl.shaper, rl.grid, 0u32, 0u32, 0u32, 0u32, move bytes)
+                        phase = .EmitLut(move el)
+                    }
+                    .Err(e) => {
+                        let (st, code, m) = pw_cms_err(e)
+                        pw_emit_err(job_id, st, code, m)
+                        return (worker_proto.BDW_STEP_ERR, .Empty)
+                    }
+                }
+            }
+            .EmitV2(ev_in) => {
+                let ev = move ev_in
+                let rc = pw_step_emit_v2(job_id, mut ev, mut arena, budget_ms, t0)
+                if rc == worker_proto.BDW_STEP_MORE { return (rc, .EmitV2(move ev)) }
+                pw_release_opt_v2(mut ev.surf, mut arena)
+                pw_release_opt_v2(mut ev.alpha, mut arena)
+                return (rc, .Empty)
+            }
+            .EmitV1(ev_in) => {
+                let ev = move ev_in
+                let rc = pw_step_emit_v1(job_id, mut ev, mut arena, budget_ms, t0)
+                if rc == worker_proto.BDW_STEP_MORE { return (rc, .EmitV1(move ev)) }
+                photo.release_opt_surface(mut ev.surf, mut arena)
+                return (rc, .Empty)
+            }
+            .EmitLut(el_in) => {
+                let el = move el_in
+                let rc = pw_step_emit_lut(job_id, mut el)
+                if rc == worker_proto.BDW_STEP_MORE { return (rc, .EmitLut(move el)) }
+                return (rc, .Empty)
+            }
+        }
+    }
+    (worker_proto.BDW_STEP_MORE, move phase)
+}
+
+pub fn PhotoWorker.step(
+    mut w: PhotoWorker,
+    job_id: u32,
+    budget_ms: u32,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if pw_clear_cancelled(mut w, job_id) {
+        return worker_proto.BDW_STEP_CANCELLED
+    }
+    let .Some(idx) = pw_find_job(w, job_id) else {
+        let rc = w.shell.step(job_id, budget_ms)
+        if rc == worker_proto.BDW_STEP_DONE || rc == worker_proto.BDW_STEP_ERR || rc == worker_proto.BDW_STEP_CANCELLED {
+            pw_drop_shell_id(mut w, job_id)
+        }
+        return rc
+    }
+    let .Some(job) = pw_take_job(mut w.jobs, idx) else { return worker_proto.BDW_STEP_ERR }
+    if worker_proto.JobSink.is_cancelled(job_id) {
+        pw_release_phase(move job.phase, mut w.arena)
+        if w.jobs.is_empty() { let _ = w.arena.pool.release_empty() }
+        return worker_proto.BDW_STEP_CANCELLED
+    }
+    if job.scratch_failed {
+        let st = if job.scratch_fail_status != 0u32 { job.scratch_fail_status } else { worker_proto.WORKER_STATUS_IO }
+        pw_release_phase(move job.phase, mut w.arena)
+        if w.jobs.is_empty() { let _ = w.arena.pool.release_empty() }
+        pw_emit_err(job_id, st, worker_proto.ERR_WORKER_SCRATCH_FAILED, "scratch operation failed")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let max_heap = w.shell.cfg.max_heap_bytes
+    let pbytes = job.payload_bytes
+    let (rc, next_phase) = pw_step_phase(job_id, move job.phase, mut w.arena, mut w.bpc_cache, max_heap, budget_ms)
+    if rc == worker_proto.BDW_STEP_MORE || rc == worker_proto.BDW_STEP_NEED_SCRATCH {
+        w.jobs.push(PwJob { job_id, payload_bytes: pbytes, phase: move next_phase })
+    } else {
+        pw_release_phase(move next_phase, mut w.arena)
+        if w.jobs.is_empty() { let _ = w.arena.pool.release_empty() }
+    }
+    rc
+}
+
+pub fn PhotoWorker.feed(
+    mut w: PhotoWorker,
+    job_id: u32,
+    kind: u32,
+    payload: [u8],
+) -> u32 needs { worker_proto.JobSink } {
+    if worker_proto.validate_bdw_feed(kind, payload) is .Err(_) {
+        pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed feed payload")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    let .Some(idx) = pw_find_job(w, job_id) else {
+        return w.shell.feed(job_id, kind, payload)
+    }
+    if kind == worker_proto.BDW_FEED_SCRATCH_FAIL {
+        let st = match worker_proto.decode_feed_scratch_fail(payload) {
+            .Ok(f) => if f.status != 0u32 { f.status } else { worker_proto.WORKER_STATUS_IO },
+            .Err(_) => worker_proto.WORKER_STATUS_IO,
+        }
+        w.jobs[idx].scratch_failed = true
+        w.jobs[idx].scratch_fail_status = st
+        return worker_proto.WORKER_STATUS_OK
+    }
+    if kind == worker_proto.BDW_FEED_SCRATCH_DATA {
+        let .Ok(fd) = worker_proto.decode_feed_scratch_data(payload) else {
+            pw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed SCRATCH_DATA payload")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        let .Some(job) = pw_take_job(mut w.jobs, idx) else { return worker_proto.WORKER_STATUS_ERR }
+        let pbytes = job.payload_bytes
+        let sf = job.scratch_failed
+        let sfs = job.scratch_fail_status
+        let rc = worker_proto.WORKER_STATUS_OK
+        let next_phase: PwPhase = match move job.phase {
+            .Fetch { req, fetch } => {
+                let f = move fetch
+                pw_fetch_feed(mut f, fd.scratch_id, move fd.bdt2)
+                .Fetch { req: move req, fetch: move f }
+            }
+            other => {
+                rc = worker_proto.WORKER_STATUS_BAD_ARG
+                other
+            }
+        }
+        w.jobs.push(PwJob { job_id, payload_bytes: pbytes, scratch_failed: sf, scratch_fail_status: sfs, phase: move next_phase })
+        if rc != worker_proto.WORKER_STATUS_OK {
+            pw_emit_err(job_id, rc, worker_proto.ERR_WORKER_BAD_ARG, "unexpected SCRATCH_DATA outside fetch phase")
+        }
+        return rc
+    }
+    worker_proto.WORKER_STATUS_OK
+}
+
+pub fn PhotoWorker.cancel(mut w: PhotoWorker, job_id: u32) -> u32 {
+    if pw_find_job(w, job_id) is .Some(idx) {
+        let .Some(job) = pw_take_job(mut w.jobs, idx) else { return worker_proto.WORKER_STATUS_NOT_FOUND }
+        pw_release_phase(move job.phase, mut w.arena)
+        if w.jobs.is_empty() { let _ = w.arena.pool.release_empty() }
+        pw_record_cancelled(mut w, job_id)
+        return worker_proto.WORKER_STATUS_OK
+    }
+    let rc = w.shell.cancel(job_id)
+    if rc == worker_proto.WORKER_STATUS_OK {
+        pw_drop_shell_id(mut w, job_id)
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests (zero FFI, runs with plain clang)
+// ---------------------------------------------------------------------------
+
+priv struct PwTestEvt {
+    kind: u32
+    payload: Vec<u8>
+}
+
+priv struct PwTestSink {
+    now: f64 = 10.0
+    bp_remaining: u32 = 0u32
+    events: Vec<PwTestEvt> = []
+}
+
+priv layer PwTestSinkLayer(h: u64): worker_proto.JobSink {
+    fn now_ms() -> f64 {
+        let .Some(s) = std.hot.try_box_take<PwTestSink>(h) else { return 0.0 }
+        let t = s.now
+        s.now = t + 0.25
+        let _ = std.hot.try_box_put<PwTestSink>(h, move s)
+        t
+    }
+    fn rand_u64() -> u64 { 0x1122_3344_5566_7788u64 }
+    fn is_cancelled(_job_id: u32) -> bool { false }
+    fn emit(kind: u32, _job_id: u32, payload: [u8]) -> worker_proto.EmitStatus {
+        let .Some(s) = std.hot.try_box_take<PwTestSink>(h) else { return .Err }
+        s.events.push(PwTestEvt { kind, payload: pw_copy_vec(payload) })
+        let st: worker_proto.EmitStatus = if (kind == worker_proto.BDW_EMIT_SCRATCH_PUT || kind == worker_proto.BDW_EMIT_HOST_BUF_PUT) && s.bp_remaining > 0u32 {
+            s.bp_remaining -= 1u32
+            .Backpressure
+        } else { .Ok }
+        let _ = std.hot.try_box_put<PwTestSink>(h, move s)
+        st
+    }
+}
+
+priv fn pw_test_take(h: u64) -> Vec<PwTestEvt> {
+    let .Some(s) = std.hot.try_box_take<PwTestSink>(h) else { return [] }
+    let out = std.mem.replace(mut s.events, [])
+    let _ = std.hot.try_box_put<PwTestSink>(h, move s)
+    out
+}
+
+priv fn pw_test_drive(
+    mut wk: PhotoWorker,
+    sh: u64,
+    job_id: u32,
+    budget_ms: u32,
+    scratch: [PwStagedRec],
+    mut out_tiles: Vec<worker_proto.ScratchPut>,
+    mut out_hbufs: Vec<Vec<u8>>,
+) -> (u32, Vec<u8>) needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let done_pl: Vec<u8> = []
+    let guard = 0u32
+    while guard < 128u32 {
+        guard += 1u32
+        let rc = wk.step(job_id, budget_ms)
+        let evs = pw_test_take(sh)
+        for i in 0u64..evs.len() {
+            let k = evs[i].kind
+            if k == worker_proto.BDW_EMIT_NEED_SCRATCH_REQ {
+                let .Ok(ids) = worker_proto.decode_scratch_ids(evs[i].payload.view_of()) else { assert false; return (2u32, []) }
+                for j in 0u64..ids.len() {
+                    let .Some(ri) = pw_find_rec(scratch, ids[j]) else { assert false; return (2u32, []) }
+                    let .Ok(fp) = worker_proto.encode_feed_scratch_data(ids[j], scratch[ri].data.view_of()) else { assert false; return (2u32, []) }
+                    assert wk.feed(job_id, worker_proto.BDW_FEED_SCRATCH_DATA, fp.view_of()) == worker_proto.WORKER_STATUS_OK
+                }
+            } else if k == worker_proto.BDW_EMIT_SCRATCH_PUT {
+                let .Ok(sp) = worker_proto.decode_scratch_put(evs[i].payload.view_of()) else { assert false; return (2u32, []) }
+                out_tiles.push(move sp)
+            } else if k == worker_proto.BDW_EMIT_HOST_BUF_PUT {
+                out_hbufs.push(pw_copy_vec(evs[i].payload.view_of()))
+            } else if k == worker_proto.BDW_EMIT_DONE {
+                done_pl = pw_copy_vec(evs[i].payload.view_of())
+            }
+        }
+        if rc != worker_proto.BDW_STEP_MORE && rc != worker_proto.BDW_STEP_NEED_SCRATCH {
+            return (rc, move done_pl)
+        }
+    }
+    assert false
+    (worker_proto.BDW_STEP_ERR, [])
+}
+
+priv fn pw_test_solid_rgba8(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let px: [u8; 16] = [r, g, b, a, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let .Ok(v) = photo.encode_bdt2_solid(.Rgba8, .Straight, px, false, false, 0u8) else { assert false; return [] }
+    v
+}
+
+test "worker_photo_core.heavy: stack (12 modes), convert_profile, bake_lut, quantize, bitmap (6 shapes), 0 leaks" {
+    let bs = worker_proto.MemByteStore.new()
+    let .Ok(sh) = std.hot.try_box_new<PwTestSink>(PwTestSink {}) else { assert false; return }
+    let wk = PhotoWorker.new(worker_proto.BdwInitCfg { max_heap_bytes: 134_217_728u64 })
+
+    // Build 3 solid RGBA8 tiles + 1 gradient RGBA8 tile.
+    let grad = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    for y in 0u64..32u64 {
+        for x in 0u64..32u64 {
+            let off = (y * 256u64 + x) * 4u64
+            grad[off] = (x * 8u64).to_u8()
+            grad[off + 1u64] = (y * 8u64).to_u8()
+            grad[off + 2u64] = 128u8
+            grad[off + 3u64] = if x == 0u64 && y == 0u64 { 0u8 } else { 200u8 }
+        }
+    }
+    let .Ok(grad_bdt) = photo.encode_bdt2_scratch(grad.view_of(), .Rgba8, .Straight) else { assert false; return }
+    let scratch: Vec<PwStagedRec> = [
+        PwStagedRec { scratch_id: 1u64, data: pw_test_solid_rgba8(20u8, 40u8, 60u8, 255u8) },
+        PwStagedRec { scratch_id: 2u64, data: pw_test_solid_rgba8(100u8, 120u8, 140u8, 255u8) },
+        PwStagedRec { scratch_id: 3u64, data: pw_test_solid_rgba8(200u8, 220u8, 240u8, 255u8) },
+        PwStagedRec { scratch_id: 4u64, data: move grad_bdt },
+    ]
+    let jid = 1u32
+    provide { worker_proto.MemByteStoreLayer(bs), PwTestSinkLayer(sh) } {
+        // Common shell OP_ECHO still works.
+        assert wk.submit(jid, worker_proto.OP_ECHO, 0u32, [7u8, 8u8]) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(jid, 10u32) == worker_proto.BDW_STEP_DONE
+        let _ = pw_test_take(sh)
+        jid += 1u32
+
+        // 1. Stack: all 12 statistical modes + None (0..=12).
+        let sp1 = worker_proto.W4SurfaceSpec { surface_tag: 1u32, width: 16u32, height: 16u32 }
+        let sp2 = worker_proto.W4SurfaceSpec { surface_tag: 2u32, width: 16u32, height: 16u32 }
+        let sp3 = worker_proto.W4SurfaceSpec { surface_tag: 3u32, width: 16u32, height: 16u32 }
+        for m in 0u8..13u8 {
+            let req = worker_proto.PhotoStackReq {
+                mode: m, out_surface_tag: 10u32,
+                flags: worker_proto.PHOTO_STACK_FLAG_EMIT_DEFAULT_SOLID,
+                layers: [sp1, sp2, sp3],
+                tile_refs: [
+                    worker_proto.PsdWriteTileRef { surface_tag: 1u32, tx: 0i32, ty: 0i32, scratch_id: 1u64 },
+                    worker_proto.PsdWriteTileRef { surface_tag: 2u32, tx: 0i32, ty: 0i32, scratch_id: 2u64 },
+                    worker_proto.PsdWriteTileRef { surface_tag: 3u32, tx: 0i32, ty: 0i32, scratch_id: 3u64 },
+                ],
+            }
+            let .Ok(pl) = worker_proto.encode_photo_stack_req(req) else { assert false; return }
+            assert wk.submit(jid, worker_proto.OP_PHOTO_STACK, 0u32, pl.view_of()) == worker_proto.WORKER_STATUS_OK
+            let ot: Vec<worker_proto.ScratchPut> = []
+            let oh: Vec<Vec<u8>> = []
+            let (rc, dp) = pw_test_drive(mut wk, sh, jid, 1u32, scratch.view_of(), mut ot, mut oh)
+            assert rc == worker_proto.BDW_STEP_DONE && ot.len() == 1u64
+            let .Ok(sr) = worker_proto.decode_photo_surface_res(dp.view_of()) else { assert false; return }
+            assert sr.emitted_tiles == 1u64 && sr.out_surface_tag == 10u32
+            if m == 5u8 {
+                // Median of (20, 100, 200) == 100.
+                let .Ok((_meta, raw)) = photo.decode_bdt2(ot[0u64].bdt2.view_of()) else { assert false; return }
+                assert raw[0u64] == 100u8 && raw[1u64] == 120u8 && raw[2u64] == 140u8
+            }
+            assert !wk.arena_has_leaks()
+            jid += 1u32
+        }
+
+        // 2. ConvertProfile: sRGB Rgba8 -> Gray8 with extracted alpha plane + backpressure.
+        if std.hot.try_box_take<PwTestSink>(sh) is .Some(st) {
+            st.bp_remaining = 1u32
+            let _ = std.hot.try_box_put<PwTestSink>(sh, move st)
+        }
+        let gsp = worker_proto.W4SurfaceSpec { surface_tag: 4u32, width: 32u32, height: 32u32 }
+        let creq = worker_proto.PhotoConvertProfileReq {
+            src: gsp, dst_fmt: doc.PixelFormat.Gray8.to_u8(),
+            out_surface_tag: 20u32, out_alpha_surface_tag: 21u32,
+            flags: worker_proto.PHOTO_CONV_FLAGS_DEFAULT | worker_proto.PHOTO_CONV_FLAG_EXTRACT_ALPHA | worker_proto.PHOTO_CONV_FLAG_EMIT_DEFAULT_SOLID,
+            src_profile: worker_proto.W4DataRef.builtin("srgb"),
+            dst_profile: worker_proto.W4DataRef.builtin("gray-2.2"),
+            tile_refs: [worker_proto.PsdWriteTileRef { surface_tag: 4u32, tx: 0i32, ty: 0i32, scratch_id: 4u64 }],
+        }
+        let .Ok(cpl) = worker_proto.encode_photo_convert_req(creq) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_PHOTO_CONVERT_PROFILE, 0u32, cpl.view_of()) == worker_proto.WORKER_STATUS_OK
+        let cot: Vec<worker_proto.ScratchPut> = []
+        let coh: Vec<Vec<u8>> = []
+        let (crc, cdp) = pw_test_drive(mut wk, sh, jid, 40u32, scratch.view_of(), mut cot, mut coh)
+        assert crc == worker_proto.BDW_STEP_DONE && cot.len() == 2u64
+        let .Ok(cres) = worker_proto.decode_photo_surface_res(cdp.view_of()) else { assert false; return }
+        assert (cres.flags & worker_proto.PHOTO_RES_FLAG_HAS_ALPHA_PLANE) != 0u32
+        assert cres.emitted_tiles == 1u64 && cres.alpha_emitted_tiles == 1u64
+        assert cres.alpha_default_u8 == 0u8
+        assert !wk.arena_has_leaks()
+        jid += 1u32
+
+        // 2b. A-M1: empty transparent 256x256 Rgba8 -> Gray8 omits default alpha tile and reports alpha_default_u8 == 0.
+        let creq_tr = worker_proto.PhotoConvertProfileReq {
+            src: worker_proto.W4SurfaceSpec { surface_tag: 40u32, width: 256u32, height: 256u32 },
+            dst_fmt: doc.PixelFormat.Gray8.to_u8(),
+            out_surface_tag: 41u32, out_alpha_surface_tag: 42u32,
+            flags: worker_proto.PHOTO_CONV_FLAGS_DEFAULT | worker_proto.PHOTO_CONV_FLAG_EXTRACT_ALPHA,
+            src_profile: worker_proto.W4DataRef.builtin("srgb"),
+            dst_profile: worker_proto.W4DataRef.builtin("gray-2.2"),
+        }
+        let .Ok(cpl_tr) = worker_proto.encode_photo_convert_req(creq_tr) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_PHOTO_CONVERT_PROFILE, 0u32, cpl_tr.view_of()) == worker_proto.WORKER_STATUS_OK
+        let cot_tr: Vec<worker_proto.ScratchPut> = []; let coh_tr: Vec<Vec<u8>> = []
+        let (crc_tr, cdp_tr) = pw_test_drive(mut wk, sh, jid, 40u32, scratch.view_of(), mut cot_tr, mut coh_tr)
+        assert crc_tr == worker_proto.BDW_STEP_DONE && cot_tr.is_empty()
+        let .Ok(cres_tr) = worker_proto.decode_photo_surface_res(cdp_tr.view_of()) else { assert false; return }
+        assert cres_tr.alpha_default_u8 == 0u8
+        assert !wk.arena_has_leaks()
+        jid += 1u32
+
+        // Also sRGB -> Lab16U.
+        let creq2 = worker_proto.PhotoConvertProfileReq {
+            src: sp2, dst_fmt: doc.PixelFormat.Lab16U.to_u8(), out_surface_tag: 22u32,
+            src_profile: worker_proto.W4DataRef.builtin("srgb"),
+            dst_profile: worker_proto.W4DataRef.builtin("lab-d50"),
+            tile_refs: [worker_proto.PsdWriteTileRef { surface_tag: 2u32, tx: 0i32, ty: 0i32, scratch_id: 2u64 }],
+        }
+        let .Ok(cpl2) = worker_proto.encode_photo_convert_req(creq2) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_PHOTO_CONVERT_PROFILE, 0u32, cpl2.view_of()) == worker_proto.WORKER_STATUS_OK
+        let cot2: Vec<worker_proto.ScratchPut> = []; let coh2: Vec<Vec<u8>> = []
+        let (crc2, _) = pw_test_drive(mut wk, sh, jid, 40u32, scratch.view_of(), mut cot2, mut coh2)
+        assert crc2 == worker_proto.BDW_STEP_DONE && cot2.len() == 1u64 && !wk.arena_has_leaks()
+        jid += 1u32
+
+        // 3. BakeLut: 3D inline, 1D scratch blob, soft-proof GPU atlas via HOST_BUF_PUT.
+        let l3 = worker_proto.PhotoBakeLutReq {
+            kind: worker_proto.PHOTO_LUT_KIND_BLUT_3D, grid: 5u32,
+            src_profile: worker_proto.W4DataRef.builtin("srgb"),
+            dst_profile: worker_proto.W4DataRef.builtin("display-p3"),
+        }
+        let .Ok(l3p) = worker_proto.encode_photo_bake_lut_req(l3) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_PHOTO_BAKE_LUT, 0u32, l3p.view_of()) == worker_proto.WORKER_STATUS_OK
+        let lot: Vec<worker_proto.ScratchPut> = []; let loh: Vec<Vec<u8>> = []
+        let (lrc, ldp) = pw_test_drive(mut wk, sh, jid, 1u32, scratch.view_of(), mut lot, mut loh)
+        assert lrc == worker_proto.BDW_STEP_DONE
+        let .Ok(lr3) = worker_proto.decode_photo_bake_lut_res(ldp.view_of()) else { assert false; return }
+        assert lr3.delivery == 0u8 && photo.is_blut_header(lr3.inline_bytes.view_of())
+        jid += 1u32
+
+        let l1 = worker_proto.PhotoBakeLutReq {
+            kind: worker_proto.PHOTO_LUT_KIND_BLUT_1D, delivery: worker_proto.PHOTO_LUT_DELIV_SCRATCH_BLOB, grid: 16u32,
+            src_profile: worker_proto.W4DataRef.builtin("gray-2.2"),
+            dst_profile: worker_proto.W4DataRef.builtin("gray-1.8"),
+        }
+        let .Ok(l1p) = worker_proto.encode_photo_bake_lut_req(l1) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_PHOTO_BAKE_LUT, 0u32, l1p.view_of()) == worker_proto.WORKER_STATUS_OK
+        let lot1: Vec<worker_proto.ScratchPut> = []; let loh1: Vec<Vec<u8>> = []
+        let (lrc1, ldp1) = pw_test_drive(mut wk, sh, jid, 40u32, scratch.view_of(), mut lot1, mut loh1)
+        assert lrc1 == worker_proto.BDW_STEP_DONE && lot1.len() == 1u64
+        let .Ok(lr1) = worker_proto.decode_photo_bake_lut_res(ldp1.view_of()) else { assert false; return }
+        assert lr1.delivery == 2u8 && lr1.blob is .Some(_) && photo.is_blut_header(lot1[0u64].bdt2.view_of())
+        jid += 1u32
+
+        let lg = worker_proto.PhotoBakeLutReq {
+            kind: worker_proto.PHOTO_LUT_KIND_SOFT_PROOF_GPU_ATLAS,
+            delivery: worker_proto.PHOTO_LUT_DELIV_HOST_BUF, grid: 17u32,
+            src_profile: worker_proto.W4DataRef.builtin("srgb"),
+            dst_profile: worker_proto.W4DataRef.builtin("srgb"),
+            proof_profile: worker_proto.W4DataRef.builtin("display-p3"),
+        }
+        let .Ok(lgp) = worker_proto.encode_photo_bake_lut_req(lg) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_PHOTO_BAKE_LUT, 0u32, lgp.view_of()) == worker_proto.WORKER_STATUS_OK
+        let lotg: Vec<worker_proto.ScratchPut> = []; let lohg: Vec<Vec<u8>> = []
+        let (lrcg, ldpg) = pw_test_drive(mut wk, sh, jid, 40u32, scratch.view_of(), mut lotg, mut lohg)
+        assert lrcg == worker_proto.BDW_STEP_DONE && lohg.len() == 1u64
+        let .Ok(lrg) = worker_proto.decode_photo_bake_lut_res(ldpg.view_of()) else { assert false; return }
+        assert lrg.delivery == 1u8 && lrg.dims == 3u8 && lrg.byte_len == lohg[0u64].len()
+        jid += 1u32
+
+        // R1B-m1: 33^3 soft-proof GPU atlas with delivery == 0 (inline) returns inline_bytes (<= 2 MiB).
+        let lg33 = worker_proto.PhotoBakeLutReq {
+            kind: worker_proto.PHOTO_LUT_KIND_SOFT_PROOF_GPU_ATLAS,
+            delivery: worker_proto.PHOTO_LUT_DELIV_INLINE, grid: 33u32,
+            src_profile: worker_proto.W4DataRef.builtin("srgb"),
+            dst_profile: worker_proto.W4DataRef.builtin("srgb"),
+            proof_profile: worker_proto.W4DataRef.builtin("display-p3"),
+        }
+        let .Ok(lg33p) = worker_proto.encode_photo_bake_lut_req(lg33) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_PHOTO_BAKE_LUT, 0u32, lg33p.view_of()) == worker_proto.WORKER_STATUS_OK
+        let lot33: Vec<worker_proto.ScratchPut> = []; let loh33: Vec<Vec<u8>> = []
+        let (lrc33, ldp33) = pw_test_drive(mut wk, sh, jid, 200u32, scratch.view_of(), mut lot33, mut loh33)
+        assert lrc33 == worker_proto.BDW_STEP_DONE && loh33.is_empty()
+        let .Ok(lr33) = worker_proto.decode_photo_bake_lut_res(ldp33.view_of()) else { assert false; return }
+        assert lr33.delivery == worker_proto.PHOTO_LUT_DELIV_INLINE && lr33.inline_bytes.len() == lr33.byte_len && lr33.byte_len > 0u64
+        jid += 1u32
+
+        // 4. Quantize (Wu 16 colors + Floyd-Steinberg + transparency).
+        let qreq = worker_proto.PhotoQuantizeReq {
+            src: gsp, out_surface_tag: 30u32, max_colors: 16u16, dither: 1u8,
+            flags: worker_proto.PHOTO_QUANT_FLAG_PRESERVE_EXACT | worker_proto.PHOTO_QUANT_FLAG_TRANSPARENCY | worker_proto.PHOTO_QUANT_FLAG_EMIT_DEFAULT_SOLID,
+            tile_refs: [worker_proto.PsdWriteTileRef { surface_tag: 4u32, tx: 0i32, ty: 0i32, scratch_id: 4u64 }],
+        }
+        let .Ok(qpl) = worker_proto.encode_photo_quantize_req(qreq) else { assert false; return }
+        assert wk.submit(jid, worker_proto.OP_PHOTO_QUANTIZE, 0u32, qpl.view_of()) == worker_proto.WORKER_STATUS_OK
+        let qot: Vec<worker_proto.ScratchPut> = []; let qoh: Vec<Vec<u8>> = []
+        let (qrc, qdp) = pw_test_drive(mut wk, sh, jid, 40u32, scratch.view_of(), mut qot, mut qoh)
+        assert qrc == worker_proto.BDW_STEP_DONE && qot.len() == 1u64
+        let .Ok(qres) = worker_proto.decode_photo_quantize_res(qdp.view_of()) else { assert false; return }
+        assert qres.surface.fmt == doc.PixelFormat.Indexed8.to_u8() && !qres.palette.is_empty() && qres.palette.len() <= 16u64
+        assert qres.transparent_index >= 0i16 && !wk.arena_has_leaks()
+        jid += 1u32
+
+        // 5. Bitmap: all 6 halftone shapes.
+        for shp in 0u8..6u8 {
+            let breq = worker_proto.PhotoBitmapReq {
+                src: gsp, out_surface_tag: 40u32, method: 3u8, halftone_shape: shp,
+                flags: worker_proto.PHOTO_BITMAP_FLAG_EMIT_DEFAULT_SOLID,
+                tile_refs: [worker_proto.PsdWriteTileRef { surface_tag: 4u32, tx: 0i32, ty: 0i32, scratch_id: 4u64 }],
+            }
+            let .Ok(bpl) = worker_proto.encode_photo_bitmap_req(breq) else { assert false; return }
+            assert wk.submit(jid, worker_proto.OP_PHOTO_BITMAP, 0u32, bpl.view_of()) == worker_proto.WORKER_STATUS_OK
+            let bot: Vec<worker_proto.ScratchPut> = []; let boh: Vec<Vec<u8>> = []
+            let (brc, bdp) = pw_test_drive(mut wk, sh, jid, 40u32, scratch.view_of(), mut bot, mut boh)
+            assert brc == worker_proto.BDW_STEP_DONE && bot.len() == 1u64
+            let .Ok(bres) = worker_proto.decode_photo_surface_res(bdp.view_of()) else { assert false; return }
+            assert bres.fmt == doc.PixelFormat.Bitmap1.to_u8() && !wk.arena_has_leaks()
+            jid += 1u32
+        }
+    }
+    assert wk.active_jobs() == 0u64 && !wk.arena_has_leaks() && wk.arena_leak_count() == 0u64
+    let _ = std.hot.try_box_drop<PwTestSink>(sh)
+    assert bs.close()
+}
+
+test "worker_photo_core.retouch_and_lifecycle: smart_fill, spot_heal, patch, poisson, red_eye, filter, cancel, malformed, 0 leaks" {
+    let bs = worker_proto.MemByteStore.new()
+    let .Ok(sh) = std.hot.try_box_new<PwTestSink>(PwTestSink {}) else { assert false; return }
+    let wk = PhotoWorker.new(worker_proto.BdwInitCfg { max_heap_bytes: 134_217_728u64 })
+
+    // 64x64 textured RGBA8 tile with a bright red spot at (32, 32).
+    let img = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    for y in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            let off = (y * 256u64 + x) * 4u64
+            let checker = if ((x / 4u64) + (y / 4u64)) % 2u64 == 0u64 { 120u8 } else { 150u8 }
+            img[off] = checker; img[off + 1u64] = checker; img[off + 2u64] = checker; img[off + 3u64] = 255u8
+        }
+    }
+    for y in 29u64..35u64 {
+        for x in 29u64..35u64 {
+            let off = (y * 256u64 + x) * 4u64
+            img[off] = 240u8; img[off + 1u64] = 20u8; img[off + 2u64] = 20u8; img[off + 3u64] = 255u8
+        }
+    }
+    let mask = Vec.zeroed_u8(doc.PixelFormat.Mask8.tile_bytes())
+    for y in 28u64..36u64 {
+        for x in 28u64..36u64 { mask[y * 256u64 + x] = 255u8 }
+    }
+    let excl = Vec.zeroed_u8(doc.PixelFormat.Mask8.tile_bytes())
+    for y in 0u64..8u64 {
+        for x in 0u64..8u64 { excl[y * 256u64 + x] = 255u8 }
+    }
+    let .Ok(img_bdt) = photo.encode_bdt2_scratch(img.view_of(), .Rgba8, .Straight) else { assert false; return }
+    let .Ok(mask_bdt) = photo.encode_bdt2_scratch(mask.view_of(), .Mask8, .Opaque) else { assert false; return }
+    let .Ok(excl_bdt) = photo.encode_bdt2_scratch(excl.view_of(), .Mask8, .Opaque) else { assert false; return }
+    let src_bdt = pw_test_solid_rgba8(80u8, 160u8, 200u8, 255u8)
+    // Also store img_bdt in ByteStore to verify direct file-span tile reads.
+    let img_len = img_bdt.len().to_u32()
+    assert bs.put_ro(9u32, img_bdt.view_of()) is .Ok(())
+    let scratch: Vec<PwStagedRec> = [
+        PwStagedRec { scratch_id: 1u64, data: move img_bdt },
+        PwStagedRec { scratch_id: 2u64, data: move mask_bdt },
+        PwStagedRec { scratch_id: 3u64, data: move excl_bdt },
+        PwStagedRec { scratch_id: 4u64, data: move src_bdt },
+    ]
+    let isp = worker_proto.W4SurfaceSpec { surface_tag: 1u32, width: 64u32, height: 64u32 }
+    let msp = worker_proto.W4SurfaceSpec { surface_tag: 2u32, width: 64u32, height: 64u32, fmt: 1u8, alpha_mode: 2u8 }
+    let esp = worker_proto.W4SurfaceSpec { surface_tag: 3u32, width: 64u32, height: 64u32, fmt: 1u8, alpha_mode: 2u8 }
+    let ssp = worker_proto.W4SurfaceSpec { surface_tag: 4u32, width: 64u32, height: 64u32 }
+    let t_img = worker_proto.PsdWriteTileRef { surface_tag: 1u32, tx: 0i32, ty: 0i32, scratch_id: 1u64 }
+    let t_mask = worker_proto.PsdWriteTileRef { surface_tag: 2u32, tx: 0i32, ty: 0i32, scratch_id: 2u64 }
+    let t_excl = worker_proto.PsdWriteTileRef { surface_tag: 3u32, tx: 0i32, ty: 0i32, scratch_id: 3u64 }
+    let t_src = worker_proto.PsdWriteTileRef { surface_tag: 4u32, tx: 0i32, ty: 0i32, scratch_id: 4u64 }
+
+    provide { worker_proto.MemByteStoreLayer(bs), PwTestSinkLayer(sh) } {
+        // SmartFill with exclude mask + DIRTY_ONLY.
+        let .Ok(sfp) = worker_proto.encode_photo_smart_fill_req(worker_proto.PhotoSmartFillReq {
+            src: isp, hole_mask: msp, exclude_mask: .Some(esp), out_surface_tag: 10u32,
+            search_radius: 24u32, max_offsets: 8u32, icm_iters: 2u32,
+            flags: worker_proto.PHOTO_RETOUCH_FLAG_DIRTY_ONLY,
+            tile_refs: [t_img, t_mask, t_excl],
+        }) else { assert false; return }
+        assert wk.submit(1u32, worker_proto.OP_PHOTO_SMART_FILL, 0u32, sfp.view_of()) == 0u32
+        let ot: Vec<worker_proto.ScratchPut> = []; let oh: Vec<Vec<u8>> = []
+        let (rc, dp) = pw_test_drive(mut wk, sh, 1u32, 40u32, scratch.view_of(), mut ot, mut oh)
+        assert rc == 0u32 && ot.len() == 1u64
+        let .Ok(sfr) = worker_proto.decode_photo_retouch_res(dp.view_of()) else { assert false; return }
+        assert sfr.affected_px == 64u64 && !wk.arena_has_leaks()
+
+        // SpotHeal (circle + mask).
+        let .Ok(shp) = worker_proto.encode_photo_spot_heal_req(worker_proto.PhotoSpotHealReq {
+            src: isp, out_surface_tag: 11u32, mode: 1u8, search_radius: 24u32,
+            flags: worker_proto.PHOTO_SPOT_FLAG_CIRCLE | worker_proto.PHOTO_RETOUCH_FLAG_DIRTY_ONLY,
+            cx: 32.0, cy: 32.0, radius: 5.0, tile_refs: [t_img],
+        }) else { assert false; return }
+        assert wk.submit(2u32, worker_proto.OP_PHOTO_SPOT_HEAL, 0u32, shp.view_of()) == 0u32
+        ot = []; oh = []
+        let (rc2, _) = pw_test_drive(mut wk, sh, 2u32, 40u32, scratch.view_of(), mut ot, mut oh)
+        assert rc2 == 0u32 && ot.len() == 1u64 && !wk.arena_has_leaks()
+
+        // Patch.
+        let .Ok(pap) = worker_proto.encode_photo_patch_req(worker_proto.PhotoPatchReq {
+            src: isp, mask: msp, out_surface_tag: 12u32, dx: -16i32, dy: -16i32,
+            tile_refs: [t_img, t_mask],
+        }) else { assert false; return }
+        assert wk.submit(3u32, worker_proto.OP_PHOTO_PATCH, 0u32, pap.view_of()) == 0u32
+        ot = []; oh = []
+        let (rc3, dp3) = pw_test_drive(mut wk, sh, 3u32, 40u32, scratch.view_of(), mut ot, mut oh)
+        assert rc3 == 0u32 && ot.len() == 1u64
+        let .Ok(par) = worker_proto.decode_photo_retouch_res(dp3.view_of()) else { assert false; return }
+        assert par.affected_px == 64u64 && !wk.arena_has_leaks()
+
+        // PoissonBlend.
+        let .Ok(pop) = worker_proto.encode_photo_poisson_req(worker_proto.PhotoPoissonBlendReq {
+            src: ssp, dst: isp, mask: msp, out_surface_tag: 13u32,
+            roi_x: 24i32, roi_y: 24i32, roi_w: 16i32, roi_h: 16i32,
+            tile_refs: [t_src, t_img, t_mask],
+        }) else { assert false; return }
+        assert wk.submit(4u32, worker_proto.OP_PHOTO_POISSON_BLEND, 0u32, pop.view_of()) == 0u32
+        ot = []; oh = []
+        let (rc4, dp4) = pw_test_drive(mut wk, sh, 4u32, 40u32, scratch.view_of(), mut ot, mut oh)
+        assert rc4 == 0u32 && ot.len() == 1u64
+        let .Ok(por) = worker_proto.decode_photo_retouch_res(dp4.view_of()) else { assert false; return }
+        assert por.affected_px == 64u64 && !wk.arena_has_leaks()
+
+        // RedEye (reading tile directly from ByteStore file_id=9).
+        let t_file = worker_proto.PsdWriteTileRef { surface_tag: 1u32, tx: 0i32, ty: 0i32, file_id: 9u32, file_offset: 0u64, byte_len: img_len }
+        let .Ok(rep) = worker_proto.encode_photo_red_eye_req(worker_proto.PhotoRedEyeReq {
+            src: isp, out_surface_tag: 14u32, cx: 32.0, cy: 32.0, radius: 10.0f32,
+            tile_refs: [t_file],
+        }) else { assert false; return }
+        assert wk.submit(5u32, worker_proto.OP_PHOTO_RED_EYE, 0u32, rep.view_of()) == 0u32
+        ot = []; oh = []
+        let (rc5, dp5) = pw_test_drive(mut wk, sh, 5u32, 40u32, scratch.view_of(), mut ot, mut oh)
+        assert rc5 == 0u32 && ot.len() == 1u64
+        let .Ok(rer) = worker_proto.decode_photo_retouch_res(dp5.view_of()) else { assert false; return }
+        assert rer.affected_px > 0u64 && !wk.arena_has_leaks()
+
+        // HeavyFilter: spatial filter (Spherize) + typed adjustment (ColorVibrance).
+        let .Ok(f1p) = worker_proto.encode_photo_filter_req(worker_proto.PhotoHeavyFilterReq {
+            src: isp, out_surface_tag: 15u32, adj: doc.Adjustment.default_for(.Spherize, 1u32),
+            tile_refs: [t_file],
+        }) else { assert false; return }
+        assert wk.submit(6u32, worker_proto.OP_PHOTO_HEAVY_FILTER, 0u32, f1p.view_of()) == 0u32
+        ot = []; oh = []
+        let (rc6, _) = pw_test_drive(mut wk, sh, 6u32, 40u32, scratch.view_of(), mut ot, mut oh)
+        assert rc6 == 0u32 && ot.len() == 1u64 && !wk.arena_has_leaks()
+
+        let .Ok(f2p) = worker_proto.encode_photo_filter_req(worker_proto.PhotoHeavyFilterReq {
+            src: isp, out_surface_tag: 16u32, adj: doc.Adjustment.default_for(.ColorVibrance, 2u32),
+            tile_refs: [t_file],
+        }) else { assert false; return }
+        assert wk.submit(7u32, worker_proto.OP_PHOTO_HEAVY_FILTER, 0u32, f2p.view_of()) == 0u32
+        ot = []; oh = []
+        let (rc7, _) = pw_test_drive(mut wk, sh, 7u32, 40u32, scratch.view_of(), mut ot, mut oh)
+        assert rc7 == 0u32 && ot.len() == 1u64 && !wk.arena_has_leaks()
+
+        // Cancel mid-Stack (2-tile wide surface, budget_ms=1 -> yields BDW_STEP_MORE after tile 0).
+        let wsp = worker_proto.W4SurfaceSpec { surface_tag: 1u32, width: 512u32, height: 16u32 }
+        let .Ok(csp) = worker_proto.encode_photo_stack_req(worker_proto.PhotoStackReq {
+            mode: 4u8, out_surface_tag: 17u32, layers: [wsp],
+            tile_refs: [
+                worker_proto.PsdWriteTileRef { surface_tag: 1u32, tx: 0i32, ty: 0i32, file_id: 9u32, file_offset: 0u64, byte_len: img_len },
+                worker_proto.PsdWriteTileRef { surface_tag: 1u32, tx: 1i32, ty: 0i32, file_id: 9u32, file_offset: 0u64, byte_len: img_len },
+            ],
+        }) else { assert false; return }
+        assert wk.submit(8u32, worker_proto.OP_PHOTO_STACK, 0u32, csp.view_of()) == 0u32
+        assert wk.step(8u32, 1u32) == worker_proto.BDW_STEP_MORE
+        assert wk.cancel(8u32) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(8u32, 1u32) == worker_proto.BDW_STEP_CANCELLED
+        assert !wk.arena_has_leaks()
+        let _ = pw_test_take(sh)
+
+        // SCRATCH_FAIL, malformed payload, format mismatch, out-of-bounds tile -> 0 leaks.
+        assert wk.submit(9u32, worker_proto.OP_PHOTO_SMART_FILL, 0u32, sfp.view_of()) == 0u32
+        assert wk.step(9u32, 10u32) == worker_proto.BDW_STEP_NEED_SCRATCH
+        let ff = worker_proto.encode_feed_scratch_fail(1u64, worker_proto.WORKER_STATUS_IO)
+        assert wk.feed(9u32, worker_proto.BDW_FEED_SCRATCH_FAIL, ff.view_of()) == 0u32
+        assert wk.step(9u32, 10u32) == worker_proto.BDW_STEP_ERR
+        assert wk.submit(10u32, worker_proto.OP_PHOTO_STACK, 0u32, [0xDEu8, 0xADu8]) == worker_proto.WORKER_STATUS_BAD_ARG
+        assert wk.submit(0u32, worker_proto.OP_PHOTO_STACK, 0u32, csp.view_of()) == worker_proto.WORKER_STATUS_BAD_ARG
+        let .Ok(bad_fmt) = worker_proto.encode_photo_red_eye_req(worker_proto.PhotoRedEyeReq {
+            src: isp, out_surface_tag: 18u32, cx: 1.0, cy: 1.0,
+            tile_refs: [worker_proto.PsdWriteTileRef { surface_tag: 1u32, tx: 0i32, ty: 0i32, scratch_id: 2u64 }], // Mask8 tile for Rgba8!
+        }) else { assert false; return }
+        assert wk.submit(11u32, worker_proto.OP_PHOTO_RED_EYE, 0u32, bad_fmt.view_of()) == 0u32
+        ot = []; oh = []
+        let (rc11, _) = pw_test_drive(mut wk, sh, 11u32, 40u32, scratch.view_of(), mut ot, mut oh)
+        assert rc11 == worker_proto.BDW_STEP_ERR && !wk.arena_has_leaks()
+    }
+    assert wk.active_jobs() == 0u64 && !wk.arena_has_leaks() && wk.arena_leak_count() == 0u64
+    let _ = std.hot.try_box_drop<PwTestSink>(sh)
+    assert bs.close()
+}

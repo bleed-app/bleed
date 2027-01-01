@@ -1,0 +1,2434 @@
+/// Pure sans-I/O `VectorWorker` engine (`mod_id = 5`) over
+/// `worker_proto.ByteStore` and `worker_proto.JobSink` (zero FFI, `caps: []`),
+/// shared by the freestanding WASM `cdylib` shell (`apps/workers/vector`) and
+/// native `bleed --worker-child --mod vector`.
+///
+/// Implements:
+/// - Common `WorkerShell` ops (`OP_NOOP`, `OP_ECHO`, `OP_YIELD`, `OP_CANCEL`,
+///   `OP_TRAP_TEST`, `OP_MEM_REPORT`).
+/// - `OP_VEC_TRACE` (`0x0005_0101`): cooperative `trace.TraceJob` stepping
+///   respecting `budget_ms` and cancellation, pulling RGBA from inline bytes,
+///   `ByteStore` `file_span`, or scratch chunks, emitting exact `f64` control
+///   points (chunked via `W5_TAG_TRACE_PATHS_CHUNK` when large).
+/// - `OP_VEC_SFNT_{INSPECT,GLYPHS,OUTLINES,SUBSET,WOFF2,HYPHENATE}`
+///   (`0x0005_0201..=0206`): font parsing, paged glyph inspection, policy-gated
+///   cubic outlines and subsetting (`B-L5`), WOFF1/WOFF2 container conversion,
+///   and cached Liang `en-US` (or custom `BHYP`) hyphenation.
+/// - `OP_VEC_PREPRESS_{PREFLIGHT,SEPARATIONS,PACKAGE_PLAN}`
+///   (`0x0005_0301..=0303`): print preflight, CMYK + spot separations with
+///   optional preview/TAC heatmap RGBA8, and sans-I/O `plan_package_doc`.
+///
+/// Strictly iterative, zero FFI, `caps: []`.
+namespace worker_vector_core
+
+priv const VW_MAX_JOBS: u64 = 16u64
+priv const VW_CANCEL_RING: u64 = 16u64
+priv const VW_DEFAULT_PENDING_BYTES: u64 = 16_777_216u64 // 16 MiB
+priv const VW_DEFAULT_STAGE_RAM_BYTES: u64 = 67_108_864u64 // 64 MiB
+priv const VW_SCRATCH_FETCH_BATCH: u64 = 16u64
+priv const VW_MAX_BLOB_ID: u32 = 0x7FFF_FFFFu32
+priv const VW_MAX_FONT_BYTES: u64 = 67_108_864u64
+priv const VW_MAX_DOC_JSON_BYTES: u64 = 134_217_728u64
+priv const VW_MAX_ICC_BYTES: u64 = 33_554_432u64
+priv const VW_MAX_DICT_BYTES: u64 = 16_777_216u64
+priv const VW_TRACE_FIT_BATCH: u64 = 64u64
+priv const VW_INLINE_BUDGET_BYTES: u64 = 1_572_864u64 // 1.5 MiB (leaves headroom inside 4 MiB frame)
+
+// ---------------------------------------------------------------------------
+// Small helpers & emit queue
+// ---------------------------------------------------------------------------
+
+priv fn vw_copy_vec(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    if !src.is_empty() { b.push_bytes(src) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn vw_emit_err(job_id: u32, status: u32, code: str, detail: str) needs { worker_proto.JobSink } {
+    let pl = worker_proto.encode_worker_err(status, code, detail)
+    let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, pl.view_of())
+}
+
+priv fn vw_emit_progress(job_id: u32, done: u32, total: u32) needs { worker_proto.JobSink } {
+    let t = if total == 0u32 { 1u32 } else { total }
+    let d = if done > t { t } else { done }
+    let pl = worker_proto.encode_progress(d, t)
+    let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_PROGRESS, job_id, pl.view_of())
+}
+
+priv fn vw_pending_cap(max_heap: u64) -> u64 {
+    if max_heap == 0u64 { return VW_DEFAULT_PENDING_BYTES }
+    let q = max_heap / 8u64
+    if q < 65_536u64 { 65_536u64 } else if q < VW_DEFAULT_PENDING_BYTES { q } else { VW_DEFAULT_PENDING_BYTES }
+}
+
+priv fn vw_stage_cap(max_heap: u64) -> u64 {
+    if max_heap == 0u64 { return VW_DEFAULT_STAGE_RAM_BYTES }
+    let h = max_heap / 2u64
+    if h < 65_536u64 { 65_536u64 } else if h < VW_DEFAULT_STAGE_RAM_BYTES { h } else { VW_DEFAULT_STAGE_RAM_BYTES }
+}
+
+priv fn vw_clamp_cap(base: u64, max_heap: u64, div: u64) -> u64 {
+    if max_heap == 0u64 { return base }
+    let h = max_heap / div
+    let eff = if h < 65_536u64 { 65_536u64 } else { h }
+    if base < eff { base } else { eff }
+}
+
+priv struct VwPendingFrame {
+    kind: u32
+    payload: Vec<u8>
+}
+
+priv struct VwEmitQueue {
+    frames: Vec<VwPendingFrame> = []
+    head: u64 = 0u64
+    bytes: u64 = 0u64
+    max_bytes: u64 = VW_DEFAULT_PENDING_BYTES
+    bp_hit: bool = false
+    last_err_status: u32 = 0u32
+}
+
+priv fn vw_eq_has_pending(q: VwEmitQueue) -> bool { q.head < q.frames.len() }
+
+priv fn vw_eq_compact(mut q: VwEmitQueue) {
+    if q.head == 0u64 { return }
+    if q.head >= q.frames.len() {
+        q.frames = []
+        q.head = 0u64
+        q.bytes = 0u64
+        return
+    }
+    if q.head >= 64u64 && q.head * 2u64 >= q.frames.len() {
+        let rem = q.frames.len() - q.head
+        let next: Vec<VwPendingFrame> = Vec.with_capacity(rem)
+        for i in q.head..q.frames.len() {
+            next.push(std.mem.replace(mut q.frames[i], VwPendingFrame { kind: 0u32, payload: [] }))
+        }
+        q.frames = move next
+        q.head = 0u64
+    }
+}
+
+priv fn vw_eq_emit_one(mut q: VwEmitQueue, job_id: u32, kind: u32, payload: [u8]) -> Result<worker_proto.EmitStatus, str>
+    needs { worker_proto.JobSink }
+{
+    match worker_proto.JobSink.emit(kind, job_id, payload) {
+        .Ok => .Ok(.Ok),
+        .Backpressure => { q.bp_hit = true; .Ok(.Backpressure) }
+        .TooLarge => { q.last_err_status = worker_proto.WORKER_STATUS_TOO_LARGE; .Err("host sink reported frame too large") }
+        .Err => { q.last_err_status = worker_proto.WORKER_STATUS_IO; .Err("host sink rejected frame") }
+    }
+}
+
+priv fn vw_eq_send(mut q: VwEmitQueue, job_id: u32, kind: u32, move payload: Vec<u8>) -> Result<worker_proto.EmitStatus, str>
+    needs { worker_proto.JobSink }
+{
+    let flen = payload.len()
+    if !q.bp_hit && !vw_eq_has_pending(q) {
+        return vw_eq_emit_one(mut q, job_id, kind, payload.view_of())
+    }
+    while vw_eq_has_pending(q) && std.u64.saturating_add(q.bytes, flen) > q.max_bytes {
+        let old = std.mem.replace(mut q.frames[q.head], VwPendingFrame { kind: 0u32, payload: [] })
+        q.head += 1u64
+        q.bytes = std.u64.saturating_sub(q.bytes, old.payload.len())
+        let _ = vw_eq_emit_one(mut q, job_id, old.kind, old.payload.view_of())?
+    }
+    vw_eq_compact(mut q)
+    if std.u64.saturating_add(q.bytes, flen) <= q.max_bytes {
+        q.frames.push(VwPendingFrame { kind, payload: move payload })
+        q.bytes += flen
+        return .Ok(.Backpressure)
+    }
+    vw_eq_emit_one(mut q, job_id, kind, payload.view_of())
+}
+
+priv fn vw_eq_drain(mut q: VwEmitQueue, job_id: u32) -> Result<bool, str>
+    needs { worker_proto.JobSink }
+{
+    q.bp_hit = false
+    while q.head < q.frames.len() {
+        let f = std.mem.replace(mut q.frames[q.head], VwPendingFrame { kind: 0u32, payload: [] })
+        q.head += 1u64
+        q.bytes = std.u64.saturating_sub(q.bytes, f.payload.len())
+        let st = vw_eq_emit_one(mut q, job_id, f.kind, f.payload.view_of())?
+        if st is .Backpressure {
+            vw_eq_compact(mut q)
+            return .Ok(false)
+        }
+    }
+    vw_eq_compact(mut q)
+    .Ok(true)
+}
+
+priv fn vw_emit_blob_bytes(
+    mut q: VwEmitQueue,
+    job_id: u32,
+    mut next_blob_id: u32,
+    kind: u8,
+    data: [u8],
+) -> Result<worker_proto.PsdBlobEntry, (u32, str, str)> needs { worker_proto.JobSink } {
+    if next_blob_id == 0u32 || next_blob_id > VW_MAX_BLOB_ID {
+        return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "blob_id counter exhausted"))
+    }
+    let bid = next_blob_id
+    next_blob_id = bid + 1u32
+    let sha = std.enc.hex_32(std.crypto.sha256(data))
+    let csz = worker_proto.W4_BLOB_CHUNK_BYTES
+    let off = 0u64
+    let cidx = 0u32
+    while off < data.len() {
+        let rem = data.len() - off
+        let take = if rem < csz { rem } else { csz }
+        let hdr = worker_proto.ScratchPutHdr {
+            surface_tag: worker_proto.W4_BLOB_SURFACE_TAG,
+            mip: 0u8,
+            fmt: 1u8, // Mask8
+            flags: worker_proto.SCRATCH_FLAG_BLOB_CHUNK,
+            tx: bid.to_i32(),
+            ty: cidx.to_i32(),
+        }
+        let .Ok(fr) = worker_proto.encode_scratch_put(hdr, data[off..off + take]) else {
+            return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "failed encoding blob chunk"))
+        }
+        if vw_eq_send(mut q, job_id, worker_proto.BDW_EMIT_SCRATCH_PUT, move fr) is .Err(m) {
+            let st = if q.last_err_status != 0u32 { q.last_err_status } else { worker_proto.WORKER_STATUS_IO }
+            return .Err((st, worker_proto.ERR_WORKER_SINK_FAILED, m))
+        }
+        off += take
+        cidx += 1u32
+    }
+    .Ok(worker_proto.PsdBlobEntry {
+        blob_id: bid, kind, sha256_hex: sha,
+        byte_len: data.len(), chunk_count: cidx, chunk_bytes: csz.to_u32(),
+    })
+}
+
+priv fn vw_write_file_bytes(file_id: u32, data: [u8]) -> Result<u64, (u32, str, str)>
+    needs { worker_proto.ByteStore }
+{
+    let rw = match worker_proto.ByteStore.is_writable(file_id) {
+        .Ok(v) => v,
+        .Err(ie) => return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "checking output file writability")),
+    }
+    if !rw { return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_IO, "output file is read-only")) }
+    if !data.is_empty() {
+        if worker_proto.write_all_at(file_id, 0u64, data) is .Err(ie) {
+            return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "writing output file"))
+        }
+    }
+    if worker_proto.ByteStore.truncate(file_id, data.len()) is .Err(ie) {
+        return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "truncating output file"))
+    }
+    if worker_proto.ByteStore.flush(file_id) is .Err(ie) {
+        return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "flushing output file"))
+    }
+    .Ok(data.len())
+}
+
+priv fn vw_deliver_bytes(
+    mut q: VwEmitQueue,
+    job_id: u32,
+    mut next_blob_id: u32,
+    out_file_id: u32,
+    blob_kind: u8,
+    move data: Vec<u8>,
+    inline_cap: u64,
+) -> Result<worker_proto.W5BlobOut, (u32, str, str)>
+    needs { worker_proto.ByteStore, worker_proto.JobSink }
+{
+    let sha = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+    if out_file_id != 0u32 {
+        let n = vw_write_file_bytes(out_file_id, data.view_of())?
+        return .Ok(worker_proto.W5BlobOut.in_file(out_file_id, n, sha))
+    }
+    if data.len() <= inline_cap && data.len() <= worker_proto.W5_INLINE_DATA_MAX_BYTES {
+        return .Ok(worker_proto.W5BlobOut.inline_vec(move data, sha))
+    }
+    let e = vw_emit_blob_bytes(mut q, job_id, mut next_blob_id, blob_kind, data.view_of())?
+    .Ok(worker_proto.W5BlobOut.from_blob(move e))
+}
+
+// ---------------------------------------------------------------------------
+// Bounded scratch-chunk stager (supports optional `scratch_file_id` spill)
+// ---------------------------------------------------------------------------
+
+priv struct VwStagedRec {
+    scratch_id: u64
+    in_file: bool = false
+    file_off: u64 = 0u64
+    len: u64 = 0u64
+    data: Vec<u8> = []
+}
+
+priv struct VwStage {
+    scratch_file_id: u32 = 0u32
+    needed_ids: Vec<u64> = []
+    next_req_idx: u64 = 0u64
+    in_flight: Vec<u64> = []
+    inbox: Vec<VwStagedRec> = []
+    recs: Vec<VwStagedRec> = []
+    rec_idx: Map<u64, u64> = Map.new()
+    ram_bytes: u64 = 0u64
+    ram_cap: u64 = VW_DEFAULT_STAGE_RAM_BYTES
+    scratch_cursor: u64 = 0u64
+    scratch_inited: bool = false
+    oom: bool = false
+}
+
+priv fn vw_push_ref_ids(mut out: Vec<u64>, r: worker_proto.W4DataRef) {
+    if r.kind == worker_proto.W4_DATA_SCRATCH_CHUNKS {
+        for i in 0u64..r.chunk_scratch_ids.len() {
+            let sid = r.chunk_scratch_ids[i]
+            if sid != 0u64 { out.push(sid) }
+        }
+    }
+}
+
+priv fn vw_ref_aliases(r: worker_proto.W4DataRef, out_fid: u32, sfid: u32) -> bool {
+    r.kind == worker_proto.W4_DATA_FILE_SPAN && r.file_id != 0u32
+        && ((out_fid != 0u32 && r.file_id == out_fid) || (sfid != 0u32 && r.file_id == sfid))
+}
+
+priv fn vw_make_stage(sfid: u32, move raw_ids: Vec<u64>, max_heap: u64) -> VwStage {
+    let ids = move raw_ids
+    let dedup: Vec<u64> = []
+    if !ids.is_empty() {
+        std.Vec.sort_by(mut ids) { a, b =>
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+        let prev = 0u64
+        for i in 0u64..ids.len() {
+            if ids[i] != 0u64 && ids[i] != prev { dedup.push(ids[i]); prev = ids[i] }
+        }
+    }
+    VwStage { scratch_file_id: sfid, needed_ids: move dedup, ram_cap: vw_stage_cap(max_heap) }
+}
+
+priv fn vw_stage_feed(mut st: VwStage, sid: u64, move data: Vec<u8>) {
+    if st.oom || st.rec_idx.contains(sid) { return }
+    for i in 0u64..st.inbox.len() {
+        if st.inbox[i].scratch_id == sid { return }
+    }
+    let n = data.len()
+    let cap = if st.scratch_file_id != 0u32 {
+        let bcap = VW_SCRATCH_FETCH_BATCH * worker_proto.MAX_BDT2_BYTES
+        if bcap > st.ram_cap { bcap } else { st.ram_cap }
+    } else { st.ram_cap }
+    if std.u64.saturating_add(st.ram_bytes, n) > cap {
+        st.oom = true
+    } else {
+        st.ram_bytes += n
+        st.inbox.push(VwStagedRec { scratch_id: sid, len: n, data: move data })
+    }
+}
+
+priv fn vw_stage_step(mut st: VwStage, job_id: u32) -> Result<bool, (u32, str, str)>
+    needs { worker_proto.ByteStore, worker_proto.JobSink }
+{
+    if st.oom {
+        return .Err((worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "staged scratch bytes exceed worker RAM cap"))
+    }
+    if !st.inbox.is_empty() {
+        let items = std.mem.replace(mut st.inbox, [])
+        let sfid = st.scratch_file_id
+        if sfid != 0u32 && !st.scratch_inited {
+            let rw = match worker_proto.ByteStore.is_writable(sfid) {
+                .Ok(v) => v,
+                .Err(ie) => return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "checking scratch_file_id writability")),
+            }
+            if !rw { return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_IO, "scratch_file_id is read-only")) }
+            st.scratch_inited = true
+        }
+        for i in 0u64..items.len() {
+            let rec = std.mem.replace(mut items[i], VwStagedRec { scratch_id: 0u64 })
+            if rec.scratch_id == 0u64 || st.rec_idx.contains(rec.scratch_id) { continue }
+            let sid = rec.scratch_id
+            let n = rec.len
+            if sfid != 0u32 && n > 0u64 {
+                let off = st.scratch_cursor
+                if worker_proto.write_all_at(sfid, off, rec.data.view_of()) is .Err(ie) {
+                    return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "spilling scratch chunk"))
+                }
+                st.scratch_cursor = std.u64.saturating_add(off, n)
+                st.ram_bytes = std.u64.saturating_sub(st.ram_bytes, n)
+                let idx = st.recs.len()
+                st.recs.push(VwStagedRec { scratch_id: sid, in_file: true, file_off: off, len: n })
+                st.rec_idx.insert(sid, idx)
+            } else {
+                let idx = st.recs.len()
+                st.recs.push(move rec)
+                st.rec_idx.insert(sid, idx)
+            }
+        }
+    }
+    if !st.in_flight.is_empty() {
+        let missing: Vec<u64> = []
+        for i in 0u64..st.in_flight.len() {
+            if !st.rec_idx.contains(st.in_flight[i]) { missing.push(st.in_flight[i]) }
+        }
+        if !missing.is_empty() {
+            let .Ok(rb) = worker_proto.encode_scratch_ids(missing.view_of()) else {
+                return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "scratch request overflow"))
+            }
+            if !worker_proto.JobSink.emit(worker_proto.BDW_EMIT_NEED_SCRATCH_REQ, job_id, rb.view_of()).is_ok_or_bp() {
+                return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "failed emitting NeedScratchReq"))
+            }
+            st.in_flight = move missing
+            return .Ok(false)
+        }
+        st.in_flight = []
+    }
+    let total = st.needed_ids.len()
+    if st.next_req_idx < total {
+        let batch: Vec<u64> = []
+        while st.next_req_idx < total && batch.len() < VW_SCRATCH_FETCH_BATCH {
+            let sid = st.needed_ids[st.next_req_idx]
+            st.next_req_idx += 1u64
+            if !st.rec_idx.contains(sid) { batch.push(sid) }
+        }
+        if !batch.is_empty() {
+            let .Ok(rb) = worker_proto.encode_scratch_ids(batch.view_of()) else {
+                return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "scratch request overflow"))
+            }
+            if !worker_proto.JobSink.emit(worker_proto.BDW_EMIT_NEED_SCRATCH_REQ, job_id, rb.view_of()).is_ok_or_bp() {
+                return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, "failed emitting NeedScratchReq"))
+            }
+            st.in_flight = move batch
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+priv fn vw_read_data_ref(r: worker_proto.W4DataRef, st: VwStage, max_bytes: u64) -> Result<Vec<u8>, (u32, str, str)>
+    needs { worker_proto.ByteStore }
+{
+    match r.kind {
+        0u8 => .Ok([]),
+        2u8 => {
+            if r.inline_bytes.len() > max_bytes {
+                return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "inline data exceeds limit"))
+            }
+            .Ok(vw_copy_vec(r.inline_bytes.view_of()))
+        }
+        3u8 => {
+            if r.byte_len > max_bytes {
+                return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "file span exceeds limit"))
+            }
+            let out = Vec.zeroed_u8(r.byte_len)
+            if r.byte_len > 0u64 {
+                let sl = out.slice_mut(0u64, r.byte_len)
+                if worker_proto.read_exact_at(r.file_id, r.file_offset, mut sl) is .Err(ie) {
+                    return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "failed reading input from ByteStore"))
+                }
+            }
+            .Ok(move out)
+        }
+        4u8 => {
+            if r.byte_len > max_bytes {
+                return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "scratch data exceeds limit"))
+            }
+            let out = Vec.zeroed_u8(r.byte_len)
+            let done = 0u64
+            for i in 0u64..r.chunk_scratch_ids.len() {
+                if done >= r.byte_len { break }
+                let .Some(ri) = st.rec_idx.lookup(r.chunk_scratch_ids[i]) else {
+                    return .Err((worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SCRATCH_FAILED, "missing staged scratch chunk"))
+                }
+                let rec = st.recs[ri]
+                let rem = r.byte_len - done
+                let take = if rec.len < rem { rec.len } else { rem }
+                if take > 0u64 {
+                    if rec.in_file {
+                        let sl = out.slice_mut(done, done + take)
+                        if worker_proto.read_exact_at(st.scratch_file_id, rec.file_off, mut sl) is .Err(ie) {
+                            return .Err((ie.to_worker_status(), worker_proto.ERR_WORKER_IO, "failed reading spilled scratch chunk"))
+                        }
+                    } else {
+                        for k in 0u64..take { out[done + k] = rec.data[k] }
+                    }
+                    done += take
+                }
+            }
+            if done != r.byte_len {
+                return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "scratch chunks shorter than declared byte_len"))
+            }
+            .Ok(move out)
+        }
+        _ => .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "unsupported data ref kind")),
+    }
+}
+
+priv fn vw_stage_clear(mut st: VwStage) {
+    st.inbox = []
+    st.recs = []
+    st.rec_idx.clear()
+    st.ram_bytes = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Conversion helpers (policy, outline, doc, issues)
+// ---------------------------------------------------------------------------
+
+priv fn vw_embed_policy(v: u8) -> doc.EmbedPolicy {
+    match v {
+        0u8 => .AllowCopying,
+        1u8 => .EmbedIfUsed,
+        2u8 => .EmbedNever,
+        _ => .NoRestrictions,
+    }
+}
+
+priv fn vw_embed_policy_u8(p: doc.EmbedPolicy) -> u8 {
+    match p {
+        .AllowCopying => 0u8,
+        .EmbedIfUsed => 1u8,
+        .EmbedNever => 2u8,
+        .NoRestrictions => 3u8,
+    }
+}
+
+priv fn vw_sync_policy(v: u8) -> doc.AssetSyncPolicy {
+    match v {
+        1u8 => .Inline,
+        2u8 => .RelayBlob,
+        3u8 => .ProxyOnly,
+        4u8 => .LocalOnly,
+        _ => .Auto,
+    }
+}
+
+priv fn vw_profile_origin(v: u8) -> doc.ProfileOrigin {
+    match v {
+        0u8 => .Builtin,
+        1u8 => .Embedded,
+        3u8 => .OsScanned,
+        _ => .UserImported,
+    }
+}
+
+priv fn vw_font_license(v: u8) -> prepress.FontLicense {
+    match v {
+        1u8 => .OpenOfl,
+        2u8 => .OpenApache2,
+        3u8 => .OpenMit,
+        4u8 => .OpenBsd,
+        5u8 => .OpenPublicDomain,
+        6u8 => .OpenOther,
+        7u8 => .Proprietary,
+        8u8 => .Restricted,
+        _ => .Unknown,
+    }
+}
+
+priv fn vw_font_prov(v: u8) -> prepress.FontProvenance {
+    match v {
+        1u8 => .BundledOpen,
+        2u8 => .UserUploaded,
+        3u8 => .SystemInstalled,
+        4u8 => .ExtractedFromDoc,
+        5u8 => .RemoteWeb,
+        _ => .Unknown,
+    }
+}
+
+priv fn vw_to_font_infos(xs: [worker_proto.W5FontInfoWire]) -> Vec<prepress.FontInfo> {
+    let out: Vec<prepress.FontInfo> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        let f = xs[i]
+        out.push(prepress.FontInfo {
+            key: f.key.clone(),
+            family: f.family.clone(),
+            style_name: f.style_name.clone(),
+            weight: f.weight,
+            italic: f.italic,
+            filename: f.filename.clone(),
+            ext: f.ext.clone(),
+            sha256: f.sha256.clone(),
+            bytes_len: f.bytes_len,
+            fs_type: f.fs_type,
+            license: vw_font_license(f.license),
+            license_id: f.license_id.clone(),
+            provenance: vw_font_prov(f.provenance),
+            embed_policy: vw_embed_policy(f.embed_policy),
+            sync_policy: vw_sync_policy(f.sync_policy),
+            available: f.available,
+        })
+    }
+    out
+}
+
+priv fn vw_pdf_std(v: u8) -> prepress.PdfStandard {
+    match v {
+        0u8 => .Pdf17,
+        1u8 => .Pdf20,
+        2u8 => .PdfX1a,
+        3u8 => .PdfX3,
+        5u8 => .PdfX4p,
+        _ => .PdfX4,
+    }
+}
+
+priv fn vw_to_axes(xs: [worker_proto.W5AxisCoord]) -> Vec<sfnt.AxisCoord> {
+    let out: Vec<sfnt.AxisCoord> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(sfnt.AxisCoord { tag: xs[i].tag, value: xs[i].value })
+    }
+    out
+}
+
+priv fn vw_outline_to_vd(o: sfnt.GlyphOutline) -> doc.VectorData {
+    let verbs: Vec<u8> = Vec.with_capacity(o.cmds.len())
+    let pts: Vec<geom.Pt> = Vec.with_capacity(o.cmds.len() * 2u64)
+    let any_close = false
+    for i in 0u64..o.cmds.len() {
+        match o.cmds[i] {
+            .MoveTo { p } => {
+                verbs.push(doc.VERB_MOVE)
+                pts.push(geom.Pt { x: worker_proto.w4_fin_f64(p.x, 0.0), y: worker_proto.w4_fin_f64(p.y, 0.0) })
+            }
+            .LineTo { p } => {
+                verbs.push(doc.VERB_LINE)
+                pts.push(geom.Pt { x: worker_proto.w4_fin_f64(p.x, 0.0), y: worker_proto.w4_fin_f64(p.y, 0.0) })
+            }
+            .QuadTo { c, p } => {
+                verbs.push(doc.VERB_QUAD)
+                pts.push(geom.Pt { x: worker_proto.w4_fin_f64(c.x, 0.0), y: worker_proto.w4_fin_f64(c.y, 0.0) })
+                pts.push(geom.Pt { x: worker_proto.w4_fin_f64(p.x, 0.0), y: worker_proto.w4_fin_f64(p.y, 0.0) })
+            }
+            .CubicTo { c1, c2, p } => {
+                verbs.push(doc.VERB_CUBIC)
+                pts.push(geom.Pt { x: worker_proto.w4_fin_f64(c1.x, 0.0), y: worker_proto.w4_fin_f64(c1.y, 0.0) })
+                pts.push(geom.Pt { x: worker_proto.w4_fin_f64(c2.x, 0.0), y: worker_proto.w4_fin_f64(c2.y, 0.0) })
+                pts.push(geom.Pt { x: worker_proto.w4_fin_f64(p.x, 0.0), y: worker_proto.w4_fin_f64(p.y, 0.0) })
+            }
+            .Close => {
+                verbs.push(doc.VERB_CLOSE)
+                any_close = true
+            }
+        }
+    }
+    doc.VectorData { verbs: move verbs, pts: move pts, fill_rule: .NonZero, closed: any_close }
+}
+
+priv fn vw_fin_rect(r: geom.Rect) -> geom.Rect {
+    if !r.is_valid() { return geom.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    geom.Rect {
+        x: worker_proto.w4_fin_f64(r.x, 0.0),
+        y: worker_proto.w4_fin_f64(r.y, 0.0),
+        w: worker_proto.w4_fin_f64(r.w, 0.0),
+        h: worker_proto.w4_fin_f64(r.h, 0.0),
+    }
+}
+
+priv fn vw_clamp_export_issues(src: [doc.ExportIssue]) -> Vec<doc.ExportIssue> {
+    let n = if src.len() > worker_proto.W5_MAX_ISSUES { worker_proto.W5_MAX_ISSUES } else { src.len() }
+    let out: Vec<doc.ExportIssue> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let it = src[i]
+        let an = if it.args.len() > 16u64 { 16u64 } else { it.args.len() }
+        let args: Vec<str> = Vec.with_capacity(an)
+        for j in 0u64..an { args.push(worker_proto.w4_sanitize_text(it.args[j], 256u64)) }
+        let nn = if it.nodes.len() > 64u64 { 64u64 } else { it.nodes.len() }
+        let nodes: Vec<geom.NodeId> = Vec.with_capacity(nn)
+        for j in 0u64..nn { nodes.push(it.nodes[j]) }
+        out.push(doc.ExportIssue {
+            severity: it.severity,
+            code: worker_proto.w4_sanitize_text(it.code, 128u64),
+            args: move args,
+            nodes: move nodes,
+        })
+    }
+    out
+}
+
+priv fn vw_decode_doc(raw: [u8], is_desktop: bool) -> Result<doc.Doc, (u32, str, str)> {
+    let .Ok(txt) = (try std.text.from_utf8_slice(raw)) else {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "doc_json is not valid UTF-8"))
+    }
+    let lim = if is_desktop { doc.DecodeLimits.desktop() } else { doc.DecodeLimits.web() }
+    match doc.decode_doc_with_limits(txt, lim) {
+        .Ok(d) => { d.rebuild_tree(); .Ok(move d) }
+        .Err(msg) => .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, msg)),
+    }
+}
+
+priv fn vw_decode_font(raw: [u8], face_index: u32, max_heap: u64) -> Result<(Vec<u8>, sfnt.Face, sfnt.Limits), (u32, str, str)> {
+    if raw.is_empty() {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, "empty font payload"))
+    }
+    let lim = sfnt.Limits.default()
+    let cap = vw_clamp_cap(VW_MAX_FONT_BYTES, max_heap, 2u64)
+    if cap < lim.max_font_bytes { lim.max_font_bytes = cap }
+    let sfnt_bytes = match sfnt.decode_container(raw, lim) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+    }
+    let face = match sfnt.Face.parse(sfnt_bytes.view_of(), face_index.to_u64(), lim) {
+        .Ok(f) => move f,
+        .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+    }
+    .Ok((move sfnt_bytes, move face, lim))
+}
+
+priv fn vw_cp_to_hex_upper(cp: u32) -> str {
+    let hex = "0123456789ABCDEF"
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    let started = false
+    let sh = 28u32
+    loop {
+        let nib = ((cp >> sh) & 0xFu32).to_u64()
+        if nib != 0u64 || started || sh <= 12u32 {
+            b.push_byte(hex.byte(nib))
+            started = true
+        }
+        if sh == 0u32 { break }
+        sh -= 4u32
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn vw_finish_with_queue(
+    job_id: u32,
+    mut q: VwEmitQueue,
+    mut done_payload: Option<Vec<u8>>,
+) -> u32 needs { worker_proto.JobSink } {
+    match vw_eq_drain(mut q, job_id) {
+        .Ok(false) => return worker_proto.BDW_STEP_MORE,
+        .Err(m) => {
+            let st = if q.last_err_status != 0u32 { q.last_err_status } else { worker_proto.WORKER_STATUS_IO }
+            vw_emit_err(job_id, st, worker_proto.ERR_WORKER_SINK_FAILED, m)
+            return worker_proto.BDW_STEP_ERR
+        }
+        .Ok(true) => {}
+    }
+    let .Some(pl) = std.mem.replace(mut done_payload, .None) else {
+        return worker_proto.BDW_STEP_ERR
+    }
+    if worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, pl.view_of()).is_ok_or_bp() {
+        worker_proto.BDW_STEP_DONE
+    } else {
+        worker_proto.BDW_STEP_ERR
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trace runner (cooperative stepping + chunked output)
+// ---------------------------------------------------------------------------
+
+priv fn vw_build_trace_opts(r: worker_proto.VecTraceReq) -> Result<trace.TraceOpts, str> {
+    let ps = std.text.ascii_lower_str(r.preset.trim())
+    if !ps.is_empty() && ps != "default" {
+        let .Some(po) = trace.preset_opts(ps) else {
+            return .Err("unknown trace preset '${r.preset}'")
+        }
+        let opts = move po
+        let f = r.flags
+        if (f & worker_proto.W5_TRACE_FLAG_OV_MODE) != 0u32 {
+            let .Some(m) = trace.TraceMode.parse_tag(r.mode) else {
+                return .Err("unknown trace mode '${r.mode}'")
+            }
+            opts.mode = m
+            if (f & worker_proto.W5_TRACE_FLAG_OV_CENTERLINE) == 0u32 {
+                opts.strokes = m is .LineArt
+                opts.fills = !(m is .LineArt)
+            }
+        }
+        if (f & worker_proto.W5_TRACE_FLAG_OV_METHOD) != 0u32 {
+            let .Some(m) = trace.TraceMethod.parse_tag(r.method) else {
+                return .Err("unknown trace method '${r.method}'")
+            }
+            opts.method = m
+        }
+        if (f & worker_proto.W5_TRACE_FLAG_OV_THRESHOLD) != 0u32 { opts.threshold = r.threshold }
+        if (f & worker_proto.W5_TRACE_FLAG_OV_COLORS) != 0u32 { opts.colors = r.colors }
+        if (f & worker_proto.W5_TRACE_FLAG_OV_PATHS_FIT) != 0u32 { opts.paths_fit = r.paths_fit }
+        if (f & worker_proto.W5_TRACE_FLAG_OV_CORNERS) != 0u32 { opts.corners = r.corners }
+        if (f & worker_proto.W5_TRACE_FLAG_OV_NOISE_PX) != 0u32 { opts.noise_px = r.noise_px }
+        if (f & worker_proto.W5_TRACE_FLAG_OV_IGNORE_WHITE) != 0u32 {
+            opts.ignore_white = (f & worker_proto.W5_TRACE_FLAG_IGNORE_WHITE) != 0u32
+        }
+        if (f & worker_proto.W5_TRACE_FLAG_HAS_IGNORE_COLOR) != 0u32 {
+            opts.ignore_color = .Some(r.ignore_color)
+        }
+        if (f & worker_proto.W5_TRACE_FLAG_OV_CENTERLINE) != 0u32 {
+            let cl = (f & worker_proto.W5_TRACE_FLAG_STROKES) != 0u32
+            opts.strokes = cl
+            opts.fills = !cl
+        }
+        if r.max_dim > 0u32 { opts.max_dim = r.max_dim }
+        return .Ok(move opts)
+    }
+    let mode = if r.mode.is_empty() { trace.TraceMode.BlackWhite } else {
+        match trace.TraceMode.parse_tag(r.mode) {
+            .Some(m) => m,
+            .None => return .Err("unknown trace mode '${r.mode}'"),
+        }
+    }
+    let method = if r.method.is_empty() { trace.TraceMethod.Abutting } else {
+        match trace.TraceMethod.parse_tag(r.method) {
+            .Some(m) => m,
+            .None => return .Err("unknown trace method '${r.method}'"),
+        }
+    }
+    let palette = if r.palette_mode.is_empty() { trace.PaletteMode.Auto } else {
+        match trace.PaletteMode.parse_tag(r.palette_mode) {
+            .Some(p) => p,
+            .None => return .Err("unknown trace palette mode '${r.palette_mode}'"),
+        }
+    }
+    let ign: Option<geom.Color> = if (r.flags & worker_proto.W5_TRACE_FLAG_HAS_IGNORE_COLOR) != 0u32 {
+        .Some(r.ignore_color)
+    } else { .None }
+    .Ok(trace.TraceOpts {
+        mode,
+        method,
+        palette,
+        custom_palette: r.custom_palette.clone(),
+        threshold: r.threshold,
+        alpha_threshold: r.alpha_threshold,
+        colors: r.colors,
+        grays: r.grays,
+        paths_fit: r.paths_fit,
+        corners: r.corners,
+        noise_px: r.noise_px,
+        smooth_passes: r.smooth_passes,
+        prefilter: (r.flags & worker_proto.W5_TRACE_FLAG_PREFILTER) != 0u32,
+        prefilter_sigma: r.prefilter_sigma,
+        fills: (r.flags & worker_proto.W5_TRACE_FLAG_FILLS) != 0u32,
+        strokes: (r.flags & worker_proto.W5_TRACE_FLAG_STROKES) != 0u32,
+        max_stroke_px: r.max_stroke_px,
+        snap_lines: (r.flags & worker_proto.W5_TRACE_FLAG_SNAP_LINES) != 0u32,
+        ignore_white: (r.flags & worker_proto.W5_TRACE_FLAG_IGNORE_WHITE) != 0u32,
+        ignore_color: ign,
+        ignore_tol: r.ignore_tol,
+        under_stroke_px: r.under_stroke_px,
+        overlap_px: r.overlap_px,
+        fulltone_delta_e: r.fulltone_delta_e,
+        max_dim: r.max_dim,
+        seed: r.seed,
+    })
+}
+
+priv struct VwTraceState {
+    req: worker_proto.VecTraceReq
+    stage: VwStage
+    job: Option<trace.TraceJob> = .None
+    queue: VwEmitQueue
+    done_payload: Option<Vec<u8>> = .None
+}
+
+priv fn vw_step_trace(
+    job_id: u32,
+    mut ts: VwTraceState,
+    max_heap: u64,
+    budget_ms: u32,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if ts.done_payload is .Some(_) {
+        return vw_finish_with_queue(job_id, mut ts.queue, mut ts.done_payload)
+    }
+    if ts.job is .None {
+        match vw_stage_step(mut ts.stage, job_id) {
+            .Ok(false) => return worker_proto.BDW_STEP_NEED_SCRATCH,
+            .Err((st, c, m)) => { vw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+            .Ok(true) => {}
+        }
+        let is_desk = (ts.req.flags & worker_proto.W5_TRACE_FLAG_DESKTOP) != 0u32
+        let is_prev = (ts.req.flags & worker_proto.W5_TRACE_FLAG_PREVIEW) != 0u32
+        let lim = if is_prev { trace.TraceLimits.preview() }
+            else if is_desk { trace.TraceLimits.desktop() }
+            else { trace.TraceLimits.web() }
+        let opts = match vw_build_trace_opts(ts.req) {
+            .Ok(o) => move o,
+            .Err(m) => { vw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, m); return worker_proto.BDW_STEP_ERR }
+        }
+        let .Some(px) = doc.checked_mul_u64(ts.req.width.to_u64(), ts.req.height.to_u64()) else {
+            vw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "trace dimensions overflow")
+            return worker_proto.BDW_STEP_ERR
+        }
+        let .Some(need_bytes) = doc.checked_mul_u64(px, 4u64) else {
+            vw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "trace RGBA byte size overflow")
+            return worker_proto.BDW_STEP_ERR
+        }
+        if trace.validate_rgba_input(ts.req.width, ts.req.height, need_bytes, opts, lim) is .Err(e) {
+            vw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, e.code(), e.message)
+            return worker_proto.BDW_STEP_ERR
+        }
+        let cap = vw_clamp_cap(worker_proto.W5_MAX_DATA_REF_BYTES, max_heap, 2u64)
+        let rgba = match vw_read_data_ref(ts.req.rgba, ts.stage, cap) {
+            .Ok(v) => move v,
+            .Err((st, c, m)) => { vw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+        }
+        vw_stage_clear(mut ts.stage)
+        ts.req.rgba = worker_proto.W4DataRef.none()
+        let tj = match trace.TraceJob.with_limits(ts.req.width, ts.req.height, rgba.view_of(), opts, lim) {
+            .Ok(j) => move j,
+            .Err(e) => { vw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, e.code(), e.message); return worker_proto.BDW_STEP_ERR }
+        }
+        ts.job = .Some(move tj)
+    }
+
+    let .Some(tj) = std.mem.replace(mut ts.job, .None) else { return worker_proto.BDW_STEP_ERR }
+    let t0 = worker_proto.JobSink.now_ms()
+    let bms = if budget_ms == 0u32 { 0.0 } else { budget_ms.to_f64() }
+    let finished = false
+    let last_prog = 0u32
+    loop {
+        if worker_proto.JobSink.is_cancelled(job_id) {
+            tj.cancel()
+            return worker_proto.BDW_STEP_CANCELLED
+        }
+        match tj.step(VW_TRACE_FIT_BATCH) {
+            .Yield { stage: _, progress } => {
+                let pf = geom.clamp_f32(progress, 0.0f32, 1.0f32)
+                last_prog = (pf * 1000.0f32).to_u32()
+                let elapsed = worker_proto.JobSink.now_ms() - t0
+                if budget_ms == 0u32 || elapsed >= bms {
+                    vw_emit_progress(job_id, last_prog, 1000u32)
+                    ts.job = .Some(move tj)
+                    return worker_proto.BDW_STEP_MORE
+                }
+            }
+            .Done => { finished = true; break }
+            .Canceled => return worker_proto.BDW_STEP_CANCELLED,
+            .Failed(e) => {
+                vw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, e.code(), e.message)
+                return worker_proto.BDW_STEP_ERR
+            }
+        }
+    }
+    if !finished {
+        ts.job = .Some(move tj)
+        return worker_proto.BDW_STEP_MORE
+    }
+    let tr = match tj.take_result() {
+        .Ok(r) => move r,
+        .Err(e) => { vw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, e.code(), e.message); return worker_proto.BDW_STEP_ERR }
+    }
+    let wpaths: Vec<worker_proto.W5TracedPath> = Vec.with_capacity(tr.paths.len())
+    let total_wire = 0u64
+    for i in 0u64..tr.paths.len() {
+        let p = tr.paths[i]
+        let wp = worker_proto.W5TracedPath {
+            color: p.color,
+            path: p.path.clone(),
+            is_stroke: p.is_stroke,
+            stroke_width: worker_proto.w4_fin_f32(p.stroke_width, 0.0f32),
+            under_stroke_px: worker_proto.w4_fin_f32(p.under_stroke_px, 0.0f32),
+            zone_id: p.zone_id,
+            area_px: p.area_px,
+            anchor_count: p.anchor_count,
+        }
+        total_wire = std.u64.saturating_add(total_wire, worker_proto.w5_traced_path_wire_bytes(wp))
+        wpaths.push(move wp)
+    }
+    let chunk_count = 0u32
+    let inline_paths: Vec<worker_proto.W5TracedPath> = []
+    if total_wire <= VW_INLINE_BUDGET_BYTES && wpaths.len() <= worker_proto.W5_MAX_TRACE_PATHS_PER_MSG {
+        inline_paths = move wpaths
+    } else {
+        let cur: Vec<worker_proto.W5TracedPath> = []
+        let cur_bytes = 0u64
+        for i in 0u64..wpaths.len() {
+            let wp = std.mem.replace(mut wpaths[i], worker_proto.W5TracedPath { color: geom.Color.black(), path: doc.VectorData {} })
+            let wb = worker_proto.w5_traced_path_wire_bytes(wp)
+            if !cur.is_empty() && (cur_bytes + wb > worker_proto.W5_CHUNK_TARGET_BYTES || cur.len() >= worker_proto.W5_MAX_TRACE_PATHS_PER_MSG) {
+                let ch = worker_proto.VecTracePathsChunk { chunk_index: chunk_count, paths: std.mem.replace(mut cur, []) }
+                let .Ok(cb) = worker_proto.encode_vec_trace_paths_chunk(ch) else {
+                    vw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "trace path chunk exceeds frame limit")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                if vw_eq_send(mut ts.queue, job_id, worker_proto.BDW_EMIT_CHUNK, move cb) is .Err(m) {
+                    vw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, m)
+                    return worker_proto.BDW_STEP_ERR
+                }
+                chunk_count += 1u32
+                cur_bytes = 0u64
+            }
+            cur_bytes = std.u64.saturating_add(cur_bytes, wb)
+            cur.push(move wp)
+        }
+        if !cur.is_empty() {
+            let ch = worker_proto.VecTracePathsChunk { chunk_index: chunk_count, paths: move cur }
+            let .Ok(cb) = worker_proto.encode_vec_trace_paths_chunk(ch) else {
+                vw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "trace path chunk exceeds frame limit")
+                return worker_proto.BDW_STEP_ERR
+            }
+            if vw_eq_send(mut ts.queue, job_id, worker_proto.BDW_EMIT_CHUNK, move cb) is .Err(m) {
+                vw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SINK_FAILED, m)
+                return worker_proto.BDW_STEP_ERR
+            }
+            chunk_count += 1u32
+        }
+    }
+    let pal_n = if tr.palette.len() > worker_proto.W5_MAX_TRACE_PALETTE { worker_proto.W5_MAX_TRACE_PALETTE } else { tr.palette.len() }
+    let pal: Vec<geom.Color> = Vec.with_capacity(pal_n)
+    for i in 0u64..pal_n { pal.push(tr.palette[i]) }
+    let res = worker_proto.VecTraceRes {
+        width: tr.width,
+        height: tr.height,
+        zone_count: tr.stats.zone_count,
+        chain_count: tr.stats.chain_count,
+        path_count: tr.stats.path_count,
+        anchor_count: tr.stats.anchor_count,
+        color_count: tr.stats.color_count,
+        fuel_used: tr.stats.fuel_used,
+        exceeds_browser_hint: tr.stats.exceeds_browser_hint,
+        chunk_count,
+        palette: move pal,
+        paths: move inline_paths,
+    }
+    let .Ok(enc) = worker_proto.encode_vec_trace_res(res) else {
+        vw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "trace result exceeds frame limit")
+        return worker_proto.BDW_STEP_ERR
+    }
+    vw_emit_progress(job_id, 1000u32, 1000u32)
+    ts.done_payload = .Some(move enc)
+    vw_finish_with_queue(job_id, mut ts.queue, mut ts.done_payload)
+}
+
+// ---------------------------------------------------------------------------
+// SFNT & Prepress single-stage (scratch-staged, queue-drained) runners
+// ---------------------------------------------------------------------------
+
+priv enum VwOpReq {
+    SfntInspect(worker_proto.SfntInspectReq)
+    SfntGlyphs(worker_proto.SfntGlyphsReq)
+    SfntOutlines(worker_proto.SfntOutlinesReq)
+    SfntSubset(worker_proto.SfntSubsetReq)
+    SfntWoff2(worker_proto.SfntWoff2Req)
+    SfntHyphen(worker_proto.SfntHyphenReq)
+    Preflight(worker_proto.W5PreflightReq)
+    Separations(worker_proto.W5SeparationsReq)
+    PackagePlan(worker_proto.W5PackagePlanReq)
+}
+
+priv struct VwStagedJob {
+    req: VwOpReq
+    stage: VwStage
+    queue: VwEmitQueue
+    done_payload: Option<Vec<u8>> = .None
+}
+
+priv fn vw_run_sfnt_inspect(
+    r: worker_proto.SfntInspectReq,
+    st: VwStage,
+    max_heap: u64,
+) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore } {
+    let raw = vw_read_data_ref(r.font, st, vw_clamp_cap(VW_MAX_FONT_BYTES, max_heap, 2u64))?
+    let (data, face, lim) = vw_decode_font(raw.view_of(), r.face_index, max_heap)?
+    let fc = match sfnt.face_count(data.view_of(), lim) { .Ok(n) => n.to_u32(), .Err(_) => 1u32 }
+    let names = match face.names(data.view_of(), lim) { .Ok(nm) => nm, .Err(_) => sfnt.FontNames {} }
+    let fs = face.fs_type()
+    let flags = 0u32
+    if face.is_italic() { flags = flags | worker_proto.W5_SFNT_FLAG_ITALIC }
+    if face.is_variable() { flags = flags | worker_proto.W5_SFNT_FLAG_VARIABLE }
+    if face.has_glyf { flags = flags | worker_proto.W5_SFNT_FLAG_GLYF }
+    if face.has_cff { flags = flags | worker_proto.W5_SFNT_FLAG_CFF }
+    if face.has_cff2 { flags = flags | worker_proto.W5_SFNT_FLAG_CFF2 }
+    if fs.can_embed { flags = flags | worker_proto.W5_SFNT_FLAG_CAN_EMBED }
+    if fs.can_edit { flags = flags | worker_proto.W5_SFNT_FLAG_CAN_EDIT }
+    if fs.can_embed_outlines { flags = flags | worker_proto.W5_SFNT_FLAG_CAN_EMBED_OUTLINES }
+    if fs.can_subset { flags = flags | worker_proto.W5_SFNT_FLAG_CAN_SUBSET }
+    if fs.no_subsetting { flags = flags | worker_proto.W5_SFNT_FLAG_NO_SUBSETTING }
+    if fs.bitmap_only { flags = flags | worker_proto.W5_SFNT_FLAG_BITMAP_ONLY }
+    let axes: Vec<worker_proto.W5VarAxis> = []
+    if face.has_fvar {
+        if face.fvar(data.view_of(), lim) is .Ok(.Some(fv)) {
+            let an = if fv.axes.len() > worker_proto.W5_MAX_AXES { worker_proto.W5_MAX_AXES } else { fv.axes.len() }
+            for i in 0u64..an {
+                let a = fv.axes[i]
+                axes.push(worker_proto.W5VarAxis {
+                    tag: a.tag,
+                    min_value: worker_proto.w4_fin_f64(a.min_value, 0.0),
+                    default_value: worker_proto.w4_fin_f64(a.default_value, 0.0),
+                    max_value: worker_proto.w4_fin_f64(a.max_value, 0.0),
+                    flags: a.flags,
+                })
+            }
+        }
+    }
+    let gsub_all = match sfnt.list_features(face, data.view_of(), sfnt.TAG_GSUB, lim) { .Ok(v) => v, .Err(_) => [] }
+    let gpos_all = match sfnt.list_features(face, data.view_of(), sfnt.TAG_GPOS, lim) { .Ok(v) => v, .Err(_) => [] }
+    let gsub: Vec<u32> = []
+    for i in 0u64..gsub_all.len() { if gsub.len() >= worker_proto.W5_MAX_FEATURES { break }; gsub.push(gsub_all[i]) }
+    let gpos: Vec<u32> = []
+    for i in 0u64..gpos_all.len() { if gpos.len() >= worker_proto.W5_MAX_FEATURES { break }; gpos.push(gpos_all[i]) }
+    let fam = if !names.typographic_family.is_empty() { names.typographic_family } else { names.family }
+    let sub = if !names.typographic_subfamily.is_empty() { names.typographic_subfamily } else { names.subfamily }
+    let res = worker_proto.SfntInspectRes {
+        face_count: fc,
+        face_index: r.face_index,
+        num_glyphs: face.num_glyphs(),
+        units_per_em: face.units_per_em(),
+        ascender: face.hhea.ascender,
+        descender: face.hhea.descender,
+        line_gap: face.hhea.line_gap,
+        weight_class: face.weight_class(),
+        fs_type_raw: fs.raw,
+        flags,
+        family: fam,
+        subfamily: sub,
+        full_name: names.full_name,
+        postscript_name: names.postscript_name,
+        version: names.version,
+        license_url: names.license_url,
+        axes: move axes,
+        gsub_features: move gsub,
+        gpos_features: move gpos,
+    }
+    match worker_proto.encode_sfnt_inspect_res(res) {
+        .Ok(b) => .Ok(move b),
+        .Err(_) => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "inspect response too large")),
+    }
+}
+
+priv fn vw_run_sfnt_glyphs(
+    r: worker_proto.SfntGlyphsReq,
+    st: VwStage,
+    max_heap: u64,
+) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore } {
+    let raw = vw_read_data_ref(r.font, st, vw_clamp_cap(VW_MAX_FONT_BYTES, max_heap, 2u64))?
+    let (data, face, lim) = vw_decode_font(raw.view_of(), r.face_index, max_heap)?
+    let fs = face.fs_type()
+    let ep = vw_embed_policy(r.embed_policy)
+    let outlines_allowed = !r.display_only && !(ep is .EmbedNever) && fs.can_embed_outlines
+    let want_outlines = r.include_outlines && outlines_allowed
+    let entries = match face.enumerate_cmap(data.view_of(), lim) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+    }
+    let q_lo = std.text.ascii_lower_str(r.query.trim())
+    let axes = vw_to_axes(r.axes.view_of())
+    let max_ret = if r.limit == 0u32 { 0u64 } else if r.limit.to_u64() > worker_proto.W5_MAX_GLYPHS_PAGE { worker_proto.W5_MAX_GLYPHS_PAGE } else { r.limit.to_u64() }
+    let off = r.offset.to_u64()
+    let psize = if std.f64.is_finite(r.preview_size) && r.preview_size > 0.0 && r.preview_size <= 4096.0 { r.preview_size } else { 64.0 }
+    let matched = 0u64
+    let wire_est = 64u64
+    let out: Vec<worker_proto.W5GlyphEntry> = []
+    for i in 0u64..entries.len() {
+        let ce = entries[i]
+        let nm = if !q_lo.is_empty() || (matched >= off && out.len() < max_ret) {
+            match face.post_custom_glyph_name(data.view_of(), ce.gid) {
+                .Ok(.Some(s)) => s,
+                _ => "",
+            }
+        } else { "" }
+        if !q_lo.is_empty() {
+            let hx = std.text.ascii_lower_str("u+${vw_cp_to_hex_upper(ce.codepoint)}")
+            let nm_lo = std.text.ascii_lower_str(nm)
+            if !nm_lo.contains(q_lo) && !hx.contains(q_lo) { continue }
+        }
+        let alts: Vec<u16> = if r.feature_tag != 0u32 {
+            match sfnt.glyph_alternates(face, data.view_of(), ce.gid, r.feature_tag, lim) {
+                .Ok(v) => v,
+                .Err(_) => [],
+            }
+        } else { [] }
+        if r.feature_tag != 0u32 && alts.is_empty() { continue }
+        let idx = matched
+        matched += 1u64
+        if idx < off || out.len() >= max_ret { continue }
+        let hm = match face.h_metric(data.view_of(), ce.gid) {
+            .Ok(m) => m,
+            .Err(_) => sfnt.HMetric { advance_width: 0u16, lsb: 0i16 },
+        }
+        let alt_cap: Vec<u16> = []
+        for ai in 0u64..alts.len() { if alt_cap.len() >= 64u64 { break }; alt_cap.push(alts[ai]) }
+        let ol: Option<doc.VectorData> = if want_outlines {
+            match sfnt.glyph_outline_cubic(face, data.view_of(), ce.gid, psize, true, axes.view_of(), lim) {
+                .Ok(go) => {
+                    let vd = vw_outline_to_vd(go)
+                    let wb = worker_proto.w5_vector_data_wire_bytes(vd)
+                    if wire_est + wb + 64u64 <= VW_INLINE_BUDGET_BYTES {
+                        wire_est += wb
+                        .Some(move vd)
+                    } else { .None }
+                }
+                .Err(_) => .None,
+            }
+        } else { .None }
+        wire_est += 32u64 + nm.len() + alt_cap.len() * 2u64
+        if wire_est > worker_proto.W5_MAX_FRAME_PAYLOAD_BYTES - 4096u64 { break }
+        out.push(worker_proto.W5GlyphEntry {
+            gid: ce.gid, codepoint: ce.codepoint,
+            advance_width: hm.advance_width, lsb: hm.lsb,
+            name: nm, alternates: move alt_cap, outline: move ol,
+        })
+    }
+    let res = worker_proto.SfntGlyphsRes {
+        total: if matched > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { matched.to_u32() },
+        units_per_em: face.units_per_em(),
+        outlines_allowed,
+        glyphs: move out,
+    }
+    match worker_proto.encode_sfnt_glyphs_res(res) {
+        .Ok(b) => .Ok(move b),
+        .Err(_) => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "glyphs response too large")),
+    }
+}
+
+priv fn vw_run_sfnt_outlines(
+    r: worker_proto.SfntOutlinesReq,
+    st: VwStage,
+    max_heap: u64,
+) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore } {
+    if r.display_only || (vw_embed_policy(r.embed_policy) is .EmbedNever) {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_RESTRICTED, "font policy forbids outline extraction"))
+    }
+    if !std.f64.is_finite(r.font_size) || r.font_size <= 0.0 || r.font_size > 100_000.0 {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid font_size"))
+    }
+    if !std.f64.is_finite(r.letter_spacing) || std.f64.abs(r.letter_spacing) > 100_000.0 {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid letter_spacing"))
+    }
+    let raw = vw_read_data_ref(r.font, st, vw_clamp_cap(VW_MAX_FONT_BYTES, max_heap, 2u64))?
+    let (data, face, lim) = vw_decode_font(raw.view_of(), r.face_index, max_heap)?
+    if !face.fs_type().can_embed_outlines {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_RESTRICTED, "OS/2.fsType forbids outline extraction"))
+    }
+    let axes = vw_to_axes(r.axes.view_of())
+    let upem = if face.units_per_em() == 0u16 { 1000.0 } else { face.units_per_em().to_f64() }
+    let sc = r.font_size / upem
+    let asc = face.hhea.ascender.to_f64() * sc
+    let desc = face.hhea.descender.to_f64() * sc
+    let needs_host = false
+    let adv = 0.0
+    let bounds = geom.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let missing: Vec<u32> = []
+    let outlines: Vec<doc.VectorData> = []
+
+    if !r.shaped.is_empty() {
+        let sg: Vec<sfnt.ShapedGlyph> = Vec.with_capacity(r.shaped.len())
+        for i in 0u64..r.shaped.len() {
+            let s = r.shaped[i]
+            sg.push(sfnt.ShapedGlyph { gid: s.gid, x_adv: s.x_adv, y_adv: s.y_adv, x_off: s.x_off, y_off: s.y_off, cluster: s.cluster })
+        }
+        let go = match sfnt.outline_shaped_run(face, data.view_of(), sg.view_of(), r.font_size, r.y_down, axes.view_of(), lim) {
+            .Ok(o) => move o,
+            .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+        }
+        let gc = match go.to_cubic() {
+            .Ok(o) => move o,
+            .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+        }
+        adv = worker_proto.w4_fin_f64(gc.advance_width, 0.0)
+        bounds = vw_fin_rect(gc.bounds)
+        outlines.push(vw_outline_to_vd(gc))
+    } else if !r.gids.is_empty() {
+        for i in 0u64..r.gids.len() {
+            let gc = match sfnt.glyph_outline_cubic(face, data.view_of(), r.gids[i], r.font_size, r.y_down, axes.view_of(), lim) {
+                .Ok(o) => move o,
+                .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+            }
+            adv += worker_proto.w4_fin_f64(gc.advance_width, 0.0)
+            if i == 0u64 { bounds = vw_fin_rect(gc.bounds) }
+            outlines.push(vw_outline_to_vd(gc))
+        }
+    } else {
+        let sopts = sfnt.ShapeOptions.default()
+        if r.script_tag != 0u32 { sopts.script = r.script_tag }
+        sopts.lang = r.lang_tag
+        if !r.features.is_empty() {
+            // A lone 0u32 sentinel means "explicitly disable all default features".
+            let fs: Vec<u32> = []
+            for i in 0u64..r.features.len() {
+                if r.features[i] != 0u32 { fs.push(r.features[i]) }
+            }
+            sopts.features = move fs
+        }
+        sopts.axes = axes.clone()
+        sopts.vertical = r.vertical
+        let sr = match sfnt.shape_basic(face, data.view_of(), r.text, sopts, lim) {
+            .Ok(s) => move s,
+            .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+        }
+        if r.letter_spacing != 0.0 && !r.vertical && sc > 0.0 {
+            let ls_du = r.letter_spacing / sc
+            let glen = sr.glyphs.len()
+            for i in 0u64..glen {
+                if i + 1u64 >= glen || sr.glyphs[i].cluster != sr.glyphs[i + 1u64].cluster {
+                    sr.glyphs[i].x_adv = sr.glyphs[i].x_adv + ls_du
+                }
+            }
+        }
+        needs_host = sr.needs_host_shaper
+        for i in 0u64..sr.missing_codepoints.len() {
+            if missing.len() >= worker_proto.W5_MAX_GLYPHS_PAGE { break }
+            missing.push(sr.missing_codepoints[i])
+        }
+        let go = match sfnt.outline_shaped_run(face, data.view_of(), sr.glyphs.view_of(), r.font_size, r.y_down, axes.view_of(), lim) {
+            .Ok(o) => move o,
+            .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+        }
+        let gc = match go.to_cubic() {
+            .Ok(o) => move o,
+            .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+        }
+        adv = worker_proto.w4_fin_f64(gc.advance_width, 0.0)
+        bounds = vw_fin_rect(gc.bounds)
+        outlines.push(vw_outline_to_vd(gc))
+    }
+    let res = worker_proto.SfntOutlinesRes {
+        needs_host_shaper: needs_host,
+        advance_width: worker_proto.w4_fin_f64(adv, 0.0),
+        ascender: worker_proto.w4_fin_f64(asc, 0.0),
+        descender: worker_proto.w4_fin_f64(desc, 0.0),
+        bounds,
+        missing_codepoints: move missing,
+        outlines: move outlines,
+    }
+    match worker_proto.encode_sfnt_outlines_res(res) {
+        .Ok(b) => .Ok(move b),
+        .Err(_) => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "outlines response exceeds frame limit")),
+    }
+}
+
+priv fn vw_run_sfnt_subset(
+    job_id: u32,
+    r: worker_proto.SfntSubsetReq,
+    st: VwStage,
+    mut q: VwEmitQueue,
+    max_heap: u64,
+) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if (r.flags & worker_proto.W5_SUBSET_FLAG_DISPLAY_ONLY) != 0u32 || (vw_embed_policy(r.embed_policy) is .EmbedNever) {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_RESTRICTED, "font policy forbids subsetting/embedding"))
+    }
+    let raw = vw_read_data_ref(r.font, st, vw_clamp_cap(VW_MAX_FONT_BYTES, max_heap, 2u64))?
+    let (data, face, lim) = vw_decode_font(raw.view_of(), r.face_index, max_heap)?
+    let opts = sfnt.SubsetOptions {
+        axes: vw_to_axes(r.axes.view_of()),
+        retain_gids: (r.flags & worker_proto.W5_SUBSET_FLAG_RETAIN_GIDS) != 0u32,
+        include_cmap: (r.flags & worker_proto.W5_SUBSET_FLAG_INCLUDE_CMAP) != 0u32,
+        allow_restricted: false,
+        embed_full_if_no_subset: (r.flags & worker_proto.W5_SUBSET_FLAG_EMBED_FULL_IF_NO_SUBSET) != 0u32,
+        preserve_cff2: (r.flags & worker_proto.W5_SUBSET_FLAG_PRESERVE_CFF2) != 0u32,
+    }
+    let sr = if !r.gids.is_empty() {
+        sfnt.subset_font(face, data.view_of(), r.gids.view_of(), [], opts, lim)
+    } else {
+        sfnt.subset_for_text(face, data.view_of(), r.text, opts, lim)
+    }
+    let sub = match sr {
+        .Ok(v) => move v,
+        .Err(e) => {
+            let code = if e is .EmbeddingRestricted || e is .SubsettingForbidden {
+                worker_proto.ERR_VEC_FONT_RESTRICTED
+            } else { worker_proto.ERR_VEC_FONT_ERROR }
+            return .Err((worker_proto.WORKER_STATUS_BAD_ARG, code, e.message()))
+        }
+    }
+    let next_bid = 1u32
+    let gcnt = sub.new_to_old.len().to_u32()
+    let tu_out = if (r.flags & worker_proto.W5_SUBSET_FLAG_BUILD_TO_UNICODE) != 0u32 {
+        let cmap = sfnt.build_to_unicode_cmap(sub.to_unicode.view_of())
+        vw_deliver_bytes(mut q, job_id, mut next_bid, 0u32, worker_proto.W5_BLOB_KIND_TO_UNICODE, move cmap, 524_288u64)?
+    } else { worker_proto.W5BlobOut.none() }
+    let sfnt_out = vw_deliver_bytes(mut q, job_id, mut next_bid, r.out_file_id, worker_proto.W5_BLOB_KIND_SFNT_BYTES, move sub.sfnt, VW_INLINE_BUDGET_BYTES)?
+    let res = worker_proto.SfntSubsetRes {
+        tag_prefix: sub.tag_prefix,
+        is_cff: sub.is_cff,
+        is_cff2: sub.is_cff2,
+        was_instanced: sub.was_instanced,
+        embedded_full: sub.embedded_full,
+        fs_type_raw: sub.fs_type.raw,
+        glyph_count: gcnt,
+        sfnt: move sfnt_out,
+        to_unicode: move tu_out,
+    }
+    match worker_proto.encode_sfnt_subset_res(res) {
+        .Ok(b) => .Ok(move b),
+        .Err(_) => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "subset response exceeds frame limit")),
+    }
+}
+
+priv fn vw_run_sfnt_woff2(
+    job_id: u32,
+    r: worker_proto.SfntWoff2Req,
+    st: VwStage,
+    mut q: VwEmitQueue,
+    max_heap: u64,
+) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let cap = vw_clamp_cap(VW_MAX_FONT_BYTES, max_heap, 2u64)
+    let raw = vw_read_data_ref(r.data, st, cap)?
+    let lim = sfnt.Limits.default()
+    if cap < lim.max_font_bytes { lim.max_font_bytes = cap }
+    let conv = if r.mode == worker_proto.W5_WOFF2_ENCODE_STORED {
+        sfnt.encode_woff2_stored(raw.view_of(), lim)
+    } else {
+        sfnt.decode_container(raw.view_of(), lim)
+    }
+    let out_bytes = match conv {
+        .Ok(v) => move v,
+        .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+    }
+    let next_bid = 1u32
+    let bo = vw_deliver_bytes(mut q, job_id, mut next_bid, r.out_file_id, worker_proto.W5_BLOB_KIND_SFNT_BYTES, move out_bytes, VW_INLINE_BUDGET_BYTES)?
+    match worker_proto.encode_sfnt_woff2_res(worker_proto.SfntWoff2Res { mode: r.mode, out: move bo }) {
+        .Ok(b) => .Ok(move b),
+        .Err(_) => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "woff2 response exceeds frame limit")),
+    }
+}
+
+priv fn vw_hyphen_words(h: sfnt.Hyphenator, words: [str], opts: sfnt.HyphenOptions) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = Vec.with_capacity(words.len())
+    for i in 0u64..words.len() {
+        let pts = h.hyphenate_word(words[i], opts)
+        let row: Vec<u16> = Vec.with_capacity(pts.len())
+        for j in 0u64..pts.len() {
+            if pts[j] <= 0xFFFFu64 && row.len() < worker_proto.W5_MAX_HYPHEN_WORD_BYTES {
+                row.push(pts[j].to_u16())
+            }
+        }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn vw_run_sfnt_hyphen(
+    r: worker_proto.SfntHyphenReq,
+    st: VwStage,
+    mut en_us_cache: Option<sfnt.Hyphenator>,
+    max_heap: u64,
+) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore } {
+    let opts = sfnt.HyphenOptions {
+        min_word: if r.min_word == 0u16 { 6u64 } else { r.min_word.to_u64() },
+        min_before: if r.min_before == 0u16 { 2u64 } else { r.min_before.to_u64() },
+        min_after: if r.min_after == 0u16 { 3u64 } else { r.min_after.to_u64() },
+        allow_caps: r.allow_caps,
+    }
+    let breaks = if !r.packed_dict.is_none() {
+        let raw = vw_read_data_ref(r.packed_dict, st, vw_clamp_cap(VW_MAX_DICT_BYTES, max_heap, 4u64))?
+        let h = match sfnt.Hyphenator.from_packed_bytes(raw.view_of()) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, e.message())),
+        }
+        vw_hyphen_words(h, r.words.view_of(), opts)
+    } else {
+        let loc = std.text.ascii_lower_str(r.locale.trim())
+        if !loc.is_empty() && loc != "en-us" && loc != "en_us" && loc != "en" {
+            let empty: Vec<Vec<u16>> = Vec.with_capacity(r.words.len())
+            for _ in 0u64..r.words.len() { empty.push([]) }
+            empty
+        } else {
+            if en_us_cache is .None {
+                match sfnt.Hyphenator.en_us() {
+                    .Ok(h) => { en_us_cache = .Some(move h) }
+                    .Err(e) => return .Err((worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_VEC_FONT_ERROR, e.message())),
+                }
+            }
+            match en_us_cache {
+                .Some(h) => vw_hyphen_words(h, r.words.view_of(), opts),
+                .None => [],
+            }
+        }
+    }
+    match worker_proto.encode_sfnt_hyphen_res(worker_proto.SfntHyphenRes { breaks: move breaks }) {
+        .Ok(b) => .Ok(move b),
+        .Err(_) => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "hyphenation response too large")),
+    }
+}
+
+priv fn vw_run_preflight(
+    r: worker_proto.W5PreflightReq,
+    st: VwStage,
+    max_heap: u64,
+) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore } {
+    let is_desk = (r.flags & worker_proto.W5_PF_FLAG_DESKTOP) != 0u32
+    let raw = vw_read_data_ref(r.doc_json, st, vw_clamp_cap(VW_MAX_DOC_JSON_BYTES, max_heap, 2u64))?
+    let d = vw_decode_doc(raw.view_of(), is_desk)?
+    let opts = prepress.PreflightOpts {
+        standard: vw_pdf_std(r.standard),
+        min_image_dpi_warn: r.min_image_dpi_warn,
+        min_image_dpi_error: r.min_image_dpi_error,
+        min_stroke_pt: r.min_stroke_pt,
+        required_bleed_pt: r.required_bleed_pt,
+        safe_margin_pt: r.safe_margin_pt,
+        check_bleed: (r.flags & worker_proto.W5_PF_FLAG_CHECK_BLEED) != 0u32,
+        check_safe_zone: (r.flags & worker_proto.W5_PF_FLAG_CHECK_SAFE_ZONE) != 0u32,
+        check_images: (r.flags & worker_proto.W5_PF_FLAG_CHECK_IMAGES) != 0u32,
+        check_rgb: (r.flags & worker_proto.W5_PF_FLAG_CHECK_RGB) != 0u32,
+        check_untagged: (r.flags & worker_proto.W5_PF_FLAG_CHECK_UNTAGGED) != 0u32,
+        check_out_of_gamut: (r.flags & worker_proto.W5_PF_FLAG_CHECK_OOG) != 0u32,
+        check_hairlines: (r.flags & worker_proto.W5_PF_FLAG_CHECK_HAIRLINES) != 0u32,
+        check_fonts: (r.flags & worker_proto.W5_PF_FLAG_CHECK_FONTS) != 0u32,
+        check_rich_black: (r.flags & worker_proto.W5_PF_FLAG_CHECK_RICH_BLACK) != 0u32,
+        check_registration_ink: (r.flags & worker_proto.W5_PF_FLAG_CHECK_REG_INK) != 0u32,
+        check_overprint_white: (r.flags & worker_proto.W5_PF_FLAG_CHECK_OVERPRINT_WHITE) != 0u32,
+        check_tac: (r.flags & worker_proto.W5_PF_FLAG_CHECK_TAC) != 0u32,
+        tac_limit_pct: r.tac_limit_pct,
+        check_links: (r.flags & worker_proto.W5_PF_FLAG_CHECK_LINKS) != 0u32,
+        require_output_intent: (r.flags & worker_proto.W5_PF_FLAG_REQUIRE_OI) != 0u32,
+    }
+    let finfos = vw_to_font_infos(r.fonts.view_of())
+    let lim = if is_desk { prepress.PrepressLimits.desktop() } else { prepress.PrepressLimits.web() }
+    let rep = match prepress.run_preflight(d, opts, finfos.view_of(), .None, lim, r.page_ids.view_of()) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, e.code(), e.message)),
+    }
+    let spots: Vec<u32> = []
+    for i in 0u64..rep.spot_ink_ids_used.len() {
+        if spots.len() >= worker_proto.W5_MAX_SPOT_INKS { break }
+        spots.push(rep.spot_ink_ids_used[i])
+    }
+    let fused: Vec<str> = []
+    for i in 0u64..rep.fonts_used.len() {
+        if fused.len() >= worker_proto.W5_MAX_ASSETS { break }
+        fused.push(rep.fonts_used[i].clone())
+    }
+    let trunc = rep.truncated || rep.issues.len() > worker_proto.W5_MAX_ISSUES
+    let res = worker_proto.W5PreflightRes {
+        standard: r.standard,
+        passed: rep.passed,
+        truncated: trunc,
+        has_transparency: rep.has_transparency,
+        has_non_pdf_blend: rep.has_non_pdf_blend,
+        needs_flatten: rep.needs_flatten,
+        error_count: rep.error_count,
+        warning_count: rep.warning_count,
+        info_count: rep.info_count,
+        nodes_checked: rep.nodes_checked,
+        frames_checked: rep.frames_checked,
+        rgb_paint_count: rep.rgb_paint_count,
+        hairline_count: rep.hairline_count,
+        low_dpi_count: rep.low_dpi_count,
+        missing_font_count: rep.missing_font_count,
+        restricted_font_count: rep.restricted_font_count,
+        rich_black_count: rep.rich_black_count,
+        overprint_white_count: rep.overprint_white_count,
+        max_paint_tac_pct: worker_proto.w4_fin_f64(rep.max_paint_tac_pct, 0.0),
+        spot_ink_ids_used: move spots,
+        fonts_used: move fused,
+        issues: vw_clamp_export_issues(rep.issues.view_of()),
+    }
+    match worker_proto.encode_w5_preflight_res(res) {
+        .Ok(b) => .Ok(move b),
+        .Err(_) => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "preflight response too large")),
+    }
+}
+
+priv fn vw_run_separations(
+    job_id: u32,
+    r: worker_proto.W5SeparationsReq,
+    st: VwStage,
+    mut q: VwEmitQueue,
+    max_heap: u64,
+) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let is_desk = (r.flags & worker_proto.W5_SEP_FLAG_DESKTOP) != 0u32
+    let raw = vw_read_data_ref(r.doc_json, st, vw_clamp_cap(VW_MAX_DOC_JSON_BYTES, max_heap, 2u64))?
+    let d = vw_decode_doc(raw.view_of(), is_desk)?
+    let pid = if r.page_id.is_some() && d.contains(r.page_id) {
+        r.page_id
+    } else if !d.pages.is_empty() {
+        d.pages[0u64]
+    } else {
+        return .Err((worker_proto.WORKER_STATUS_BAD_ARG, "prepress.missing_page", "document has no pages"))
+    }
+    let wr = if r.world_rect.is_valid() && r.world_rect.w > 0.0 && r.world_rect.h > 0.0 {
+        r.world_rect
+    } else {
+        let bb = prepress.separation_bounds(d, pid, geom.NodeId.none())
+        if bb.is_valid() && bb.w > 0.0 && bb.h > 0.0 { bb } else { geom.Rect.new(0.0, 0.0, 100.0, 100.0) }
+    }
+    let conv = if !r.cmyk_icc.is_none() {
+        let icc_b = vw_read_data_ref(r.cmyk_icc, st, vw_clamp_cap(VW_MAX_ICC_BYTES, max_heap, 4u64))?
+        let popts = cms.ParseOpts { max_bytes: VW_MAX_ICC_BYTES, max_expanded: 67_108_864u64 }
+        let dst = match cms.parse_icc(icc_b.view_of(), popts) {
+            .Ok(p) => move p,
+            .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_PHOTO_ICC_ERROR, e.msg)),
+        }
+        let .Some(src) = cms.builtin_profile("srgb") else {
+            return .Err((worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_PHOTO_ICC_ERROR, "missing builtin sRGB profile"))
+        }
+        match prepress.ColorConverter.from_profiles(src, dst, cms.TransformOpts {}, cms.CmykFallbackOpts {}) {
+            .Ok(c) => move c,
+            .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, e.code(), e.message)),
+        }
+    } else {
+        prepress.ColorConverter.default()
+    }
+    let opm_override: Option<u8> = if (r.flags & worker_proto.W5_SEP_FLAG_HAS_OPM) != 0u32 {
+        .Some(if (r.flags & worker_proto.W5_SEP_FLAG_OPM_1) != 0u32 { 1u8 } else { 0u8 })
+    } else { .None }
+    let opts = prepress.SeparationOpts {
+        convert_all_spots: (r.flags & worker_proto.W5_SEP_FLAG_CONVERT_ALL_SPOTS) != 0u32,
+        overprint_black_100: (r.flags & worker_proto.W5_SEP_FLAG_OVERPRINT_BLACK_100) != 0u32,
+        honor_overprint: (r.flags & worker_proto.W5_SEP_FLAG_HONOR_OVERPRINT) != 0u32,
+        opm_override,
+        plates: r.plates.clone(),
+        anti_alias: (r.flags & worker_proto.W5_SEP_FLAG_ANTI_ALIAS) != 0u32,
+        tac_limit_pct: r.tac_limit_pct,
+        tac_include_spots: (r.flags & worker_proto.W5_SEP_FLAG_TAC_INCLUDE_SPOTS) != 0u32,
+    }
+    let lim = if is_desk { prepress.PrepressLimits.desktop() } else { prepress.PrepressLimits.web() }
+    let imgs: Map<str, raster.DecodedImage> = Map.new()
+    let inputs = prepress.SepInputs {}
+    if !r.media.is_none() {
+        let mb = vw_read_data_ref(r.media, st, vw_clamp_cap(worker_proto.W5_MAX_SEP_MEDIA_BYTES, max_heap, 2u64))?
+        let .Ok(media) = worker_proto.decode_w5_sep_media(mb.view_of()) else {
+            return .Err((worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed W5SepMedia"))
+        }
+        let m_imgs = move media.images
+        for i in 0u64..m_imgs.len() {
+            let im = m_imgs[i]
+            imgs.insert(im.hash.clone(), raster.DecodedImage { w: im.w, h: im.h, rgba: vw_copy_vec(im.rgba.view_of()) })
+        }
+        let m_ras = move media.rasters
+        for i in 0u64..m_ras.len() {
+            let nr = m_ras[i]
+            inputs.node_rasters.insert(nr.node_id, prepress.SepNodeRaster {
+                fmt: nr.fmt, incomplete: nr.incomplete,
+                x: nr.x, y: nr.y, w: nr.w, h: nr.h,
+                data: vw_copy_vec(nr.data.view_of()),
+            })
+        }
+        inputs.missing_nodes = move media.missing_nodes
+    }
+    let sr = match prepress.separate_doc_rect_with_inputs(d, pid, wr, r.width, r.height, opts, conv, imgs, inputs, lim) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, e.code(), e.message)),
+    }
+    let pc = sr.plates.plate_count()
+    for i in 0u64..pc {
+        let mask_vis = if i < 32u64 { (r.visible_plate_mask & (1u32 << i.to_u32())) != 0u32 } else { true }
+        let cur_vis = sr.plates.metas[i].visible
+        sr.plates.set_plate_visible(i, cur_vis && mask_vis)
+    }
+    let next_bid = 1u32
+    let prev_out = if (r.flags & worker_proto.W5_SEP_FLAG_RENDER_PREVIEW) != 0u32 {
+        let spg = (r.flags & worker_proto.W5_SEP_FLAG_SINGLE_PLATE_GRAY) != 0u32
+        let ro = match sr.plates.render_preview(conv, spg) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err((worker_proto.WORKER_STATUS_ERR, e.code(), e.message)),
+        }
+        vw_deliver_bytes(mut q, job_id, mut next_bid, 0u32, worker_proto.W5_BLOB_KIND_SEP_PREVIEW, move ro.rgba, 1_048_576u64)?
+    } else { worker_proto.W5BlobOut.none() }
+    let heat_out = if (r.flags & worker_proto.W5_SEP_FLAG_RENDER_TAC_HEATMAP) != 0u32 {
+        let inc_s = (r.flags & worker_proto.W5_SEP_FLAG_TAC_INCLUDE_SPOTS) != 0u32
+        let ro = match sr.plates.render_tac_heatmap(r.tac_limit_pct, inc_s) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err((worker_proto.WORKER_STATUS_ERR, e.code(), e.message)),
+        }
+        vw_deliver_bytes(mut q, job_id, mut next_bid, 0u32, worker_proto.W5_BLOB_KIND_SEP_PREVIEW, move ro.rgba, 1_048_576u64)?
+    } else { worker_proto.W5BlobOut.none() }
+    let plates: Vec<worker_proto.W5PlateCoverage> = Vec.with_capacity(sr.report.plates.len())
+    for i in 0u64..sr.report.plates.len() {
+        if plates.len() >= worker_proto.W5_MAX_PLATES { break }
+        let p = sr.report.plates[i]
+        plates.push(worker_proto.W5PlateCoverage {
+            index: p.index,
+            name: p.name.clone(),
+            kind_tag: p.kind.tag(),
+            ink_id: p.ink_id,
+            mean_pct: worker_proto.w4_fin_f64(p.mean_pct, 0.0),
+            max_pct: worker_proto.w4_fin_f64(p.max_pct, 0.0),
+            inked_pixels: p.inked_pixels,
+            area_pct: worker_proto.w4_fin_f64(p.area_pct, 0.0),
+        })
+    }
+    let tac = sr.report.tac
+    let res = worker_proto.W5SeparationsRes {
+        width: r.width,
+        height: r.height,
+        used_cmyk_fallback: sr.used_cmyk_fallback,
+        incomplete: sr.report.incomplete,
+        nodes_visited: sr.nodes_visited,
+        fuel_used: sr.fuel_used,
+        tac_limit_pct: worker_proto.w4_fin_f64(tac.limit_pct, 300.0),
+        tac_max_pct: worker_proto.w4_fin_f64(tac.max_pct, 0.0),
+        tac_mean_pct: worker_proto.w4_fin_f64(tac.mean_pct, 0.0),
+        tac_max_x: tac.max_x,
+        tac_max_y: tac.max_y,
+        tac_exceed_count: tac.exceed_count,
+        tac_exceed_pct: worker_proto.w4_fin_f64(tac.exceed_pct, 0.0),
+        total_pixels: tac.total_pixels,
+        rich_black_pixels: sr.report.rich_black_pixels,
+        registration_pixels: sr.report.registration_pixels,
+        overprint_white_count: sr.report.overprint_white_count,
+        plates: move plates,
+        incomplete_nodes: sr.report.incomplete_nodes.clone(),
+        incomplete_reasons: sr.report.incomplete_reasons.clone(),
+        preview_rgba: move prev_out,
+        tac_heatmap_rgba: move heat_out,
+    }
+    match worker_proto.encode_w5_separations_res(res) {
+        .Ok(b) => .Ok(move b),
+        .Err(_) => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "separations response too large")),
+    }
+}
+
+priv fn vw_run_package_plan(
+    r: worker_proto.W5PackagePlanReq,
+    st: VwStage,
+    max_heap: u64,
+) -> Result<Vec<u8>, (u32, str, str)> needs { worker_proto.ByteStore } {
+    let is_desk = (r.flags & worker_proto.W5_PKG_FLAG_DESKTOP) != 0u32
+    let raw = vw_read_data_ref(r.doc_json, st, vw_clamp_cap(VW_MAX_DOC_JSON_BYTES, max_heap, 2u64))?
+    let d = vw_decode_doc(raw.view_of(), is_desk)?
+    let opts = prepress.PackageOpts {
+        doc_filename: r.doc_filename.clone(),
+        include_links: (r.flags & worker_proto.W5_PKG_FLAG_LINKS) != 0u32,
+        include_fonts: (r.flags & worker_proto.W5_PKG_FLAG_FONTS) != 0u32,
+        include_profiles: (r.flags & worker_proto.W5_PKG_FLAG_PROFILES) != 0u32,
+        include_dcp: (r.flags & worker_proto.W5_PKG_FLAG_DCP) != 0u32,
+        include_report: (r.flags & worker_proto.W5_PKG_FLAG_REPORT) != 0u32,
+        include_manifest_json: (r.flags & worker_proto.W5_PKG_FLAG_MANIFEST) != 0u32,
+        include_unused_assets: (r.flags & worker_proto.W5_PKG_FLAG_UNUSED) != 0u32,
+        for_share: (r.flags & worker_proto.W5_PKG_FLAG_FOR_SHARE) != 0u32,
+        max_total_bytes: r.max_total_bytes,
+        max_entries: r.max_entries,
+    }
+    let profs: Vec<prepress.ProfileCandidate> = Vec.with_capacity(r.profiles.len())
+    for i in 0u64..r.profiles.len() {
+        let p = r.profiles[i]
+        profs.push(prepress.ProfileCandidate {
+            sha256: p.sha256.clone(),
+            name: p.name.clone(),
+            ext: p.ext.clone(),
+            bytes_len: p.bytes_len,
+            embed_policy: vw_embed_policy(p.embed_policy),
+            sync_policy: vw_sync_policy(p.sync_policy),
+            origin: vw_profile_origin(p.origin),
+            available: p.available,
+            source_key: p.source_key.clone(),
+            used_by_doc: p.used_by_doc,
+        })
+    }
+    let inputs = prepress.PackageInputs {
+        doc_bytes_len: r.doc_bytes_len,
+        fonts: vw_to_font_infos(r.fonts.view_of()),
+        profiles: move profs,
+        missing_hashes: r.missing_hashes.clone(),
+    }
+    let lim = if is_desk { prepress.PrepressLimits.desktop() } else { prepress.PrepressLimits.web() }
+    let mf = match prepress.plan_package_doc(d, opts, inputs, lim) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err((worker_proto.WORKER_STATUS_BAD_ARG, e.code(), e.message)),
+    }
+    if prepress.validate_package_manifest(mf) is .Err(e) {
+        return .Err((worker_proto.WORKER_STATUS_ERR, e.code(), e.message))
+    }
+    let entries: Vec<worker_proto.W5PkgEntryWire> = Vec.with_capacity(mf.entries.len())
+    for i in 0u64..mf.entries.len() {
+        if entries.len() >= worker_proto.W5_MAX_PKG_ENTRIES { break }
+        let e = mf.entries[i]
+        entries.push(worker_proto.W5PkgEntryWire {
+            rel_path: e.rel_path.clone(),
+            kind_tag: e.kind.tag(),
+            source_kind_tag: e.source_kind.tag(),
+            source_ref: e.source_ref.clone(),
+            sha256: e.sha256.clone(),
+            bytes_len: e.bytes_len,
+            orig_name: e.orig_name.clone(),
+            embed_policy: vw_embed_policy_u8(e.embed_policy),
+        })
+    }
+    let excluded: Vec<worker_proto.W5PkgExcludedWire> = Vec.with_capacity(mf.excluded.len())
+    for i in 0u64..mf.excluded.len() {
+        if excluded.len() >= worker_proto.W5_MAX_PKG_ENTRIES { break }
+        let x = mf.excluded[i]
+        excluded.push(worker_proto.W5PkgExcludedWire {
+            kind_tag: x.kind.tag(),
+            label: x.label.clone(),
+            id: x.id.clone(),
+            reason_tag: x.reason.tag(),
+        })
+    }
+    let res = worker_proto.W5PackagePlanRes {
+        schema_version: mf.schema_version,
+        doc_name: mf.doc_name,
+        doc_rel_path: mf.doc_rel_path,
+        for_share: mf.for_share,
+        omit_rules_json: true,
+        total_bytes: mf.total_bytes,
+        entries: move entries,
+        excluded: move excluded,
+        issues: vw_clamp_export_issues(mf.issues.view_of()),
+        report_text: mf.report_text,
+        manifest_json: mf.manifest_json,
+    }
+    match worker_proto.encode_w5_package_plan_res(res) {
+        .Ok(b) => .Ok(move b),
+        .Err(_) => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "package plan response too large")),
+    }
+}
+
+priv fn vw_step_staged(
+    job_id: u32,
+    mut sj: VwStagedJob,
+    mut en_us_cache: Option<sfnt.Hyphenator>,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if sj.done_payload is .Some(_) {
+        return vw_finish_with_queue(job_id, mut sj.queue, mut sj.done_payload)
+    }
+    match vw_stage_step(mut sj.stage, job_id) {
+        .Ok(false) => return worker_proto.BDW_STEP_NEED_SCRATCH,
+        .Err((st, c, m)) => { vw_emit_err(job_id, st, c, m); return worker_proto.BDW_STEP_ERR }
+        .Ok(true) => {}
+    }
+    let out = match sj.req {
+        .SfntInspect(r) => vw_run_sfnt_inspect(r, sj.stage, max_heap),
+        .SfntGlyphs(r) => vw_run_sfnt_glyphs(r, sj.stage, max_heap),
+        .SfntOutlines(r) => vw_run_sfnt_outlines(r, sj.stage, max_heap),
+        .SfntSubset(r) => vw_run_sfnt_subset(job_id, r, sj.stage, mut sj.queue, max_heap),
+        .SfntWoff2(r) => vw_run_sfnt_woff2(job_id, r, sj.stage, mut sj.queue, max_heap),
+        .SfntHyphen(r) => vw_run_sfnt_hyphen(r, sj.stage, mut en_us_cache, max_heap),
+        .Preflight(r) => vw_run_preflight(r, sj.stage, max_heap),
+        .Separations(r) => vw_run_separations(job_id, r, sj.stage, mut sj.queue, max_heap),
+        .PackagePlan(r) => vw_run_package_plan(r, sj.stage, max_heap),
+    }
+    vw_stage_clear(mut sj.stage)
+    match out {
+        .Ok(enc) => {
+            sj.done_payload = .Some(move enc)
+            vw_finish_with_queue(job_id, mut sj.queue, mut sj.done_payload)
+        }
+        .Err((st, c, m)) => {
+            vw_emit_err(job_id, st, c, m)
+            worker_proto.BDW_STEP_ERR
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateful `VectorWorker`
+// ---------------------------------------------------------------------------
+
+priv enum VwJobKind {
+    Trace(VwTraceState)
+    Staged(VwStagedJob)
+}
+
+priv struct VwJob {
+    job_id: u32
+    payload_bytes: u64
+    scratch_failed: bool = false
+    scratch_fail_status: u32 = 0u32
+    kind: VwJobKind
+}
+
+/// Stateful, sans-I/O `vector` worker engine (`mod_id = 5`).
+pub struct VectorWorker {
+    priv shell: worker_proto.WorkerShell
+    priv shell_ids: Vec<u32> = []
+    priv jobs: Vec<VwJob> = []
+    priv recent_cancelled: [u32; 16] = [0u32; 16]
+    priv cancel_cursor: u64 = 0u64
+    priv en_us_hyph: Option<sfnt.Hyphenator> = .None
+}
+
+pub fn VectorWorker.new(cfg: worker_proto.BdwInitCfg) -> VectorWorker {
+    VectorWorker { shell: worker_proto.WorkerShell.new(.Vector, cfg) }
+}
+
+priv fn vw_find_job(w: VectorWorker, job_id: u32) -> Option<u64> {
+    for i in 0u64..w.jobs.len() {
+        if w.jobs[i].job_id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vw_has_shell_id(w: VectorWorker, job_id: u32) -> bool {
+    for i in 0u64..w.shell_ids.len() {
+        if w.shell_ids[i] == job_id { return true }
+    }
+    false
+}
+
+priv fn vw_drop_shell_id(mut w: VectorWorker, job_id: u32) {
+    for i in 0u64..w.shell_ids.len() {
+        if w.shell_ids[i] == job_id {
+            if (try w.shell_ids.swap_remove(i)) is .Ok(_) {}
+            return
+        }
+    }
+}
+
+priv fn vw_record_cancelled(mut w: VectorWorker, job_id: u32) {
+    w.recent_cancelled[w.cancel_cursor] = job_id
+    w.cancel_cursor = (w.cancel_cursor + 1u64) % VW_CANCEL_RING
+}
+
+priv fn vw_clear_cancelled(mut w: VectorWorker, job_id: u32) -> bool {
+    let hit = false
+    for i in 0u64..VW_CANCEL_RING {
+        if w.recent_cancelled[i] == job_id {
+            w.recent_cancelled[i] = 0u32
+            hit = true
+        }
+    }
+    hit
+}
+
+pub fn VectorWorker.live_bytes(w: VectorWorker) -> u64 {
+    let acc = w.shell.live_bytes()
+    for i in 0u64..w.jobs.len() {
+        let j = w.jobs[i]
+        let extra = match j.kind {
+            .Trace(ts) => std.u64.saturating_add(ts.stage.ram_bytes, ts.queue.bytes),
+            .Staged(sj) => std.u64.saturating_add(sj.stage.ram_bytes, sj.queue.bytes),
+        }
+        acc = std.u64.saturating_add(acc, std.u64.saturating_add(j.payload_bytes, extra))
+    }
+    acc
+}
+
+pub fn VectorWorker.active_jobs(w: VectorWorker) -> u64 {
+    w.jobs.len() + w.shell_ids.len()
+}
+
+priv fn vw_make_job_kind(op: u32, payload: [u8], max_heap: u64) -> Result<VwJobKind, (str, str)> {
+    let q = VwEmitQueue { max_bytes: vw_pending_cap(max_heap) }
+    let ids: Vec<u64> = []
+    match op {
+        worker_proto.OP_VEC_TRACE => {
+            let .Ok(r) = worker_proto.decode_vec_trace_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed VecTraceReq"))
+            }
+            if vw_ref_aliases(r.rgba, 0u32, r.scratch_file_id) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "scratch_file_id aliases input file_id"))
+            }
+            vw_push_ref_ids(mut ids, r.rgba)
+            let sfid = r.scratch_file_id
+            .Ok(.Trace(VwTraceState { req: move r, stage: vw_make_stage(sfid, move ids, max_heap), queue: move q }))
+        }
+        worker_proto.OP_VEC_SFNT_INSPECT => {
+            let .Ok(r) = worker_proto.decode_sfnt_inspect_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed SfntInspectReq"))
+            }
+            if vw_ref_aliases(r.font, 0u32, r.scratch_file_id) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "scratch_file_id aliases font file_id"))
+            }
+            vw_push_ref_ids(mut ids, r.font)
+            let sfid = r.scratch_file_id
+            .Ok(.Staged(VwStagedJob { req: .SfntInspect(move r), stage: vw_make_stage(sfid, move ids, max_heap), queue: move q }))
+        }
+        worker_proto.OP_VEC_SFNT_GLYPHS => {
+            let .Ok(r) = worker_proto.decode_sfnt_glyphs_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed SfntGlyphsReq"))
+            }
+            if vw_ref_aliases(r.font, 0u32, r.scratch_file_id) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "scratch_file_id aliases font file_id"))
+            }
+            vw_push_ref_ids(mut ids, r.font)
+            let sfid = r.scratch_file_id
+            .Ok(.Staged(VwStagedJob { req: .SfntGlyphs(move r), stage: vw_make_stage(sfid, move ids, max_heap), queue: move q }))
+        }
+        worker_proto.OP_VEC_SFNT_OUTLINES => {
+            let .Ok(r) = worker_proto.decode_sfnt_outlines_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed SfntOutlinesReq"))
+            }
+            if vw_ref_aliases(r.font, 0u32, r.scratch_file_id) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "scratch_file_id aliases font file_id"))
+            }
+            vw_push_ref_ids(mut ids, r.font)
+            let sfid = r.scratch_file_id
+            .Ok(.Staged(VwStagedJob { req: .SfntOutlines(move r), stage: vw_make_stage(sfid, move ids, max_heap), queue: move q }))
+        }
+        worker_proto.OP_VEC_SFNT_SUBSET => {
+            let .Ok(r) = worker_proto.decode_sfnt_subset_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed SfntSubsetReq"))
+            }
+            if (r.out_file_id != 0u32 && r.out_file_id == r.scratch_file_id) || vw_ref_aliases(r.font, r.out_file_id, r.scratch_file_id) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "out_file_id/scratch_file_id aliases font file_id"))
+            }
+            vw_push_ref_ids(mut ids, r.font)
+            let sfid = r.scratch_file_id
+            .Ok(.Staged(VwStagedJob { req: .SfntSubset(move r), stage: vw_make_stage(sfid, move ids, max_heap), queue: move q }))
+        }
+        worker_proto.OP_VEC_SFNT_WOFF2 => {
+            let .Ok(r) = worker_proto.decode_sfnt_woff2_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed SfntWoff2Req"))
+            }
+            if (r.out_file_id != 0u32 && r.out_file_id == r.scratch_file_id) || vw_ref_aliases(r.data, r.out_file_id, r.scratch_file_id) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "out_file_id/scratch_file_id aliases input file_id"))
+            }
+            vw_push_ref_ids(mut ids, r.data)
+            let sfid = r.scratch_file_id
+            .Ok(.Staged(VwStagedJob { req: .SfntWoff2(move r), stage: vw_make_stage(sfid, move ids, max_heap), queue: move q }))
+        }
+        worker_proto.OP_VEC_SFNT_HYPHENATE => {
+            let .Ok(r) = worker_proto.decode_sfnt_hyphen_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed SfntHyphenReq"))
+            }
+            if vw_ref_aliases(r.packed_dict, 0u32, r.scratch_file_id) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "scratch_file_id aliases dict file_id"))
+            }
+            vw_push_ref_ids(mut ids, r.packed_dict)
+            let sfid = r.scratch_file_id
+            .Ok(.Staged(VwStagedJob { req: .SfntHyphen(move r), stage: vw_make_stage(sfid, move ids, max_heap), queue: move q }))
+        }
+        worker_proto.OP_VEC_PREPRESS_PREFLIGHT => {
+            let .Ok(r) = worker_proto.decode_w5_preflight_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed W5PreflightReq"))
+            }
+            if vw_ref_aliases(r.doc_json, 0u32, r.scratch_file_id) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "scratch_file_id aliases doc file_id"))
+            }
+            vw_push_ref_ids(mut ids, r.doc_json)
+            let sfid = r.scratch_file_id
+            .Ok(.Staged(VwStagedJob { req: .Preflight(move r), stage: vw_make_stage(sfid, move ids, max_heap), queue: move q }))
+        }
+        worker_proto.OP_VEC_PREPRESS_SEPARATIONS => {
+            let .Ok(r) = worker_proto.decode_w5_separations_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed W5SeparationsReq"))
+            }
+            if vw_ref_aliases(r.doc_json, 0u32, r.scratch_file_id)
+                || vw_ref_aliases(r.cmyk_icc, 0u32, r.scratch_file_id)
+                || vw_ref_aliases(r.media, 0u32, r.scratch_file_id)
+            {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "scratch_file_id aliases input file_id"))
+            }
+            vw_push_ref_ids(mut ids, r.doc_json)
+            vw_push_ref_ids(mut ids, r.cmyk_icc)
+            vw_push_ref_ids(mut ids, r.media)
+            let sfid = r.scratch_file_id
+            .Ok(.Staged(VwStagedJob { req: .Separations(move r), stage: vw_make_stage(sfid, move ids, max_heap), queue: move q }))
+        }
+        worker_proto.OP_VEC_PREPRESS_PACKAGE_PLAN => {
+            let .Ok(r) = worker_proto.decode_w5_package_plan_req(payload) else {
+                return .Err((worker_proto.ERR_WORKER_BAD_ARG, "malformed W5PackagePlanReq"))
+            }
+            if vw_ref_aliases(r.doc_json, 0u32, r.scratch_file_id) {
+                return .Err((worker_proto.ERR_VECFMT_ALIAS_FILE_ID, "scratch_file_id aliases doc file_id"))
+            }
+            vw_push_ref_ids(mut ids, r.doc_json)
+            let sfid = r.scratch_file_id
+            .Ok(.Staged(VwStagedJob { req: .PackagePlan(move r), stage: vw_make_stage(sfid, move ids, max_heap), queue: move q }))
+        }
+        _ => .Err((worker_proto.ERR_WORKER_UNSUPPORTED_OP, "unsupported vector worker op")),
+    }
+}
+
+pub fn VectorWorker.submit(
+    mut w: VectorWorker,
+    job_id: u32,
+    op: u32,
+    flags: u32,
+    payload: [u8],
+) -> u32 needs { worker_proto.JobSink } {
+    if !worker_proto.is_vector_w5_op(op) {
+        if vw_find_job(w, job_id) is .Some(_) {
+            vw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "duplicate job_id")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        let rc = w.shell.submit(job_id, op, flags, payload)
+        if rc == worker_proto.WORKER_STATUS_OK {
+            let _ = vw_clear_cancelled(mut w, job_id)
+            w.shell_ids.push(job_id)
+        }
+        return rc
+    }
+    if job_id == 0u32 {
+        vw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid job_id 0")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ worker_proto.BDWK_FLAG_MASK.to_u32())) != 0u32 {
+        vw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "unknown submit flags")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if payload.len() > worker_proto.W5_MAX_FRAME_PAYLOAD_BYTES {
+        vw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "submit payload exceeds frame limit")
+        return worker_proto.WORKER_STATUS_TOO_LARGE
+    }
+    if (vw_find_job(w, job_id) is .Some(_)) || vw_has_shell_id(w, job_id) {
+        vw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "duplicate job_id")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if w.jobs.len() >= VW_MAX_JOBS {
+        vw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "vector job queue full")
+        return worker_proto.WORKER_STATUS_OOM
+    }
+    let max_heap = w.shell.cfg.max_heap_bytes
+    if max_heap > 0u64 && std.u64.saturating_add(w.live_bytes(), payload.len()) > max_heap {
+        vw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "vector memory budget exceeded")
+        return worker_proto.WORKER_STATUS_OOM
+    }
+    let kind = match vw_make_job_kind(op, payload, max_heap) {
+        .Ok(k) => move k,
+        .Err((c, m)) => {
+            vw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, c, m)
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+    }
+    let _ = vw_clear_cancelled(mut w, job_id)
+    w.jobs.push(VwJob { job_id, payload_bytes: payload.len(), kind: move kind })
+    worker_proto.WORKER_STATUS_OK
+}
+
+pub fn VectorWorker.step(
+    mut w: VectorWorker,
+    job_id: u32,
+    budget_ms: u32,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if vw_clear_cancelled(mut w, job_id) {
+        return worker_proto.BDW_STEP_CANCELLED
+    }
+    let .Some(idx) = vw_find_job(w, job_id) else {
+        let rc = w.shell.step(job_id, budget_ms)
+        if rc == worker_proto.BDW_STEP_DONE || rc == worker_proto.BDW_STEP_ERR || rc == worker_proto.BDW_STEP_CANCELLED {
+            vw_drop_shell_id(mut w, job_id)
+        }
+        return rc
+    }
+    let .Ok(job) = (try w.jobs.swap_remove(idx)) else { return worker_proto.BDW_STEP_ERR }
+    if worker_proto.JobSink.is_cancelled(job_id) {
+        return worker_proto.BDW_STEP_CANCELLED
+    }
+    if job.scratch_failed {
+        let st = if job.scratch_fail_status != 0u32 { job.scratch_fail_status } else { worker_proto.WORKER_STATUS_IO }
+        vw_emit_err(job_id, st, worker_proto.ERR_WORKER_SCRATCH_FAILED, "scratch operation failed")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let max_heap = w.shell.cfg.max_heap_bytes
+    let pbytes = job.payload_bytes
+    match move job.kind {
+        .Trace(ts) => {
+            let rc = vw_step_trace(job_id, mut ts, max_heap, budget_ms)
+            if rc == worker_proto.BDW_STEP_MORE || rc == worker_proto.BDW_STEP_NEED_SCRATCH {
+                w.jobs.push(VwJob { job_id, payload_bytes: pbytes, kind: .Trace(move ts) })
+            }
+            rc
+        }
+        .Staged(sj) => {
+            let hyph = std.mem.replace(mut w.en_us_hyph, .None)
+            let rc = vw_step_staged(job_id, mut sj, mut hyph, max_heap)
+            w.en_us_hyph = move hyph
+            if rc == worker_proto.BDW_STEP_MORE || rc == worker_proto.BDW_STEP_NEED_SCRATCH {
+                w.jobs.push(VwJob { job_id, payload_bytes: pbytes, kind: .Staged(move sj) })
+            }
+            rc
+        }
+    }
+}
+
+pub fn VectorWorker.feed(
+    mut w: VectorWorker,
+    job_id: u32,
+    kind: u32,
+    payload: [u8],
+) -> u32 needs { worker_proto.JobSink } {
+    if worker_proto.validate_bdw_feed(kind, payload) is .Err(_) {
+        vw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed bdw_feed payload")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    let .Some(idx) = vw_find_job(w, job_id) else {
+        return w.shell.feed(job_id, kind, payload)
+    }
+    if kind == worker_proto.BDW_FEED_SCRATCH_FAIL {
+        let st = match worker_proto.decode_feed_scratch_fail(payload) {
+            .Ok(f) => if f.status != 0u32 { f.status } else { worker_proto.WORKER_STATUS_IO },
+            .Err(_) => worker_proto.WORKER_STATUS_IO,
+        }
+        w.jobs[idx].scratch_failed = true
+        w.jobs[idx].scratch_fail_status = st
+        return worker_proto.WORKER_STATUS_OK
+    }
+    if kind == worker_proto.BDW_FEED_SCRATCH_DATA {
+        let .Ok(fd) = worker_proto.decode_feed_scratch_data(payload) else {
+            vw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed SCRATCH_DATA payload")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        let .Ok(job) = (try w.jobs.swap_remove(idx)) else { return worker_proto.WORKER_STATUS_ERR }
+        let pbytes = job.payload_bytes
+        let sf = job.scratch_failed
+        let sfs = job.scratch_fail_status
+        let nk: VwJobKind = match move job.kind {
+            .Trace(ts) => { vw_stage_feed(mut ts.stage, fd.scratch_id, move fd.bdt2); .Trace(move ts) }
+            .Staged(sj) => { vw_stage_feed(mut sj.stage, fd.scratch_id, move fd.bdt2); .Staged(move sj) }
+        }
+        w.jobs.push(VwJob { job_id, payload_bytes: pbytes, scratch_failed: sf, scratch_fail_status: sfs, kind: move nk })
+        return worker_proto.WORKER_STATUS_OK
+    }
+    worker_proto.WORKER_STATUS_OK
+}
+
+pub fn VectorWorker.cancel(mut w: VectorWorker, job_id: u32) -> u32 {
+    if vw_find_job(w, job_id) is .Some(idx) {
+        let .Ok(job) = (try w.jobs.swap_remove(idx)) else { return worker_proto.WORKER_STATUS_NOT_FOUND }
+        if job.kind is .Trace(ts) {
+            if ts.job is .Some(tj) {
+                let mut_tj = move tj
+                mut_tj.cancel()
+            }
+        }
+        vw_record_cancelled(mut w, job_id)
+        return worker_proto.WORKER_STATUS_OK
+    }
+    let rc = w.shell.cancel(job_id)
+    if rc == worker_proto.WORKER_STATUS_OK {
+        vw_drop_shell_id(mut w, job_id)
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv struct VwTestEvt {
+    kind: u32
+    job_id: u32
+    payload: Vec<u8>
+}
+
+priv struct VwTestSink {
+    now: f64 = 1.0
+    events: Vec<VwTestEvt> = []
+}
+
+priv layer VwTestSinkLayer(h: u64): worker_proto.JobSink {
+    fn now_ms() -> f64 {
+        let .Some(s) = std.hot.try_box_take<VwTestSink>(h) else { return 0.0 }
+        let t = s.now
+        s.now = t + 1.0
+        let _ = std.hot.try_box_put<VwTestSink>(h, move s)
+        t
+    }
+    fn rand_u64() -> u64 { 0x512A_0000_0000_0001u64 }
+    fn is_cancelled(_job_id: u32) -> bool { false }
+    fn emit(kind: u32, job_id: u32, payload: [u8]) -> worker_proto.EmitStatus {
+        let .Some(s) = std.hot.try_box_take<VwTestSink>(h) else { return .Err }
+        s.events.push(VwTestEvt { kind, job_id, payload: vw_copy_vec(payload) })
+        let _ = std.hot.try_box_put<VwTestSink>(h, move s)
+        .Ok
+    }
+}
+
+priv fn vw_test_take(h: u64) -> Vec<VwTestEvt> {
+    let .Some(s) = std.hot.try_box_take<VwTestSink>(h) else { return [] }
+    let out = std.mem.replace(mut s.events, [])
+    let _ = std.hot.try_box_put<VwTestSink>(h, move s)
+    out
+}
+
+priv fn vw_test_done_payload(evts: [VwTestEvt], job_id: u32) -> Option<Vec<u8>> {
+    for i in 0u64..evts.len() {
+        if evts[i].job_id == job_id && evts[i].kind == worker_proto.BDW_EMIT_DONE {
+            return .Some(evts[i].payload.clone())
+        }
+    }
+    .None
+}
+
+test "worker_vector_core.trace_and_lifecycle: echo, cooperative trace (file_span + scratch), cancel, alias reject" {
+    let bs = worker_proto.MemByteStore.new(0u64)
+    let sh = std.hot.box_new<VwTestSink>(VwTestSink {})
+    defer { let _ = bs.close(); let _ = std.hot.try_box_drop<VwTestSink>(sh) }
+    let wk = VectorWorker.new(worker_proto.BdwInitCfg { max_heap_bytes: 134_217_728u64 })
+
+    // 16x16 white image with centered 8x8 black square.
+    let rgba = Vec.zeroed_u8(16u64 * 16u64 * 4u64)
+    for y in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            let off = (y * 16u64 + x) * 4u64
+            let blk = x >= 4u64 && x < 12u64 && y >= 4u64 && y < 12u64
+            let v = if blk { 0u8 } else { 255u8 }
+            rgba[off] = v; rgba[off + 1u64] = v; rgba[off + 2u64] = v; rgba[off + 3u64] = 255u8
+        }
+    }
+    assert bs.put_ro(1u32, rgba.view_of()) is .Ok(())
+
+    provide { worker_proto.MemByteStoreLayer(bs), VwTestSinkLayer(sh) } {
+        // Common OP_ECHO.
+        assert wk.submit(1u32, worker_proto.OP_ECHO, 0u32, b"vec") == worker_proto.WORKER_STATUS_OK
+        assert wk.step(1u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let e1 = vw_test_take(sh)
+        assert vw_test_done_payload(e1.view_of(), 1u32) is .Some(p) && p.view_of() == b"vec"
+
+        // Cooperative trace via ByteStore file_span with budget_ms=0 (forces yield per step).
+        let req = worker_proto.VecTraceReq {
+            width: 16u32, height: 16u32, noise_px: 1u32,
+            flags: worker_proto.W5_TRACE_FLAG_FILLS | worker_proto.W5_TRACE_FLAG_IGNORE_WHITE,
+            rgba: worker_proto.W4DataRef.file_span(1u32, 0u64, rgba.len()),
+        }
+        let .Ok(rb) = worker_proto.encode_vec_trace_req(req) else { assert false; return }
+        assert wk.submit(2u32, worker_proto.OP_VEC_TRACE, 0u32, rb.view_of()) == worker_proto.WORKER_STATUS_OK
+        let steps = 0u32
+        let saw_more = false
+        loop {
+            let rc = wk.step(2u32, 0u32)
+            steps += 1u32
+            if rc == worker_proto.BDW_STEP_MORE { saw_more = true }
+            else if rc == worker_proto.BDW_STEP_DONE { break }
+            else { assert false; return }
+            assert steps < 128u32
+        }
+        assert saw_more
+        let e2 = vw_test_take(sh)
+        let .Some(dp) = vw_test_done_payload(e2.view_of(), 2u32) else { assert false; return }
+        let .Ok(tres) = worker_proto.decode_vec_trace_res(dp.view_of()) else { assert false; return }
+        assert tres.width == 16u32 && tres.height == 16u32 && tres.path_count >= 1u32 && !tres.paths.is_empty()
+
+        // Trace via scratch chunk feed.
+        let sreq = worker_proto.VecTraceReq {
+            width: 16u32, height: 16u32, noise_px: 1u32,
+            rgba: worker_proto.W4DataRef.scratch(rgba.len(), [99u64]),
+        }
+        let .Ok(srb) = worker_proto.encode_vec_trace_req(sreq) else { assert false; return }
+        assert wk.submit(3u32, worker_proto.OP_VEC_TRACE, 0u32, srb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(3u32, 40u32) == worker_proto.BDW_STEP_NEED_SCRATCH
+        let .Ok(fd) = worker_proto.encode_feed_scratch_data(99u64, rgba.view_of()) else { assert false; return }
+        assert wk.feed(3u32, worker_proto.BDW_FEED_SCRATCH_DATA, fd.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(3u32, 500u32) == worker_proto.BDW_STEP_DONE
+        let _ = vw_test_take(sh)
+
+        // Cancel mid-trace.
+        assert wk.submit(4u32, worker_proto.OP_VEC_TRACE, 0u32, rb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(4u32, 0u32) == worker_proto.BDW_STEP_MORE
+        assert wk.cancel(4u32) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(4u32, 40u32) == worker_proto.BDW_STEP_CANCELLED
+        assert wk.active_jobs() == 0u64 && wk.live_bytes() == 0u64
+
+        // Alias rejection.
+        let areq = worker_proto.VecTraceReq {
+            width: 16u32, height: 16u32, scratch_file_id: 1u32,
+            rgba: worker_proto.W4DataRef.file_span(1u32, 0u64, rgba.len()),
+        }
+        let .Ok(arb) = worker_proto.encode_vec_trace_req(areq) else { assert false; return }
+        assert wk.submit(5u32, worker_proto.OP_VEC_TRACE, 0u32, arb.view_of()) == worker_proto.WORKER_STATUS_BAD_ARG
+
+        // Preset aliases, "default", and explicit override flags.
+        let .Ok(o_def) = vw_build_trace_opts(worker_proto.VecTraceReq { width: 4u32, height: 4u32, preset: "default" }) else { assert false; return }
+        assert o_def.mode is .BlackWhite && o_def.corners == 75.0f32 && !o_def.ignore_white
+        let .Ok(o_bw) = vw_build_trace_opts(worker_proto.VecTraceReq { width: 4u32, height: 4u32, preset: "bw_logo" }) else { assert false; return }
+        assert o_bw.mode is .BlackWhite && o_bw.ignore_white && o_bw.noise_px == 10u32
+        let .Ok(o_c3) = vw_build_trace_opts(worker_proto.VecTraceReq {
+            width: 4u32, height: 4u32, preset: "three_color",
+            flags: worker_proto.W5_TRACE_FLAG_FILLS | worker_proto.W5_TRACE_FLAG_OV_COLORS | worker_proto.W5_TRACE_FLAG_OV_IGNORE_WHITE | worker_proto.W5_TRACE_FLAG_IGNORE_WHITE,
+            colors: 5u16, noise_px: 99u32,
+        }) else { assert false; return }
+        assert o_c3.mode is .Color && o_c3.colors == 5u16 && o_c3.ignore_white && o_c3.noise_px == 16u32
+        assert vw_build_trace_opts(worker_proto.VecTraceReq { width: 4u32, height: 4u32, preset: "no_such_preset" }) is .Err(_)
+    }
+}
+
+test "worker_vector_core.sfnt_and_prepress: hyphenate, policy refusal, preflight, separations, package plan (EmbedNever + OS ICC + RED-18)" {
+    let bs = worker_proto.MemByteStore.new(0u64)
+    let sh = std.hot.box_new<VwTestSink>(VwTestSink {})
+    defer { let _ = bs.close(); let _ = std.hot.try_box_drop<VwTestSink>(sh) }
+    let wk = VectorWorker.new(worker_proto.BdwInitCfg { max_heap_bytes: 134_217_728u64 })
+
+    let d = doc.Doc.new("vw-pp", "Poster", 1u64)
+    let fr = doc.Node.new(geom.NodeId.none(), .Frame, "Page1")
+    fr.w = 200.0; fr.h = 100.0
+    fr.fills.push(doc.Paint.solid(geom.Color { r: 0.1f32, g: 0.2f32, b: 0.8f32, a: 1.0f32 }))
+    let _ = d.add_node(d.pages[0u64], move fr)
+    let dj = std.bytes.of_str(doc.encode_doc(d))
+
+    provide { worker_proto.MemByteStoreLayer(bs), VwTestSinkLayer(sh) } {
+        // 1. Hyphenate (en-US, cached on second call).
+        let hr = worker_proto.SfntHyphenReq { words: ["hyphenation", "computer", "cat"] }
+        let .Ok(hrb) = worker_proto.encode_sfnt_hyphen_req(hr) else { assert false; return }
+        assert wk.submit(10u32, worker_proto.OP_VEC_SFNT_HYPHENATE, 0u32, hrb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(10u32, 100u32) == worker_proto.BDW_STEP_DONE
+        let .Some(hdp) = vw_test_done_payload(vw_test_take(sh).view_of(), 10u32) else { assert false; return }
+        let .Ok(hres) = worker_proto.decode_sfnt_hyphen_res(hdp.view_of()) else { assert false; return }
+        assert hres.breaks.len() == 3u64 && !hres.breaks[0u64].is_empty() && hres.breaks[2u64].is_empty()
+
+        // 2. Policy refusal on display_only / EmbedNever outlines & subset.
+        let oreq = worker_proto.SfntOutlinesReq { display_only: true, text: "A", font: worker_proto.W4DataRef.inline_vec([0u8, 1u8]) }
+        let .Ok(orb) = worker_proto.encode_sfnt_outlines_req(oreq) else { assert false; return }
+        assert wk.submit(11u32, worker_proto.OP_VEC_SFNT_OUTLINES, 0u32, orb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(11u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let ev11 = vw_test_take(sh)
+        assert ev11.len() == 1u64 && worker_proto.parse_worker_err_or_plain(0u32, ev11[0u64].payload.view_of()).code == worker_proto.ERR_VEC_FONT_RESTRICTED
+
+        let sreq = worker_proto.SfntSubsetReq { embed_policy: 2u8, text: "A", font: worker_proto.W4DataRef.inline_vec([0u8, 1u8]) }
+        let .Ok(srb) = worker_proto.encode_sfnt_subset_req(sreq) else { assert false; return }
+        assert wk.submit(12u32, worker_proto.OP_VEC_SFNT_SUBSET, 0u32, srb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(12u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let _ = vw_test_take(sh)
+
+        // 3. Prepress preflight.
+        let pfr = worker_proto.W5PreflightReq {
+            standard: worker_proto.W5_STD_PDFX4,
+            doc_json: worker_proto.W4DataRef.inline_vec(dj.clone()),
+        }
+        let .Ok(pfb) = worker_proto.encode_w5_preflight_req(pfr) else { assert false; return }
+        assert wk.submit(13u32, worker_proto.OP_VEC_PREPRESS_PREFLIGHT, 0u32, pfb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(13u32, 100u32) == worker_proto.BDW_STEP_DONE
+        let .Some(pfdp) = vw_test_done_payload(vw_test_take(sh).view_of(), 13u32) else { assert false; return }
+        let .Ok(pfres) = worker_proto.decode_w5_preflight_res(pfdp.view_of()) else { assert false; return }
+        assert pfres.frames_checked >= 1u64
+
+        // 4. Prepress separations + preview RGBA.
+        let sepr = worker_proto.W5SeparationsReq {
+            page_id: d.pages[0u64],
+            world_rect: geom.Rect.new(0.0, 0.0, 200.0, 100.0),
+            width: 32u32, height: 16u32,
+            flags: worker_proto.W5_SEP_FLAG_HONOR_OVERPRINT | worker_proto.W5_SEP_FLAG_RENDER_PREVIEW,
+            doc_json: worker_proto.W4DataRef.inline_vec(dj.clone()),
+        }
+        let .Ok(sepb) = worker_proto.encode_w5_separations_req(sepr) else { assert false; return }
+        assert wk.submit(14u32, worker_proto.OP_VEC_PREPRESS_SEPARATIONS, 0u32, sepb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(14u32, 100u32) == worker_proto.BDW_STEP_DONE
+        let .Some(sepdp) = vw_test_done_payload(vw_test_take(sh).view_of(), 14u32) else { assert false; return }
+        let .Ok(sepres) = worker_proto.decode_w5_separations_res(sepdp.view_of()) else { assert false; return }
+        assert sepres.plates.len() >= 4u64 && sepres.preview_rgba.byte_len == 32u64 * 16u64 * 4u64
+
+        // 4b. Prepress separations honors plate filter, media images, and incomplete flag.
+        let di = doc.Doc.new("sep-img", "SepImg", 1u64)
+        let ir = doc.Node.new(di.alloc_id(), .Rect, "Img")
+        ir.w = 16.0; ir.h = 16.0
+        ir.fills.push(doc.Paint.image("h1", 1u32, 1u32, .Fill))
+        let ir_id = di.add_node(di.pages[0u64], move ir)
+        di.recompute_all_transforms()
+        let dij = std.bytes.of_str(doc.encode_doc(di))
+        let sm = worker_proto.W5SepMedia {
+            images: [worker_proto.W5SepImage { hash: "h1", w: 1u32, h: 1u32, rgba: [0u8, 0u8, 0u8, 255u8] }],
+        }
+        let .Ok(smb) = worker_proto.encode_w5_sep_media(sm) else { assert false; return }
+        let sepr2 = worker_proto.W5SeparationsReq {
+            page_id: di.pages[0u64],
+            world_rect: geom.Rect.new(0.0, 0.0, 16.0, 16.0),
+            width: 8u32, height: 8u32,
+            plates: ["Black"],
+            doc_json: worker_proto.W4DataRef.inline_vec(dij.clone()),
+            media: worker_proto.W4DataRef.inline_vec(move smb),
+        }
+        let .Ok(sepb2) = worker_proto.encode_w5_separations_req(sepr2) else { assert false; return }
+        assert wk.submit(16u32, worker_proto.OP_VEC_PREPRESS_SEPARATIONS, 0u32, sepb2.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(16u32, 100u32) == worker_proto.BDW_STEP_DONE
+        let .Some(sepdp2) = vw_test_done_payload(vw_test_take(sh).view_of(), 16u32) else { assert false; return }
+        let .Ok(sepres2) = worker_proto.decode_w5_separations_res(sepdp2.view_of()) else { assert false; return }
+        assert !sepres2.incomplete && sepres2.plates.len() == 1u64 && sepres2.plates[0u64].name == "Black"
+        assert sepres2.plates[0u64].max_pct >= 79.0 && sepres2.tac_max_pct > 250.0
+        let sepr3 = worker_proto.W5SeparationsReq {
+            page_id: di.pages[0u64],
+            world_rect: geom.Rect.new(0.0, 0.0, 16.0, 16.0),
+            width: 8u32, height: 8u32,
+            doc_json: worker_proto.W4DataRef.inline_vec(move dij),
+        }
+        let .Ok(sepb3) = worker_proto.encode_w5_separations_req(sepr3) else { assert false; return }
+        assert wk.submit(17u32, worker_proto.OP_VEC_PREPRESS_SEPARATIONS, 0u32, sepb3.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(17u32, 100u32) == worker_proto.BDW_STEP_DONE
+        let .Some(sepdp3) = vw_test_done_payload(vw_test_take(sh).view_of(), 17u32) else { assert false; return }
+        let .Ok(sepres3) = worker_proto.decode_w5_separations_res(sepdp3.view_of()) else { assert false; return }
+        assert sepres3.incomplete && sepres3.incomplete_nodes.contains(ir_id) && sepres3.tac_max_pct == 0.0
+
+        // 5. Prepress package plan excludes EmbedNever & OsScanned ICC and sets omit_rules_json.
+        let pkr = worker_proto.W5PackagePlanReq {
+            flags: worker_proto.W5_PKG_FLAG_PROFILES | worker_proto.W5_PKG_FLAG_REPORT | worker_proto.W5_PKG_FLAG_MANIFEST | worker_proto.W5_PKG_FLAG_FOR_SHARE,
+            doc_bytes_len: 1024u64,
+            profiles: [
+                worker_proto.W5ProfileCandWire { sha256: "1111111111111111111111111111111111111111111111111111111111111111", name: "Never.icc", bytes_len: 128u64, embed_policy: 2u8, origin: 2u8 },
+                worker_proto.W5ProfileCandWire { sha256: "2222222222222222222222222222222222222222222222222222222222222222", name: "Os.icc", bytes_len: 128u64, embed_policy: 0u8, origin: 3u8 },
+            ],
+            doc_json: worker_proto.W4DataRef.inline_vec(move dj),
+        }
+        let .Ok(pkb) = worker_proto.encode_w5_package_plan_req(pkr) else { assert false; return }
+        assert wk.submit(15u32, worker_proto.OP_VEC_PREPRESS_PACKAGE_PLAN, 0u32, pkb.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(15u32, 100u32) == worker_proto.BDW_STEP_DONE
+        let .Some(pkdp) = vw_test_done_payload(vw_test_take(sh).view_of(), 15u32) else { assert false; return }
+        let .Ok(pkres) = worker_proto.decode_w5_package_plan_res(pkdp.view_of()) else { assert false; return }
+        assert pkres.omit_rules_json && pkres.excluded.len() >= 2u64
+        for i in 0u64..pkres.entries.len() {
+            assert !pkres.entries[i].rel_path.contains("rules.json")
+            assert !pkres.entries[i].rel_path.contains("Never.icc")
+            assert !pkres.entries[i].rel_path.contains("Os.icc")
+        }
+    }
+}

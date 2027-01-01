@@ -1,0 +1,690 @@
+/// Pure, zero-dependency, cross-platform path validation and filename helpers.
+///
+/// Enforces one portable contract across macOS, Linux, Windows, and browser OPFS:
+/// no NUL, control, or Unicode bidi-control characters, no backslashes, no colons or Windows-forbidden
+/// punctuation, no trailing dots or spaces, no Windows reserved device names
+/// (including `COM0..9`, `LPT0..9`, superscripts `¹`/`²`/`³`, and `$` aliases),
+/// no `.` / `..` / `.git` segments, no absolute or empty segments, and strict
+/// byte-length and depth caps. All routines are iterative and trap-free.
+namespace path_safe
+
+/// Maximum UTF-8 byte length of a single filename component.
+pub const MAX_LEAF_BYTES: u64 = 255u64
+
+/// Maximum UTF-8 byte length of a relative path.
+pub const MAX_REL_PATH_BYTES: u64 = 4096u64
+
+/// Maximum number of `/`-separated segments in a relative path.
+pub const MAX_REL_SEGMENTS: u64 = 128u64
+
+/// Reason a leaf name or relative path was rejected.
+@derive(Copy, Eq, Show)
+pub enum PathError {
+    Empty
+    TooLong
+    TooDeep
+    Absolute
+    Backslash
+    NulByte
+    ControlChar
+    ForbiddenChar
+    DotSegment
+    EmptySegment
+    TrailingDotOrSpace
+    ReservedName
+    GitSegment
+    InvalidUtf8
+}
+
+/// Human-readable description of a `PathError`.
+pub fn PathError.message(e: PathError) -> str {
+    match e {
+        .Empty => "path is empty",
+        .TooLong => "path exceeds maximum byte length",
+        .TooDeep => "path exceeds maximum segment count",
+        .Absolute => "absolute path is not allowed",
+        .Backslash => "backslash is not allowed in path",
+        .NulByte => "NUL byte is not allowed in path",
+        .ControlChar => "control character is not allowed in path",
+        .ForbiddenChar => "forbidden character in path component",
+        .DotSegment => "dot path segment is not allowed",
+        .EmptySegment => "empty path segment is not allowed",
+        .TrailingDotOrSpace => "path component cannot end with a dot or space",
+        .ReservedName => "reserved device name is not allowed",
+        .GitSegment => ".git path segment is not allowed",
+        .InvalidUtf8 => "path is not valid UTF-8",
+    }
+}
+
+@inline
+priv fn ps_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@inline
+priv fn ps_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn ps_is_forbidden_leaf_byte(b: u8) -> bool {
+    b == '/' || b == ':' || b == '"' || b == '<' || b == '>' || b == '|' || b == '?' || b == '*'
+}
+
+/// Returns the UTF-8 byte length (`2` or `3`) when `bytes[i..end]` starts with a
+/// Unicode bidirectional control character (`U+061C`, `U+200E..=U+200F`,
+/// `U+202A..=U+202E`, `U+2066..=U+2069`) that can reorder filenames and spoof
+/// extensions, or `0` otherwise.
+@inline
+priv fn ps_bidi_control_len(bytes: [u8], i: u64, end: u64) -> u64 {
+    if i >= end { return 0u64 }
+    let rem = end - i
+    let b0 = bytes[i]
+    if b0 == 0xD8u8 && rem >= 2u64 && bytes[i + 1u64] == 0x9Cu8 {
+        return 2u64
+    }
+    if b0 == 0xE2u8 && rem >= 3u64 {
+        let b1 = bytes[i + 1u64]
+        let b2 = bytes[i + 2u64]
+        if b1 == 0x80u8 && (b2 == 0x8Eu8 || b2 == 0x8Fu8 || (b2 >= 0xAAu8 && b2 <= 0xAEu8)) {
+            return 3u64
+        }
+        if b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8 {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+@inline
+priv fn ps_eq_ci_bytes(bytes: [u8], start: u64, len: u64, lit: str) -> bool {
+    if len != lit.len() { return false }
+    for i in 0u64..len {
+        if ps_ascii_lower(bytes[start + i]) != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// Returns `true` if `bytes[start..end]` is `.git` (ASCII case-insensitive).
+priv fn ps_is_git_bytes(bytes: [u8], start: u64, end: u64) -> bool {
+    end - start == 4u64 && ps_eq_ci_bytes(bytes, start, 4u64, ".git")
+}
+
+/// Returns `true` if `bytes[start..end]` is a Windows reserved device name,
+/// checking the stem before the first `.` or `:` with trailing spaces stripped.
+priv fn ps_is_reserved_bytes(bytes: [u8], start: u64, end: u64) -> bool {
+    let stem_end = end
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b == '.' || b == ':' {
+            stem_end = i
+            break
+        }
+        i += 1u64
+    }
+    while stem_end > start && bytes[stem_end - 1u64] == ' ' {
+        stem_end -= 1u64
+    }
+    let len = stem_end - start
+    if len == 3u64 {
+        return ps_eq_ci_bytes(bytes, start, 3u64, "con")
+            || ps_eq_ci_bytes(bytes, start, 3u64, "prn")
+            || ps_eq_ci_bytes(bytes, start, 3u64, "aux")
+            || ps_eq_ci_bytes(bytes, start, 3u64, "nul")
+    }
+    if len == 6u64 {
+        return ps_eq_ci_bytes(bytes, start, 6u64, "conin$")
+            || ps_eq_ci_bytes(bytes, start, 6u64, "clock$")
+    }
+    if len == 7u64 {
+        return ps_eq_ci_bytes(bytes, start, 7u64, "conout$")
+    }
+    if len == 4u64 || len == 5u64 {
+        let is_port = ps_eq_ci_bytes(bytes, start, 3u64, "com")
+            || ps_eq_ci_bytes(bytes, start, 3u64, "lpt")
+        if !is_port { return false }
+        if len == 4u64 {
+            let d = bytes[start + 3u64]
+            return d >= '0' && d <= '9'
+        }
+        // UTF-8 superscripts: U+00B9 (¹ = C2 B9), U+00B2 (² = C2 B2), U+00B3 (³ = C2 B3).
+        let b0 = bytes[start + 3u64]
+        let b1 = bytes[start + 4u64]
+        return b0 == 0xC2u8 && (b1 == 0xB9u8 || b1 == 0xB2u8 || b1 == 0xB3u8)
+    }
+    false
+}
+
+/// Validates a single UTF-8 byte sequence iteratively (RFC 3629, no surrogates or overlongs).
+priv fn ps_is_valid_utf8(bytes: [u8]) -> bool {
+    let n = bytes.len
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if n - i < 2u64 { return false }
+            if (bytes[i + 1u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if n - i < 3u64 { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 { return false }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if n - i < 4u64 { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b3 = bytes[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if b0 == 0xF0u8 && b1 < 0x90u8 { return false }
+            if b0 == 0xF4u8 && b1 > 0x8Fu8 { return false }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a leaf slice `bytes[start..end]` assuming valid UTF-8.
+priv fn ps_validate_leaf_range(bytes: [u8], start: u64, end: u64, max_bytes: u64) -> Result<(), PathError> {
+    let len = end - start
+    if len == 0u64 { return .Err(.Empty) }
+    if len > max_bytes { return .Err(.TooLong) }
+    if bytes[start] == '.' && (len == 1u64 || (len == 2u64 && bytes[start + 1u64] == '.')) {
+        return .Err(.DotSegment)
+    }
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b == 0u8 { return .Err(.NulByte) }
+        if b < 0x20u8 || b == 0x7Fu8 { return .Err(.ControlChar) }
+        // Reject UTF-8 C1 control characters U+0080..=U+009F (0xC2 0x80..=0x9F).
+        if b == 0xC2u8 && i + 1u64 < end {
+            let b1 = bytes[i + 1u64]
+            if b1 >= 0x80u8 && b1 <= 0x9Fu8 { return .Err(.ControlChar) }
+        }
+        // Reject Unicode bidi override, isolate, and mark controls (extension spoofing).
+        if ps_bidi_control_len(bytes, i, end) > 0u64 { return .Err(.ControlChar) }
+        if b == '\\' { return .Err(.Backslash) }
+        if ps_is_forbidden_leaf_byte(b) { return .Err(.ForbiddenChar) }
+        i += 1u64
+    }
+    let last = bytes[end - 1u64]
+    if last == '.' || last == ' ' { return .Err(.TrailingDotOrSpace) }
+    if ps_is_git_bytes(bytes, start, end) { return .Err(.GitSegment) }
+    if ps_is_reserved_bytes(bytes, start, end) { return .Err(.ReservedName) }
+    .Ok(())
+}
+
+/// Returns `true` if `name` is a Windows reserved device name (with or without extension).
+pub fn is_windows_reserved_name(name: str) -> bool {
+    let b: [u8] = name
+    ps_is_reserved_bytes(b, 0u64, b.len)
+}
+
+/// Returns `true` if `seg` is `.git` (ASCII case-insensitive).
+pub fn is_git_segment(seg: str) -> bool {
+    let b: [u8] = seg
+    ps_is_git_bytes(b, 0u64, b.len)
+}
+
+/// Validates a single portable filename component against `max_bytes`.
+pub fn validate_leaf_max(name: str, max_bytes: u64) -> Result<(), PathError> {
+    let b: [u8] = name
+    ps_validate_leaf_range(b, 0u64, b.len, max_bytes)
+}
+
+/// Validates a single portable filename component against `MAX_LEAF_BYTES` (255).
+pub fn validate_leaf(name: str) -> Result<(), PathError> {
+    validate_leaf_max(name, MAX_LEAF_BYTES)
+}
+
+/// Validates raw bytes as a valid UTF-8 portable filename component.
+pub fn validate_leaf_bytes(bytes: [u8], max_bytes: u64 = MAX_LEAF_BYTES) -> Result<(), PathError> {
+    if !ps_is_valid_utf8(bytes) { return .Err(.InvalidUtf8) }
+    ps_validate_leaf_range(bytes, 0u64, bytes.len, max_bytes)
+}
+
+/// Returns `true` when `name` passes `validate_leaf`.
+pub fn is_valid_leaf(name: str) -> bool {
+    validate_leaf(name) is .Ok(_)
+}
+
+/// Validates a forward-slash relative path with caller-supplied caps.
+///
+/// Rejects empty strings, leading `/`, Windows drive prefixes (`C:...`),
+/// UNC/backslash paths, NUL and control characters, empty segments (`a//b`
+/// or trailing `/`), `.` / `..` / `.git`, and any invalid leaf component.
+pub fn validate_rel_path_with(
+    raw: str,
+    max_bytes: u64,
+    max_leaf_bytes: u64,
+    max_segments: u64,
+) -> Result<(), PathError> {
+    let b: [u8] = raw
+    let n = b.len
+    if n == 0u64 { return .Err(.Empty) }
+    if n > max_bytes { return .Err(.TooLong) }
+    if b[0u64] == '/' { return .Err(.Absolute) }
+    if b[0u64] == '\\' {
+        if n >= 2u64 && b[1u64] == '\\' { return .Err(.Absolute) }
+        return .Err(.Backslash)
+    }
+    if n >= 2u64 && ps_is_ascii_alpha(b[0u64]) && b[1u64] == ':' {
+        return .Err(.Absolute)
+    }
+    let segs: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || b[i] == '/' {
+            if i == start { return .Err(.EmptySegment) }
+            segs += 1u64
+            if segs > max_segments { return .Err(.TooDeep) }
+            match ps_validate_leaf_range(b, start, i, max_leaf_bytes) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Validates a forward-slash relative path using default caps.
+pub fn validate_rel_path(raw: str) -> Result<(), PathError> {
+    validate_rel_path_with(raw, MAX_REL_PATH_BYTES, MAX_LEAF_BYTES, MAX_REL_SEGMENTS)
+}
+
+/// Returns `true` when `raw` passes `validate_rel_path`.
+pub fn is_valid_rel_path(raw: str) -> bool {
+    validate_rel_path(raw) is .Ok(_)
+}
+
+/// Strict relative-path sanitizer: returns a copy of `raw` iff it is already a
+/// safe canonical relative path. Never silently strips `..` or rewrites `\`.
+pub fn sanitize_rel_path(raw: str) -> Option<str> {
+    if validate_rel_path(raw) is .Ok(_) { .Some(raw.clone()) } else { .None }
+}
+
+/// Validates raw bytes (such as an archive entry name) as UTF-8 and a safe relative path.
+pub fn sanitize_rel_path_bytes(raw: [u8]) -> Result<str, PathError> {
+    if raw.len == 0u64 { return .Err(.Empty) }
+    if raw.len > MAX_REL_PATH_BYTES { return .Err(.TooLong) }
+    if !ps_is_valid_utf8(raw) { return .Err(.InvalidUtf8) }
+    let s = std.text.from_utf8_slice(raw) catch { _ => return .Err(.InvalidUtf8) }
+    match validate_rel_path(s) {
+        .Ok(_) => .Ok(move s),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Splits a validated relative path into `(parent, leaf)`.
+/// `parent` is `""` for a single-segment path.
+pub fn split_rel_parent_leaf(rel: str) -> Result<(str, str), PathError> {
+    match validate_rel_path(rel) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let n = rel.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if rel.byte(i) == '/' {
+            let parent = rel[0u64..i].clone()
+            let leaf = rel[i + 1u64..n].clone()
+            return .Ok((move parent, move leaf))
+        }
+    }
+    .Ok(("", rel.clone()))
+}
+
+/// Truncates a valid UTF-8 byte buffer to at most `limit` bytes on a character boundary.
+priv fn ps_utf8_trunc_len(bytes: [u8], limit: u64) -> u64 {
+    if bytes.len <= limit { return bytes.len }
+    let cut = limit
+    while cut > 0u64 && (bytes[cut] & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    cut
+}
+
+/// Turns an arbitrary user-facing label (e.g. an export rename template) into a
+/// portable leaf name of at most `max_bytes` bytes (clamped to `1..=MAX_LEAF_BYTES`).
+/// Replaces forbidden/control/bidi-control/separator characters with `_`, strips trailing dots and
+/// spaces, and prefixes `_` for reserved device names, `.`, `..`, and `.git`.
+pub fn sanitize_leaf_lossy(raw: str, fallback: str = "untitled", max_bytes: u64 = MAX_LEAF_BYTES) -> str {
+    let cap = if max_bytes == 0u64 {
+        1u64
+    } else if max_bytes > MAX_LEAF_BYTES {
+        MAX_LEAF_BYTES
+    } else {
+        max_bytes
+    }
+    let src: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(if src.len < cap { src.len } else { cap })
+    let i: u64 = 0u64
+    while i < src.len {
+        let b = src[i]
+        if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 || b == '\\' || ps_is_forbidden_leaf_byte(b) {
+            out.push_byte('_')
+            i += 1u64
+        } else if b == 0xC2u8 && i + 1u64 < src.len && src[i + 1u64] >= 0x80u8 && src[i + 1u64] <= 0x9Fu8 {
+            out.push_byte('_')
+            i += 2u64
+        } else {
+            let bidi_len = ps_bidi_control_len(src, i, src.len)
+            if bidi_len > 0u64 {
+                out.push_byte('_')
+                i += bidi_len
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        }
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    let end = ps_utf8_trunc_len(v.view_of(), cap)
+    while end > 0u64 && (v[end - 1u64] == '.' || v[end - 1u64] == ' ') {
+        end -= 1u64
+    }
+    v.truncate(end)
+    if v.is_empty() {
+        let fb = if is_valid_leaf(fallback) && fallback.len() <= cap { fallback.clone() } else { "x" }
+        return fb
+    }
+    let cand = std.text.from_utf8_lossy(v.view_of())
+    if validate_leaf_max(cand, cap) is .Ok(_) {
+        return cand
+    }
+    // Prefix `_` to neutralize reserved names, `.`, `..`, or `.git`.
+    let pref = std.bytes.Bytes.with_capacity(cap)
+    pref.push_byte('_')
+    if cap > 1u64 {
+        let keep = ps_utf8_trunc_len(v.view_of(), cap - 1u64)
+        for k in 0u64..keep { pref.push_byte(v[k]) }
+    }
+    let pv = std.bytes.Bytes.into_vec(move pref)
+    let pend = pv.len()
+    while pend > 0u64 && (pv[pend - 1u64] == '.' || pv[pend - 1u64] == ' ') {
+        pend -= 1u64
+    }
+    pv.truncate(pend)
+    let pcand = std.text.from_utf8_lossy(pv.view_of())
+    if validate_leaf_max(pcand, cap) is .Ok(_) {
+        return pcand
+    }
+    if is_valid_leaf(fallback) && fallback.len() <= cap { fallback.clone() } else { "_" }
+}
+
+priv const PS_HEX_LOWER: str = "0123456789abcdef"
+
+priv fn ps_push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let x = v
+    while x > 0u64 {
+        digits[n] = PS_HEX_LOWER.byte(x & 15u64)
+        n += 1u64
+        x = x >> 4u64
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn ps_parse_canon_hex_u64(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    let len = end - start
+    if len == 0u64 || len > 16u64 { return .None }
+    if len > 1u64 && bytes[start] == '0' { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let c = bytes[i]
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+/// Formats a `(peer, seq)` node identifier as a portable filename key
+/// `<peer_hex>-<seq_hex>` in minimal lowercase hex with no `:`.
+///
+/// The result is always a valid leaf name (3..=33 ASCII bytes, `[0-9a-f-]+`).
+pub fn node_id_file_key(peer: u64, seq: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(33u64)
+    ps_push_hex_u64(mut out, peer)
+    out.push_byte('-')
+    ps_push_hex_u64(mut out, seq)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parses a canonical `<peer_hex>-<seq_hex>` filename key produced by
+/// `node_id_file_key`. Rejects uppercase, leading zeros, `:`, and extra `-`.
+pub fn parse_node_id_file_key(key: str) -> Option<(u64, u64)> {
+    let b: [u8] = key
+    if b.len < 3u64 || b.len > 33u64 { return .None }
+    let dash: u64 = b.len
+    for i in 0u64..b.len {
+        if b[i] == '-' {
+            if dash != b.len { return .None }
+            dash = i
+        }
+    }
+    if dash == 0u64 || dash + 1u64 >= b.len { return .None }
+    let .Some(peer) = ps_parse_canon_hex_u64(b, 0u64, dash) else { return .None }
+    let .Some(seq) = ps_parse_canon_hex_u64(b, dash + 1u64, b.len) else { return .None }
+    .Some((peer, seq))
+}
+
+test "path_safe leaf validator accepts portable names and rejects hazards" {
+    assert is_valid_leaf("poster.bleed")
+    assert is_valid_leaf("01-home.jsonl")
+    assert is_valid_leaf("foo..bar.png")
+    assert is_valid_leaf(".gitignore")
+    assert is_valid_leaf("..hidden")
+    assert is_valid_leaf("café_2026.dng")
+    assert is_valid_leaf("console.txt")
+    assert is_valid_leaf("com10.txt")
+    assert is_valid_leaf("lpt10")
+    assert is_valid_leaf("null.bin")
+
+    assert validate_leaf("") == .Err(.Empty)
+    assert validate_leaf(".") == .Err(.DotSegment)
+    assert validate_leaf("..") == .Err(.DotSegment)
+    assert validate_leaf("...") == .Err(.TrailingDotOrSpace)
+    assert validate_leaf("a.") == .Err(.TrailingDotOrSpace)
+    assert validate_leaf("a ") == .Err(.TrailingDotOrSpace)
+    assert validate_leaf("a:b") == .Err(.ForbiddenChar)
+    assert validate_leaf("n_1:2") == .Err(.ForbiddenChar)
+    assert validate_leaf("a/b") == .Err(.ForbiddenChar)
+    assert validate_leaf("a\\b") == .Err(.Backslash)
+    assert validate_leaf("a<b") == .Err(.ForbiddenChar)
+    assert validate_leaf("a>b") == .Err(.ForbiddenChar)
+    assert validate_leaf("a\"b") == .Err(.ForbiddenChar)
+    assert validate_leaf("a|b") == .Err(.ForbiddenChar)
+    assert validate_leaf("a?b") == .Err(.ForbiddenChar)
+    assert validate_leaf("a*b") == .Err(.ForbiddenChar)
+    assert validate_leaf("a\0b") == .Err(.NulByte)
+    assert validate_leaf("a\nb") == .Err(.ControlChar)
+    assert validate_leaf("a\tb") == .Err(.ControlChar)
+    assert validate_leaf_bytes([0x61u8, 0x7Fu8]) == .Err(.ControlChar)
+    assert validate_leaf_bytes([0x61u8, 0xC2u8, 0x80u8]) == .Err(.ControlChar)
+    assert validate_leaf_bytes([0x61u8, 0xC2u8, 0x9Fu8]) == .Err(.ControlChar)
+
+    // Unicode bidi mark, embedding/override, and isolate controls (all 12 codepoints).
+    let bidi_leaves: [str; 12] = [
+        "pic\u{061C}gnp.png",
+        "pic\u{200E}gnp.png",
+        "pic\u{200F}gnp.png",
+        "pic\u{202A}gnp.png",
+        "pic\u{202B}gnp.png",
+        "pic\u{202C}gnp.png",
+        "pic\u{202D}gnp.png",
+        "pic\u{202E}gnp.png",
+        "pic\u{2066}gnp.png",
+        "pic\u{2067}gnp.png",
+        "pic\u{2068}gnp.png",
+        "pic\u{2069}gnp.png",
+    ]
+    for name in bidi_leaves {
+        assert validate_leaf(name) == .Err(.ControlChar)
+        assert !is_valid_leaf(name)
+        assert validate_rel_path("Links/$name") == .Err(.ControlChar)
+        assert !is_valid_rel_path("Links/$name")
+        assert sanitize_rel_path("Links/$name") is .None
+        assert sanitize_leaf_lossy(name) == "pic_gnp.png"
+        assert is_valid_leaf(sanitize_leaf_lossy(name))
+    }
+    assert validate_leaf_bytes([0x61u8, 0xD8u8, 0x9Cu8]) == .Err(.ControlChar)
+    assert validate_leaf_bytes([0x61u8, 0xE2u8, 0x80u8, 0xAEu8]) == .Err(.ControlChar)
+    assert validate_leaf_bytes([0x61u8, 0xE2u8, 0x81u8, 0xA6u8]) == .Err(.ControlChar)
+    assert sanitize_rel_path_bytes([0x61u8, 0x2Fu8, 0xE2u8, 0x80u8, 0xAEu8, 0x62u8]) == .Err(.ControlChar)
+    // Adjacent non-bidi codepoints stay accepted (no range off-by-one).
+    assert is_valid_leaf("a\u{061B}b.png")
+    assert is_valid_leaf("a\u{200D}b.png")
+    assert is_valid_leaf("a\u{2010}b.png")
+    assert is_valid_leaf("a\u{202F}b.png")
+    assert is_valid_leaf("a\u{206A}b.png")
+    assert validate_leaf(".git") == .Err(.GitSegment)
+    assert validate_leaf(".GIT") == .Err(.GitSegment)
+    assert validate_leaf(".Git") == .Err(.GitSegment)
+
+    // Invalid UTF-8 sequences.
+    assert validate_leaf_bytes([0xFFu8]) == .Err(.InvalidUtf8)
+    assert validate_leaf_bytes([0xC0u8, 0xAFu8]) == .Err(.InvalidUtf8)
+    assert validate_leaf_bytes([0xEDu8, 0xA0u8, 0x80u8]) == .Err(.InvalidUtf8)
+    assert validate_leaf_bytes([0xE2u8, 0x82u8]) == .Err(.InvalidUtf8)
+}
+
+test "path_safe rejects all Windows reserved device names and superscripts" {
+    let bad: [str; 22] = [
+        "CON", "con", "Con.txt", "CON .txt", "PRN", "prn.tar.gz",
+        "AUX", "NUL", "nul.bleed", "CONIN$", "CONOUT$", "CLOCK$",
+        "COM0", "COM1", "com9.dat", "LPT0", "LPT1", "lpt9.bin",
+        "COM¹", "com².txt", "LPT³", "lpt¹.xmp",
+    ]
+    for name in bad {
+        assert is_windows_reserved_name(name)
+        assert validate_leaf(name) == .Err(.ReservedName)
+    }
+    assert !is_windows_reserved_name("COM")
+    assert !is_windows_reserved_name("LPT")
+    assert !is_windows_reserved_name("COM10")
+    assert !is_windows_reserved_name("LPT10")
+    assert !is_windows_reserved_name("COMa")
+    assert !is_windows_reserved_name("printer")
+}
+
+test "path_safe length caps and relative path zip-slip rejection" {
+    let ok255 = std.bytes.Bytes.with_capacity(255u64)
+    for _ in 0u64..255u64 { ok255.push_byte('a') }
+    let s255 = std.bytes.Bytes.into_str_lossy(move ok255)
+    assert is_valid_leaf(s255)
+
+    let bad256 = std.bytes.Bytes.with_capacity(256u64)
+    for _ in 0u64..256u64 { bad256.push_byte('a') }
+    let s256 = std.bytes.Bytes.into_str_lossy(move bad256)
+    assert validate_leaf(s256) == .Err(.TooLong)
+
+    // Relative path length cap (4096).
+    let long_rel = std.bytes.Bytes.with_capacity(4097u64)
+    for i in 0u64..4097u64 {
+        if i > 0u64 && i % 200u64 == 0u64 { long_rel.push_byte('/') } else { long_rel.push_byte('b') }
+    }
+    let slong = std.bytes.Bytes.into_str_lossy(move long_rel)
+    assert validate_rel_path(slong) == .Err(.TooLong)
+
+    // Valid relative paths.
+    assert sanitize_rel_path("manifest.json") == .Some("manifest.json")
+    assert sanitize_rel_path("meshes/1a2b-ff.bdm") == .Some("meshes/1a2b-ff.bdm")
+    assert sanitize_rel_path("icc/abcdef01.icc") == .Some("icc/abcdef01.icc")
+    assert split_rel_parent_leaf("manifest.json") == .Ok(("", "manifest.json"))
+    assert split_rel_parent_leaf("a/b/c.bdt") == .Ok(("a/b", "c.bdt"))
+
+    // Zip-slip, absolute, backslash, UNC, drive, empty segments, reserved.
+    assert validate_rel_path("") == .Err(.Empty)
+    assert validate_rel_path("/etc/passwd") == .Err(.Absolute)
+    assert validate_rel_path("//server/share") == .Err(.Absolute)
+    assert validate_rel_path("\\\\server\\share") == .Err(.Absolute)
+    assert validate_rel_path("C:/Windows/win.ini") == .Err(.Absolute)
+    assert validate_rel_path("c:foo.txt") == .Err(.Absolute)
+    assert validate_rel_path("..\\evil.txt") == .Err(.Backslash)
+    assert validate_rel_path("a\\b.txt") == .Err(.Backslash)
+    assert validate_rel_path("../evil.txt") == .Err(.DotSegment)
+    assert validate_rel_path("a/../../evil.txt") == .Err(.DotSegment)
+    assert validate_rel_path("a/./b") == .Err(.DotSegment)
+    assert validate_rel_path("a//b") == .Err(.EmptySegment)
+    assert validate_rel_path("a/b/") == .Err(.EmptySegment)
+    assert validate_rel_path("a/.git/config") == .Err(.GitSegment)
+    assert validate_rel_path("meshes/n_1:2.bdm") == .Err(.ForbiddenChar)
+    assert validate_rel_path("dir/NUL.txt") == .Err(.ReservedName)
+    assert validate_rel_path("dir/COM².bin") == .Err(.ReservedName)
+    assert validate_rel_path("dir/file.txt ") == .Err(.TrailingDotOrSpace)
+    assert validate_rel_path("dir/sub./file.txt") == .Err(.TrailingDotOrSpace)
+    assert validate_rel_path("a/b\0c") == .Err(.NulByte)
+    assert sanitize_rel_path("../evil") is .None
+    assert validate_rel_path_with("a/b/c", 64u64, 16u64, 2u64) == .Err(.TooDeep)
+    assert sanitize_rel_path_bytes(b"tiles/ab.bdt") == .Ok("tiles/ab.bdt")
+    assert sanitize_rel_path_bytes([0x61u8, 0x2Fu8, 0xFFu8]) == .Err(.InvalidUtf8)
+}
+
+test "path_safe node_id_file_key round-trip and sanitize_leaf_lossy" {
+    assert node_id_file_key(0u64, 0u64) == "0-0"
+    assert node_id_file_key(1u64, 2u64) == "1-2"
+    assert node_id_file_key(0xdead_beefu64, 0x1au64) == "deadbeef-1a"
+    let max_k = node_id_file_key(0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64)
+    assert max_k == "ffffffffffffffff-ffffffffffffffff"
+    assert !max_k.contains(":")
+    assert is_valid_leaf(max_k)
+    assert is_valid_rel_path("meshes/$max_k.bdm")
+
+    assert parse_node_id_file_key("0-0") == .Some((0u64, 0u64))
+    assert parse_node_id_file_key("deadbeef-1a") == .Some((0xdead_beefu64, 0x1au64))
+    assert parse_node_id_file_key(max_k) == .Some((0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64))
+    assert parse_node_id_file_key("n_1:2") is .None
+    assert parse_node_id_file_key("1:2") is .None
+    assert parse_node_id_file_key("01-2") is .None
+    assert parse_node_id_file_key("1-02") is .None
+    assert parse_node_id_file_key("AB-1") is .None
+    assert parse_node_id_file_key("1-2-3") is .None
+    assert parse_node_id_file_key("-1") is .None
+    assert parse_node_id_file_key("1-") is .None
+    assert parse_node_id_file_key("10000000000000000-1") is .None
+
+    assert is_valid_leaf(sanitize_leaf_lossy("CON.txt"))
+    assert sanitize_leaf_lossy("CON.txt") == "_CON.txt"
+    assert sanitize_leaf_lossy("a/b:c*d?.png") == "a_b_c_d_.png"
+    assert sanitize_leaf_lossy("...") == "untitled"
+    assert sanitize_leaf_lossy(".git") == "_.git"
+    let utf8_cut = sanitize_leaf_lossy("café", "x", 4u64)
+    assert utf8_cut == "caf"
+    assert is_valid_leaf(utf8_cut)
+    // Replacing bidi controls with `_` prevents joining into `rules.json` or reserved names.
+    assert sanitize_leaf_lossy("rules\u{200E}.json") == "rules_.json"
+    assert sanitize_leaf_lossy("a\u{061C}b\u{2066}c\u{2069}.png") == "a_b_c_.png"
+    assert sanitize_leaf_lossy("\u{202E}") == "_"
+    assert sanitize_leaf_lossy("a\u{202E}b", "x", 2u64) == "a_"
+    assert sanitize_leaf_lossy("...", "bad\u{202E}") == "x"
+}

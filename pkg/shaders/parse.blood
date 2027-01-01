@@ -1,0 +1,1356 @@
+/// Custom WGSL parameter annotation parser for the live Shader Editor.
+///
+/// Supports two annotation styles (capped at `MAX_PARAMS` = 16):
+/// 1. Bleed inline `@param` directives:
+///    `// @param name="speed" label="Speed" type="float" default=0.6 min=0 max=3 step=0.05`
+///    `// @param name="tint" type="color" default=#e12631`
+///    `// @param name="center" type="vec2" default="0.5, 0.5" min=0 max=1 step=0.01`
+///    `// @param name="invert" type="bool" default=true`
+///    `// @param name="mode" type="enum" default=1 min=0 max=2`
+/// 2. Official `pkg/shader`-style annotations on `struct Params` fields (preceding line,
+///    trailing inline comment, or standalone with `name(...)` / positional name):
+///    `// @range(0, 2) step(0.01) default(0.6) label("Speed")`
+///    `// @color default(#0b1026) label("Night")`
+///    `// @xy range(-1, 1) default(0.25, -0.5)` / `@point` / `@bool` / `@int` / `@angle` / `@enum(a, b)`
+namespace shaders
+
+priv struct PendingAnn {
+    active: bool = false
+    hidden: bool = false
+    has_kind: bool = false
+    kind: doc.ShaderParamKind = .Float
+    name: str = ""
+    label: str = ""
+    def_str: str = ""
+    has_min: bool = false
+    has_max: bool = false
+    has_step: bool = false
+    min: f32 = 0.0
+    max: f32 = 1.0
+    step: f32 = 0.01
+    options: Vec<str> = []
+}
+
+@inline
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+@inline
+priv fn is_ident_cont(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+@inline
+priv fn is_key_cont(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n && is_ws(s.byte(i)) { i += 1u64 }
+    i
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    let n = t.len()
+    if n >= 2u64 {
+        let a = t.byte(0u64)
+        let b = t.byte(n - 1u64)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            return t[1u64..(n - 1u64)].clone()
+        }
+    }
+    t
+}
+
+priv fn parse_f32_opt(s: str) -> Option<f32> {
+    let t = strip_quotes(s)
+    if t.len() == 0u64 { return .None }
+    let r = try std.num.parse_f32(t)
+    match r {
+        .Ok(v) => if std.f32.is_finite(v) { .Some(v) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn parse_color_opt(s: str) -> Option<geom.Color> {
+    let t = strip_quotes(s)
+    if t.len() == 0u64 { return .None }
+    // Handle CSS `var(--token, #fallback)` used in pkg/shader annotations.
+    if t.starts_with("var(") && t.ends_with(")") {
+        let inner = t[4u64..(t.len() - 1u64)].clone()
+        let comma = try std.text.find(inner, ",")
+        if comma is .Ok(ci) {
+            return parse_color_opt(inner[(ci + 1u64)..inner.len()].clone())
+        }
+        return .None
+    }
+    if shader.color_bits(t) is .Some(bits) {
+        return .Some(geom.Color.rgba_u32(bits))
+    }
+    geom.Color.parse_hex(t)
+}
+
+priv fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let depth: u32 = 0u32
+    while i < n {
+        let b = s.byte(i)
+        if b == '(' || b == '[' {
+            depth += 1u32
+        } else if (b == ')' || b == ']') && depth > 0u32 {
+            depth -= 1u32
+        } else if b == ',' && depth == 0u32 {
+            let part = strip_quotes(s[start..i].clone())
+            if part.len() > 0u64 { out.push(move part) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail = strip_quotes(s[start..n].clone())
+    if tail.len() > 0u64 { out.push(move tail) }
+    out
+}
+
+priv fn parse_vec2_opt(s: str) -> Option<(f32, f32)> {
+    let t = strip_quotes(s)
+    let n = t.len()
+    if n >= 2u64 {
+        let a = t.byte(0u64)
+        let b = t.byte(n - 1u64)
+        if (a == '(' && b == ')') || (a == '[' && b == ']') {
+            t = t[1u64..(n - 1u64)].clone()
+        }
+    }
+    let parts = split_csv(t)
+    if parts.len() >= 2u64 {
+        let .Some(x) = parse_f32_opt(parts[0u64]) else { return .None }
+        let .Some(y) = parse_f32_opt(parts[1u64]) else { return .None }
+        return .Some((x, y))
+    }
+    // Also accept space-separated `"0.5 0.25"`.
+    let tr = t.trim()
+    let sp = try std.text.find(tr, " ")
+    if sp is .Ok(si) {
+        let .Some(x) = parse_f32_opt(tr[0u64..si].clone()) else { return .None }
+        let .Some(y) = parse_f32_opt(tr[(si + 1u64)..tr.len()].clone()) else { return .None }
+        return .Some((x, y))
+    }
+    .None
+}
+
+priv fn parse_bool_val(s: str) -> f32 {
+    let t = std.text.ascii_lower_str(strip_quotes(s))
+    if t == "true" || t == "1" || t == "yes" || t == "on" { 1.0 } else { 0.0 }
+}
+
+priv fn humanize_label(name: str) -> str {
+    let out: str = ""
+    let cap_next = true
+    let n = name.len()
+    for i in 0u64..n {
+        let b = name.byte(i)
+        if b == '_' || b == '-' {
+            if out.len() > 0u64 { out.push_byte(' ') }
+            cap_next = true
+        } else if b < 128u8 {
+            if cap_next {
+                out.push_byte(std.text.ascii_upper(b))
+                cap_next = false
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    if out.len() == 0u64 { name.clone() } else { out }
+}
+
+priv fn read_value_token(s: str, from: u64) -> (str, u64) {
+    let n = s.len()
+    let i = skip_ws(s, from)
+    if i >= n { return ("", n) }
+    let first = s.byte(i)
+    if first == '"' || first == '\'' {
+        let q = first
+        i += 1u64
+        let start = i
+        while i < n && s.byte(i) != q { i += 1u64 }
+        let val = s[start..i].clone()
+        if i < n { i += 1u64 }
+        return (val, i)
+    }
+    if first == '(' || first == '[' {
+        let close: u8 = if first == '(' { ')' } else { ']' }
+        let start = i
+        let depth: u32 = 0u32
+        while i < n {
+            let b = s.byte(i)
+            if b == first { depth += 1u32 }
+            else if b == close {
+                depth -= 1u32
+                if depth == 0u32 { i += 1u64; break }
+            }
+            i += 1u64
+        }
+        return (s[start..i].clone(), i)
+    }
+    let start = i
+    let depth: u32 = 0u32
+    while i < n {
+        let b = s.byte(i)
+        if b == '(' { depth += 1u32 }
+        else if b == ')' && depth > 0u32 { depth -= 1u32 }
+        else if is_ws(b) && depth == 0u32 { break }
+        i += 1u64
+    }
+    (s[start..i].clone(), i)
+}
+
+priv fn read_paren_arg(s: str, from: u64) -> (str, u64) {
+    let n = s.len()
+    if from >= n || s.byte(from) != '(' { return ("", from) }
+    let i = from + 1u64
+    let start = i
+    let depth: u32 = 1u32
+    let in_q: u8 = 0u8
+    while i < n {
+        let b = s.byte(i)
+        if in_q != 0u8 {
+            if b == in_q { in_q = 0u8 }
+        } else if b == '"' || b == '\'' {
+            in_q = b
+        } else if b == '(' {
+            depth += 1u32
+        } else if b == ')' {
+            depth -= 1u32
+            if depth == 0u32 {
+                return (s[start..i].clone(), i + 1u64)
+            }
+        }
+        i += 1u64
+    }
+    (s[start..n].clone(), n)
+}
+
+priv fn parse_kind_name(s: str) -> Option<doc.ShaderParamKind> {
+    let k = std.text.ascii_lower_str(strip_quotes(s))
+    match k {
+        "float" | "f32" | "number" | "range" | "knob" | "int" | "i32" | "u32" | "angle" => .Some(.Float),
+        "color" | "colour" | "rgb" | "rgba" => .Some(.Color),
+        "vec2" | "vec2f" | "xy" | "point" | "xy-pad" => .Some(.Vec2),
+        "bool" | "boolean" | "toggle" => .Some(.Bool),
+        "enum" | "choice" | "select" => .Some(.Enum),
+        _ => .None,
+    }
+}
+
+priv fn finish_ann(ann: PendingAnn, fallback_name: str, field_ty: str) -> Option<doc.ShaderParam> {
+    if ann.hidden { return .None }
+    let name = if ann.name.len() > 0u64 { ann.name.clone() } else { fallback_name.clone() }
+    if name.len() == 0u64 { return .None }
+    let kind = if ann.has_kind {
+        ann.kind
+    } else {
+        match field_ty {
+            "vec2f" | "vec2<f32>" => doc.ShaderParamKind.Vec2,
+            "vec3f" | "vec3<f32>" | "vec4f" | "vec4<f32>" => doc.ShaderParamKind.Color,
+            "bool" => doc.ShaderParamKind.Bool,
+            _ => doc.ShaderParamKind.Float,
+        }
+    }
+    let label = if ann.label.len() > 0u64 { ann.label.clone() } else { humanize_label(name) }
+    let lo = if ann.has_min { ann.min } else { 0.0 }
+    let hi = if ann.has_max {
+        ann.max
+    } else if kind is .Enum && ann.options.len() > 0u64 {
+        (ann.options.len() - 1u64).to_f32()
+    } else {
+        1.0
+    }
+    let (rmin, rmax) = if lo <= hi { (lo, hi) } else { (hi, lo) }
+    let step = if ann.has_step && ann.step > 0.0 {
+        ann.step
+    } else if kind is .Bool || kind is .Enum {
+        1.0
+    } else {
+        0.01
+    }
+
+    match kind {
+        .Color => {
+            let c = match parse_color_opt(ann.def_str) {
+                .Some(col) => col,
+                .None => geom.Color.white(),
+            }
+            .Some(doc.ShaderParam {
+                name, label, kind: .Color,
+                x: c.r, y: c.g, z: c.b, w: c.a,
+                min: 0.0, max: 1.0, step: 0.01,
+            })
+        },
+        .Vec2 => {
+            let (vx, vy) = match parse_vec2_opt(ann.def_str) {
+                .Some(pt) => pt,
+                .None => (0.5f32, 0.5f32),
+            }
+            .Some(doc.ShaderParam {
+                name, label, kind: .Vec2,
+                x: vx, y: vy, z: 0.0, w: 0.0,
+                min: rmin, max: rmax, step,
+            })
+        },
+        .Bool => {
+            let v = if ann.def_str.len() > 0u64 { parse_bool_val(ann.def_str) } else { 0.0 }
+            .Some(doc.ShaderParam {
+                name, label, kind: .Bool,
+                x: v, y: 0.0, z: 0.0, w: 0.0,
+                min: 0.0, max: 1.0, step: 1.0,
+            })
+        },
+        .Enum => {
+            let v: f32 = 0.0
+            if ann.def_str.len() > 0u64 {
+                if parse_f32_opt(ann.def_str) is .Some(n) {
+                    v = n
+                } else {
+                    let target = strip_quotes(ann.def_str)
+                    for i in 0u64..ann.options.len() {
+                        if ann.options[i] == target {
+                            v = i.to_f32()
+                            break
+                        }
+                    }
+                }
+            }
+            .Some(doc.ShaderParam {
+                name, label, kind: .Enum,
+                x: v, y: 0.0, z: 0.0, w: 0.0,
+                min: rmin, max: rmax, step,
+            })
+        },
+        .Float => {
+            let v = match parse_f32_opt(ann.def_str) {
+                .Some(n) => n,
+                .None => if ann.has_min && ann.has_max { (rmin + rmax) * 0.5 } else { rmin },
+            }
+            .Some(doc.ShaderParam {
+                name, label, kind: .Float,
+                x: v, y: 0.0, z: 0.0, w: 0.0,
+                min: rmin, max: rmax, step,
+            })
+        },
+    }
+}
+
+priv fn parse_at_param_line(rest: str) -> Option<doc.ShaderParam> {
+    let ann = PendingAnn { active: true, has_kind: true, kind: .Float }
+    let n = rest.len()
+    let i = skip_ws(rest, 0u64)
+    while i < n {
+        let ks = i
+        while i < n && is_key_cont(rest.byte(i)) { i += 1u64 }
+        if i == ks {
+            i += 1u64
+            i = skip_ws(rest, i)
+            continue
+        }
+        let key = std.text.ascii_lower_str(rest[ks..i].clone())
+        let j = skip_ws(rest, i)
+        if j < n && rest.byte(j) == '=' {
+            let (val, next_i) = read_value_token(rest, j + 1u64)
+            i = skip_ws(rest, next_i)
+            match key {
+                "name" | "id" => ann.name = strip_quotes(val),
+                "label" | "title" => ann.label = strip_quotes(val),
+                "type" | "kind" => {
+                    let lk = std.text.ascii_lower_str(strip_quotes(val))
+                    if parse_kind_name(lk) is .Some(pk) {
+                        ann.kind = pk
+                        ann.has_kind = true
+                    }
+                    if lk == "int" || lk == "i32" || lk == "u32" {
+                        if !ann.has_step { ann.step = 1.0; ann.has_step = true }
+                    } else if lk == "angle" {
+                        if !ann.has_min { ann.min = 0.0; ann.has_min = true }
+                        if !ann.has_max { ann.max = 360.0; ann.has_max = true }
+                        if !ann.has_step { ann.step = 1.0; ann.has_step = true }
+                    }
+                },
+                "default" | "value" | "val" => ann.def_str = val,
+                "min" => if parse_f32_opt(val) is .Some(v) { ann.min = v; ann.has_min = true },
+                "max" => if parse_f32_opt(val) is .Some(v) { ann.max = v; ann.has_max = true },
+                "step" => if parse_f32_opt(val) is .Some(v) { ann.step = v; ann.has_step = true },
+                "options" => ann.options = split_csv(strip_quotes(val)),
+                _ => {},
+            }
+        } else {
+            // Bare token (e.g. `// @param speed type=float default=0.5`).
+            if ann.name.len() == 0u64 {
+                ann.name = rest[ks..i].clone()
+            }
+            i = j
+        }
+    }
+    finish_ann(ann, "", "")
+}
+
+priv fn apply_shader_ann_comment(mut ann: PendingAnn, comment: str) -> bool {
+    let n = comment.len()
+    let i = skip_ws(comment, 0u64)
+    if i >= n || comment.byte(i) != '@' { return false }
+    let matched = false
+    while i < n {
+        if comment.byte(i) == '@' { i += 1u64 }
+        let ks = i
+        while i < n && is_key_cont(comment.byte(i)) { i += 1u64 }
+        if i == ks {
+            i += 1u64
+            i = skip_ws(comment, i)
+            continue
+        }
+        let key = std.text.ascii_lower_str(comment[ks..i].clone())
+        let arg: str = ""
+        let has_arg = false
+        if i < n && comment.byte(i) == '(' {
+            let (a, ni) = read_paren_arg(comment, i)
+            arg = a
+            has_arg = true
+            i = ni
+        } else if i < n && comment.byte(i) == '=' {
+            let (a, ni) = read_value_token(comment, i + 1u64)
+            arg = a
+            has_arg = true
+            i = ni
+        }
+        match key {
+            "range" => {
+                matched = true
+                ann.active = true
+                if !ann.has_kind { ann.kind = .Float; ann.has_kind = true }
+                if has_arg {
+                    let parts = split_csv(arg)
+                    if parts.len() >= 2u64 {
+                        if parse_f32_opt(parts[0u64]) is .Some(lo) { ann.min = lo; ann.has_min = true }
+                        if parse_f32_opt(parts[1u64]) is .Some(hi) { ann.max = hi; ann.has_max = true }
+                    }
+                } else {
+                    // Positional shorthand: `// @range speed 0 2 0.6`
+                    let (t0, n0) = read_value_token(comment, i)
+                    if t0.len() > 0u64 && !t0.contains("(") && !t0.contains("=") && !t0.starts_with("@") {
+                        if parse_f32_opt(t0) is .None {
+                            ann.name = t0
+                            i = n0
+                        }
+                        let (t1, n1) = read_value_token(comment, i)
+                        if parse_f32_opt(t1) is .Some(lo) {
+                            ann.min = lo; ann.has_min = true; i = n1
+                            let (t2, n2) = read_value_token(comment, i)
+                            if parse_f32_opt(t2) is .Some(hi) {
+                                ann.max = hi; ann.has_max = true; i = n2
+                                let (t3, n3) = read_value_token(comment, i)
+                                if parse_f32_opt(t3) is .Some(_) {
+                                    ann.def_str = t3; i = n3
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "knob" | "float" => {
+                matched = true; ann.active = true; ann.kind = .Float; ann.has_kind = true
+            },
+            "int" | "seed" => {
+                matched = true; ann.active = true; ann.kind = .Float; ann.has_kind = true
+                if !ann.has_step { ann.step = 1.0; ann.has_step = true }
+            },
+            "angle" => {
+                matched = true; ann.active = true; ann.kind = .Float; ann.has_kind = true
+                if !ann.has_min { ann.min = 0.0; ann.has_min = true }
+                if !ann.has_max { ann.max = 360.0; ann.has_max = true }
+                if !ann.has_step { ann.step = 1.0; ann.has_step = true }
+            },
+            "color" | "colour" => {
+                matched = true; ann.active = true; ann.kind = .Color; ann.has_kind = true
+                if has_arg && ann.def_str.len() == 0u64 {
+                    ann.def_str = arg
+                } else if !has_arg {
+                    // Positional shorthand: `// @color tint #e12631`
+                    let (t0, n0) = read_value_token(comment, i)
+                    if t0.len() > 0u64 && !t0.contains("(") && !t0.contains("=") && !t0.starts_with("@") {
+                        let (t1, n1) = read_value_token(comment, n0)
+                        if t1.starts_with("#") {
+                            ann.name = t0
+                            ann.def_str = t1
+                            i = n1
+                        } else if t0.starts_with("#") {
+                            ann.def_str = t0
+                            i = n0
+                        }
+                    }
+                }
+            },
+            "xy" | "point" | "xy-pad" | "vec2" => {
+                matched = true; ann.active = true; ann.kind = .Vec2; ann.has_kind = true
+            },
+            "bool" | "toggle" => {
+                matched = true; ann.active = true; ann.kind = .Bool; ann.has_kind = true
+            },
+            "enum" | "choice" => {
+                matched = true; ann.active = true; ann.kind = .Enum; ann.has_kind = true
+                if has_arg { ann.options = split_csv(arg) }
+            },
+            "hidden" | "monitor" => {
+                matched = true; ann.active = true; ann.hidden = true
+            },
+            "default" => {
+                if has_arg { matched = true; ann.active = true; ann.def_str = arg }
+            },
+            "step" => {
+                if has_arg {
+                    if parse_f32_opt(arg) is .Some(st) {
+                        matched = true; ann.active = true; ann.step = st; ann.has_step = true
+                    }
+                }
+            },
+            "min" => {
+                if has_arg {
+                    if parse_f32_opt(arg) is .Some(lo) {
+                        matched = true; ann.active = true; ann.min = lo; ann.has_min = true
+                    }
+                }
+            },
+            "max" => {
+                if has_arg {
+                    if parse_f32_opt(arg) is .Some(hi) {
+                        matched = true; ann.active = true; ann.max = hi; ann.has_max = true
+                    }
+                }
+            },
+            "label" => {
+                if has_arg { matched = true; ann.active = true; ann.label = strip_quotes(arg) }
+            },
+            "name" => {
+                if has_arg { matched = true; ann.active = true; ann.name = strip_quotes(arg) }
+            },
+            _ => {},
+        }
+        i = skip_ws(comment, i)
+    }
+    matched
+}
+
+/// Parses a WGSL struct field declaration like `speed: f32,` -> `("speed", "f32")`.
+priv fn parse_wgsl_field(code: str) -> Option<(str, str)> {
+    let t = code.trim()
+    let n = t.len()
+    if n == 0u64 || !is_ident_start(t.byte(0u64)) { return .None }
+    let i: u64 = 0u64
+    while i < n && is_ident_cont(t.byte(i)) { i += 1u64 }
+    let name = t[0u64..i].clone()
+    i = skip_ws(t, i)
+    if i >= n || t.byte(i) != ':' { return .None }
+    i = skip_ws(t, i + 1u64)
+    let ts = i
+    while i < n {
+        let b = t.byte(i)
+        if b == ',' || b == ';' || b == '}' || is_ws(b) { break }
+        i += 1u64
+    }
+    if i == ts { return .None }
+    let ty = t[ts..i].clone()
+    .Some((name, ty))
+}
+
+/// Parses custom shader parameters from WGSL comments (`// @param ...` and
+/// `pkg/shader`-style `// @range`, `// @color`, `// @xy`, `// @bool`, `// @enum`, etc.).
+/// Returns at most `MAX_PARAMS` (16) parameters in declaration order.
+pub fn parse_custom_params(wgsl: str) -> Vec<doc.ShaderParam> {
+    let out: Vec<doc.ShaderParam> = []
+    let pending = PendingAnn {}
+    let n = wgsl.len()
+    let pos: u64 = 0u64
+
+    while pos <= n && out.len() < MAX_PARAMS {
+        let end = pos
+        while end < n && wgsl.byte(end) != '\n' { end += 1u64 }
+        let line = wgsl[pos..end].trim()
+        pos = end + 1u64
+
+        if line.len() == 0u64 {
+            // Blank line flushes a standalone named annotation.
+            if pending.active && pending.name.len() > 0u64 {
+                if finish_ann(pending, "", "") is .Some(p) { out.push(move p) }
+                pending = PendingAnn {}
+            }
+            continue
+        }
+
+        if line.starts_with("//") {
+            let body = line[2u64..line.len()].trim()
+            if body.starts_with("@param") && (body.len() == 6u64 || is_ws(body.byte(6u64))) {
+                if pending.active && pending.name.len() > 0u64 {
+                    if finish_ann(pending, "", "") is .Some(p) { out.push(move p) }
+                }
+                pending = PendingAnn {}
+                if out.len() < MAX_PARAMS {
+                    if parse_at_param_line(body[6u64..body.len()].clone()) is .Some(p) {
+                        out.push(move p)
+                    }
+                }
+            } else if body.starts_with("@") {
+                // If a previous annotation already had an explicit name, flush it before starting a new one.
+                if pending.active && pending.name.len() > 0u64 {
+                    if finish_ann(pending, "", "") is .Some(p) { out.push(move p) }
+                    pending = PendingAnn {}
+                }
+                let _ = apply_shader_ann_comment(mut pending, body)
+            }
+            continue
+        }
+
+        // Non-comment line: split optional trailing `// ...`.
+        let code = line.clone()
+        let trail: str = ""
+        let sl = try std.text.find(line, "//")
+        if sl is .Ok(si) {
+            code = line[0u64..si].trim()
+            trail = line[(si + 2u64)..line.len()].trim()
+        }
+
+        if parse_wgsl_field(code) is .Some((fname, fty)) {
+            if trail.starts_with("@") {
+                let _ = apply_shader_ann_comment(mut pending, trail)
+            }
+            if pending.active {
+                if finish_ann(pending, fname, fty) is .Some(p) {
+                    out.push(move p)
+                }
+                pending = PendingAnn {}
+            }
+        } else {
+            if pending.active && pending.name.len() > 0u64 {
+                if finish_ann(pending, "", "") is .Some(p) { out.push(move p) }
+            }
+            pending = PendingAnn {}
+        }
+    }
+
+    if pending.active && pending.name.len() > 0u64 && out.len() < MAX_PARAMS {
+        if finish_ann(pending, "", "") is .Some(p) { out.push(move p) }
+    }
+    out
+}
+
+priv fn sh_wgsl_kw_allows_next_word(w: str) -> bool {
+    match w {
+        "fn" | "let" | "var" | "const" | "override" | "struct" | "alias"
+        | "return" | "if" | "else" | "for" | "while" | "loop" | "switch"
+        | "case" | "default" | "enable" | "requires" | "diagnostic"
+        | "continuing" | "break" | "const_assert" => true,
+        _ => false,
+    }
+}
+
+priv fn sh_is_wgsl_marker(w: str) -> bool {
+    match w {
+        "fn" | "let" | "f32" | "f16" | "i32" | "u32"
+        | "vec2f" | "vec3f" | "vec4f" | "vec2i" | "vec3i" | "vec4i"
+        | "vec2u" | "vec3u" | "vec4u" | "vec2h" | "vec3h" | "vec4h"
+        | "mat2x2f" | "mat3x3f" | "mat4x4f" | "override" | "alias" | "const_assert" => true,
+        _ => false,
+    }
+}
+
+/// Hard total loop-iteration budget shared across all `for`, `while`, `loop`, and `do`
+/// loops of a custom shader invocation. Loops exit early via `break` once 4,096 total
+/// iterations per pixel are reached, with no error.
+pub const CUSTOM_SHADER_LOOP_BUDGET: u32 = 4096u32
+
+priv const SH_MAX_LOOPS: u32 = 64u32
+priv const SH_MAX_LOOP_DEPTH: u64 = 4u64
+
+priv fn sh_is_loop_or_stmt_kw(w: str) -> bool {
+    match w {
+        "for" | "while" | "loop" | "do" | "if" | "else" | "switch"
+        | "case" | "default" | "return" | "break" | "continue"
+        | "discard" | "fn" | "struct" | "continuing" => true,
+        _ => false,
+    }
+}
+
+/// True when `code[i..]` can continue a WGSL paren-less `while` condition after a
+/// closed parenthesized subexpression, e.g. `while (a) && (b) {`. Rejects `++`/`--`,
+/// bare `!`, and bare `=` so braceless GLSL statements like `while (a) ++x;` fail fast.
+priv fn sh_is_while_cont_op(code: str, i: u64) -> bool {
+    let b = code.byte(i)
+    let b1: u8 = if i + 1u64 < code.len() { code.byte(i + 1u64) } else { 0u8 }
+    if b == '+' || b == '-' { return b1 != b }
+    if b == '!' || b == '=' { return b1 == '=' }
+    b == '&' || b == '|' || b == '<' || b == '>'
+        || b == '*' || b == '/' || b == '%' || b == '^' || b == '.' || b == '['
+}
+
+/// Inserts a shared per-invocation iteration-budget guard right inside every `for`,
+/// `while` (non-`do`-tail), `loop`, and `do` body's opening `{` (without adding
+/// newlines, so compiler diagnostic line numbers remain unchanged).
+/// Valid in both WGSL and GLSL ES 3.00 when `_bd_loop_budget` is declared as a mutable `u32`/`uint`.
+pub fn instrument_custom_shader_loops(code: str) -> str {
+    let n = code.len()
+    let out = std.bytes.Bytes.with_capacity(n + 128u64)
+    let guard = " if (_bd_loop_budget >= 4096u) { break; } _bd_loop_budget += 1u;"
+    let i: u64 = 0u64
+    // 0=normal, 1=for want `(`, 2=for in `(...)`, 3=want `{` (for/loop),
+    // 4=want `{` (do), 5=while cond, 6=do-tail want `while`, 7=do-tail want `(`,
+    // 8=do-tail in `(...)`, 9=do-tail want `;` (still guards `{` if malformed).
+    let state: u32 = 0u32
+    let pdepth: u32 = 0u32
+    let sqdepth: u32 = 0u32
+    let bdepth: u64 = 0u64
+    let do_frames: Vec<u64> = []
+    while i < n {
+        let b = code.byte(i)
+        if b == '/' && i + 1u64 < n && code.byte(i + 1u64) == '/' {
+            let s = i
+            i += 2u64
+            while i < n && code.byte(i) != '\n' && code.byte(i) != '\r' { i += 1u64 }
+            out.push_str(code[s..i])
+            continue
+        }
+        if b == '/' && i + 1u64 < n && code.byte(i + 1u64) == '*' {
+            let s = i
+            i += 2u64
+            let depth: u32 = 1u32
+            while i < n && depth > 0u32 {
+                if code.byte(i) == '/' && i + 1u64 < n && code.byte(i + 1u64) == '*' { depth += 1u32; i += 2u64 }
+                else if code.byte(i) == '*' && i + 1u64 < n && code.byte(i + 1u64) == '/' { depth -= 1u32; i += 2u64 }
+                else { i += 1u64 }
+            }
+            out.push_str(code[s..i])
+            continue
+        }
+        if b == '\r' {
+            out.push_byte('\n')
+            i += if i + 1u64 < n && code.byte(i + 1u64) == '\n' { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\n' {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if is_ident_start(b) {
+            let s = i
+            while i < n && is_ident_cont(code.byte(i)) { i += 1u64 }
+            let w = code[s..i]
+            out.push_str(w)
+            if state == 6u32 && w == "while" {
+                state = 7u32
+            } else if state != 2u32 && state != 5u32 && state != 8u32 {
+                if w == "for" { state = 1u32 }
+                else if w == "while" { state = 5u32; pdepth = 0u32; sqdepth = 0u32 }
+                else if w == "loop" { state = 3u32 }
+                else if w == "do" { state = 4u32 }
+                else { state = 0u32 }
+            }
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let s = i
+            let is_hex = b == '0' && i + 1u64 < n && (code.byte(i + 1u64) == 'x' || code.byte(i + 1u64) == 'X')
+            while i < n {
+                let c = code.byte(i)
+                if std.text.is_ascii_alnum(c) || c == '.' {
+                    i += 1u64
+                    if ((is_hex && (c == 'p' || c == 'P')) || (!is_hex && (c == 'e' || c == 'E')))
+                        && i < n && (code.byte(i) == '+' || code.byte(i) == '-')
+                    {
+                        i += 1u64
+                    }
+                } else {
+                    break
+                }
+            }
+            out.push_str(code[s..i])
+            if state != 2u32 && state != 5u32 && state != 8u32 { state = 0u32 }
+            continue
+        }
+        out.push_byte(b)
+        if b == '{' {
+            let cur_d = bdepth
+            bdepth += 1u64
+            if state == 3u32 || state == 9u32 {
+                out.push_str(guard)
+                state = 0u32
+            } else if state == 4u32 {
+                do_frames.push(cur_d)
+                out.push_str(guard)
+                state = 0u32
+            } else if state == 5u32 && pdepth == 0u32 && sqdepth == 0u32 {
+                out.push_str(guard)
+                state = 0u32
+            } else if state == 1u32 || state == 6u32 || state == 7u32 {
+                state = 0u32
+            }
+        } else if b == '}' {
+            if bdepth > 0u64 { bdepth -= 1u64 }
+            if !do_frames.is_empty() && do_frames[do_frames.len() - 1u64] == bdepth {
+                do_frames.truncate(do_frames.len() - 1u64)
+                state = 6u32
+            } else if state != 2u32 && state != 8u32 {
+                state = 0u32
+            }
+        } else if state == 1u32 {
+            if b == '(' { state = 2u32; pdepth = 1u32 } else { state = 0u32 }
+        } else if state == 2u32 {
+            if b == '(' { pdepth += 1u32 }
+            else if b == ')' {
+                pdepth -= 1u32
+                if pdepth == 0u32 { state = 3u32 }
+            }
+        } else if state == 5u32 {
+            if b == '(' { pdepth += 1u32 }
+            else if b == ')' { if pdepth > 0u32 { pdepth -= 1u32 } }
+            else if b == '[' { sqdepth += 1u32 }
+            else if b == ']' { if sqdepth > 0u32 { sqdepth -= 1u32 } }
+            else if b == ';' && pdepth == 0u32 && sqdepth == 0u32 { state = 0u32 }
+        } else if state == 7u32 {
+            if b == '(' { state = 8u32; pdepth = 1u32 } else { state = 0u32 }
+        } else if state == 8u32 {
+            if b == '(' { pdepth += 1u32 }
+            else if b == ')' {
+                pdepth -= 1u32
+                if pdepth == 0u32 { state = 9u32 }
+            }
+        } else if state == 3u32 || state == 4u32 || state == 6u32 || state == 9u32 {
+            state = 0u32
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Fast, conservative pure-Blood lexical/syntax sanity check for custom WGSL (and GLSL ES 3.00)
+/// shader code used when WebGPU `createShaderModule` is unavailable (headless, `batch.run`, WebGL2).
+/// Catches empty code, unterminated block comments, unbalanced/mismatched `{}()[]`, illegal
+/// characters, dangling operators before delimiters (e.g. `!!!)`), and unexpected adjacent WGSL
+/// identifiers (e.g. `this is not wgsl`) while accepting valid raw bodies, GLSL, and all presets.
+pub fn validate_custom_shader_syntax(code: str) -> Result<(), str> {
+    let n = code.len()
+    if n > 65_536u64 { return .Err("1:1: shader exceeds 64 KiB") }
+    // Upfront scan (including comments) so WGSL, GLSL ES 3.00, and this lexer agree strictly on
+    // line breaks and cannot be split by U+000B/U+000C/U+0085/U+2028/U+2029, bidi marks, BOM, or `\`.
+    for si in 0u64..n {
+        let sb = code.byte(si)
+        if (sb < 0x20u8 && sb != '\t' && sb != '\n' && sb != '\r') || sb == 0x7fu8 || sb == '\\' {
+            return .Err("1:1: unsupported control character or backslash in shader code")
+        }
+        if sb == 0xc2u8 && si + 1u64 < n {
+            let s1 = code.byte(si + 1u64)
+            if s1 == 0x85u8 || s1 == 0xa0u8 {
+                return .Err("1:1: unsupported Unicode whitespace or line break in shader code")
+            }
+        }
+        if sb == 0xe2u8 && si + 2u64 < n && code.byte(si + 1u64) == 0x80u8 {
+            let s2 = code.byte(si + 2u64)
+            if s2 == 0xa8u8 || s2 == 0xa9u8 || s2 == 0x8eu8 || s2 == 0x8fu8 {
+                return .Err("1:1: unsupported Unicode whitespace or line break in shader code")
+            }
+        }
+        if sb == 0xefu8 && si + 2u64 < n && code.byte(si + 1u64) == 0xbbu8 && code.byte(si + 2u64) == 0xbfu8 {
+            return .Err("1:1: unsupported BOM in shader code")
+        }
+    }
+    // Stack of (delimiter stack depth before `{`, is_do_loop).
+    let loop_frames: Vec<(u64, bool)> = []
+    let loop_count: u32 = 0u32
+    // 0=normal, 1=for want `(`, 2=for in `(...)`, 3=want `{` (for/loop),
+    // 4=want `{` (do), 5=while start, 6=while in `(...)`, 7=while after `)`,
+    // 8=while paren-less/continued cond, 9=do-tail want `while`,
+    // 10=do-tail want `(`, 11=do-tail in `(...)`, 12=do-tail want `;`.
+    let lstate: u32 = 0u32
+    let lpdepth: u32 = 0u32
+    let lsqdepth: u32 = 0u32
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let stack: Vec<(u8, u64, u64)> = []
+    let saw_token = false
+    let looks_wgsl = false
+    // Track previous non-comment token for conservative syntax checks:
+    // 0 = none/other, 1 = word/number, 2 = word allowing next word (WGSL kw or `@attr`),
+    // 3 = `@`, 4 = dangling operator (cannot precede `)`, `]`, `}`, `;`, `,`, or EOF).
+    let prev_kind: u32 = 0u32
+    let prev_op_line: u64 = 1u64
+    let prev_op_col: u64 = 1u64
+    let prev_op_ch: u8 = 0u8
+    let first_adj_err: str = ""
+    let at_line_start = true
+
+    while i < n {
+        let b = code.byte(i)
+        if b == '\n' {
+            line += 1u64; col = 1u64; i += 1u64; at_line_start = true
+            continue
+        }
+        if b == '\r' {
+            line += 1u64; col = 1u64
+            i += if i + 1u64 < n && code.byte(i + 1u64) == '\n' { 2u64 } else { 1u64 }
+            at_line_start = true
+            continue
+        }
+        if b == ' ' || b == '\t' {
+            col += 1u64; i += 1u64
+            continue
+        }
+        // Line comment `// ...`
+        if b == '/' && i + 1u64 < n && code.byte(i + 1u64) == '/' {
+            i += 2u64
+            while i < n && code.byte(i) != '\n' && code.byte(i) != '\r' { i += 1u64 }
+            continue
+        }
+        // Block comment `/* ... */` (supports WGSL nesting)
+        if b == '/' && i + 1u64 < n && code.byte(i + 1u64) == '*' {
+            let sl = line; let sc = col
+            let depth: u64 = 1u64
+            i += 2u64; col += 2u64
+            while i < n && depth > 0u64 {
+                let c = code.byte(i)
+                if c == '\n' { line += 1u64; col = 1u64; i += 1u64 }
+                else if c == '/' && i + 1u64 < n && code.byte(i + 1u64) == '*' { return .Err("$line:$col: nested block comments are not supported") }
+                else if c == '*' && i + 1u64 < n && code.byte(i + 1u64) == '/' { depth -= 1u64; i += 2u64; col += 2u64 }
+                else { i += 1u64; col += 1u64 }
+            }
+            if depth > 0u64 {
+                return .Err("$sl:$sc: unterminated block comment")
+            }
+            continue
+        }
+        // Reject all preprocessor directives anywhere outside comments (both wrappers emit their own header).
+        if b == '#' {
+            return .Err("$line:$col: preprocessor directives are not supported in custom shaders")
+        }
+        at_line_start = false
+        saw_token = true
+
+        if b < 0x20u8 || b >= 0x80u8 || b == '"' || b == '\'' || b == '`' || b == '$' || b == '\\' {
+            return .Err("$line:$col: unexpected character in shader code")
+        }
+
+        if lstate == 1u32 {
+            if b != '(' { return .Err("$line:$col: expected '(' after 'for'") }
+            lstate = 2u32; lpdepth = 1u32
+        } else if lstate == 2u32 {
+            if b == '(' { lpdepth += 1u32 }
+            else if b == ')' {
+                lpdepth -= 1u32
+                if lpdepth == 0u32 { lstate = 3u32 }
+            } else if b == '{' || b == '}' {
+                return .Err("$line:$col: unexpected brace in for loop header")
+            }
+        } else if lstate == 3u32 {
+            if b != '{' { return .Err("$line:$col: loop body requires braces") }
+            lstate = 0u32
+            loop_frames.push((stack.len(), false))
+        } else if lstate == 4u32 {
+            if b != '{' { return .Err("$line:$col: do loop body requires braces") }
+            lstate = 0u32
+            loop_frames.push((stack.len(), true))
+        } else if lstate == 5u32 {
+            if b == '(' { lstate = 6u32; lpdepth = 1u32 }
+            else if b == '{' || b == '}' || b == ';' {
+                return .Err("$line:$col: expected condition after 'while'")
+            } else {
+                lstate = 8u32; lpdepth = 0u32; lsqdepth = if b == '[' { 1u32 } else { 0u32 }
+            }
+        } else if lstate == 6u32 {
+            if b == '(' { lpdepth += 1u32 }
+            else if b == ')' {
+                lpdepth -= 1u32
+                if lpdepth == 0u32 { lstate = 7u32 }
+            } else if b == '{' || b == '}' || b == ';' {
+                return .Err("$line:$col: invalid token in while condition")
+            }
+        } else if lstate == 7u32 {
+            if b == '{' {
+                lstate = 0u32
+                loop_frames.push((stack.len(), false))
+            } else if sh_is_while_cont_op(code, i) {
+                lstate = 8u32; lpdepth = 0u32; lsqdepth = if b == '[' { 1u32 } else { 0u32 }
+            } else {
+                return .Err("$line:$col: while loop body requires braces")
+            }
+        } else if lstate == 8u32 {
+            if b == '(' { lpdepth += 1u32 }
+            else if b == ')' {
+                if lpdepth == 0u32 { return .Err("$line:$col: while loop body requires braces") }
+                lpdepth -= 1u32
+            } else if b == '[' { lsqdepth += 1u32 }
+            else if b == ']' {
+                if lsqdepth == 0u32 { return .Err("$line:$col: while loop body requires braces") }
+                lsqdepth -= 1u32
+            } else if b == '{' {
+                if lpdepth != 0u32 || lsqdepth != 0u32 || prev_kind == 4u32 {
+                    return .Err("$line:$col: incomplete while condition")
+                }
+                lstate = 0u32
+                loop_frames.push((stack.len(), false))
+            } else if b == ';' || b == '}' {
+                return .Err("$line:$col: while loop body requires braces")
+            }
+        } else if lstate == 9u32 {
+            if !is_ident_start(b) {
+                return .Err("$line:$col: expected 'while' after do loop body")
+            }
+        } else if lstate == 10u32 {
+            if b != '(' { return .Err("$line:$col: expected '(' after 'while'") }
+            lstate = 11u32; lpdepth = 1u32
+        } else if lstate == 11u32 {
+            if b == '(' { lpdepth += 1u32 }
+            else if b == ')' {
+                lpdepth -= 1u32
+                if lpdepth == 0u32 { lstate = 12u32 }
+            } else if b == '{' || b == '}' || b == ';' {
+                return .Err("$line:$col: invalid token in do-while condition")
+            }
+        } else if lstate == 12u32 {
+            if b != ';' { return .Err("$line:$col: expected ';' after do-while condition") }
+            lstate = 0u32
+        }
+
+        // Identifier / keyword
+        if is_ident_start(b) {
+            let start = i
+            let sc = col
+            while i < n && is_ident_cont(code.byte(i)) { i += 1u64; col += 1u64 }
+            let word = code[start..i]
+            if word == "_bd_loop_budget" { return .Err("$line:$sc: reserved identifier '_bd_loop_budget'") }
+            if lstate == 9u32 {
+                if word != "while" { return .Err("$line:$sc: expected 'while' after do loop body") }
+                lstate = 10u32
+            } else if lstate == 2u32 || lstate == 6u32 || lstate == 8u32 || lstate == 11u32 {
+                if sh_is_loop_or_stmt_kw(word) {
+                    return .Err("$line:$sc: unexpected '$word' in loop header")
+                }
+            } else if word == "for" || word == "while" || word == "loop" || word == "do" {
+                if loop_frames.len() >= SH_MAX_LOOP_DEPTH || loop_count >= SH_MAX_LOOPS {
+                    return .Err("$line:$sc: at most 64 loops and 4 nested loops")
+                }
+                loop_count += 1u32
+                if word == "for" { lstate = 1u32 }
+                else if word == "while" { lstate = 5u32 }
+                else if word == "loop" { lstate = 3u32 }
+                else { lstate = 4u32 }
+            }
+            if sh_is_wgsl_marker(word) { looks_wgsl = true }
+            if prev_kind == 1u32 && first_adj_err.is_empty() {
+                first_adj_err = "$line:$sc: unexpected identifier '$word'"
+            }
+            if prev_kind == 3u32 || sh_wgsl_kw_allows_next_word(word) {
+                prev_kind = 2u32
+            } else {
+                prev_kind = 1u32
+            }
+            continue
+        }
+
+        // Numeric literal (including hex, float, exponent, and f/h/u/i suffixes)
+        if b >= '0' && b <= '9' {
+            let sc = col
+            let is_hex = b == '0' && i + 1u64 < n && (code.byte(i + 1u64) == 'x' || code.byte(i + 1u64) == 'X')
+            while i < n {
+                let c = code.byte(i)
+                if std.text.is_ascii_alnum(c) || c == '.' {
+                    i += 1u64; col += 1u64
+                    if ((is_hex && (c == 'p' || c == 'P')) || (!is_hex && (c == 'e' || c == 'E')))
+                        && i < n && (code.byte(i) == '+' || code.byte(i) == '-')
+                    {
+                        i += 1u64; col += 1u64
+                    }
+                } else {
+                    break
+                }
+            }
+            if prev_kind == 1u32 && first_adj_err.is_empty() {
+                first_adj_err = "$line:$sc: unexpected numeric literal"
+            }
+            prev_kind = 1u32
+            continue
+        }
+
+        // Opening delimiters
+        if b == '{' || b == '(' || b == '[' {
+            stack.push((b, line, col))
+            prev_kind = 0u32
+            i += 1u64; col += 1u64
+            continue
+        }
+
+        // Closing delimiters & separators that cannot follow a dangling operator
+        if b == '}' || b == ')' || b == ']' || b == ';' || b == ',' {
+            if prev_kind == 4u32 {
+                let op_s = std.text.from_utf8_lossy([prev_op_ch])
+                return .Err("$prev_op_line:$prev_op_col: expected expression after '$op_s'")
+            }
+            if b == '}' || b == ')' || b == ']' {
+                let .Ok((open, _ol, _oc)) = try stack.pop() else {
+                    let cs = std.text.from_utf8_lossy([b])
+                    return .Err("$line:$col: unexpected '$cs'")
+                }
+                let want: u8 = if open == '{' { '}' } else if open == '(' { ')' } else { ']' }
+                if b != want {
+                    let cs = std.text.from_utf8_lossy([b])
+                    let ws = std.text.from_utf8_lossy([want])
+                    return .Err("$line:$col: mismatched '$cs', expected '$ws'")
+                }
+                if b == '}' && !loop_frames.is_empty() && loop_frames[loop_frames.len() - 1u64].0 == stack.len() {
+                    let was_do = loop_frames[loop_frames.len() - 1u64].1
+                    loop_frames.truncate(loop_frames.len() - 1u64)
+                    if was_do { lstate = 9u32 }
+                }
+            }
+            prev_kind = 0u32
+            i += 1u64; col += 1u64
+            continue
+        }
+
+        if b == '@' {
+            prev_kind = 3u32
+            i += 1u64; col += 1u64
+            continue
+        }
+
+        // `->`, `++`, `--`
+        if b == '-' && i + 1u64 < n && code.byte(i + 1u64) == '>' {
+            looks_wgsl = true
+            prev_kind = 0u32
+            i += 2u64; col += 2u64
+            continue
+        }
+        if (b == '+' || b == '-') && i + 1u64 < n && code.byte(i + 1u64) == b {
+            prev_kind = 0u32
+            i += 2u64; col += 2u64
+            continue
+        }
+
+        if b == '!' || b == '=' || b == '+' || b == '-' || b == '*' || b == '/'
+            || b == '%' || b == '^' || b == '~' || b == '&' || b == '|'
+        {
+            prev_kind = 4u32
+            prev_op_line = line; prev_op_col = col; prev_op_ch = b
+            i += 1u64; col += 1u64
+            continue
+        }
+
+        prev_kind = 0u32
+        i += 1u64; col += 1u64
+    }
+
+    if lstate != 0u32 { return .Err("$line:$col: incomplete loop") }
+    if !saw_token {
+        return .Err("1:1: shader code is empty")
+    }
+    if prev_kind == 4u32 {
+        let op_s = std.text.from_utf8_lossy([prev_op_ch])
+        return .Err("$prev_op_line:$prev_op_col: expected expression after '$op_s'")
+    }
+    if !stack.is_empty() {
+        let (open, ol, oc) = stack[stack.len() - 1u64]
+        let os = std.text.from_utf8_lossy([open])
+        return .Err("$ol:$oc: unclosed '$os'")
+    }
+    if looks_wgsl && !first_adj_err.is_empty() {
+        return .Err(first_adj_err)
+    }
+    .Ok(())
+}
+
+test "custom shaders enforce size and loop limits outside comments and identifiers" {
+    let guard = "if (_bd_loop_budget >= 4096u) { break; } _bd_loop_budget += 1u;"
+    assert validate_custom_shader_syntax(std.text.repeat("a", 65_537u64)) is .Err(_)
+    let idents = "// while (true) {}\n/* loop {} */ let for_each = 1; let loop_idx = 2; let while_x = 3; let dot = 4;"
+    assert validate_custom_shader_syntax(idents) is .Ok(_)
+    assert !instrument_custom_shader_loops(idents).contains("_bd_loop_budget")
+
+    // All braced loop forms are accepted and instrumented without adding newlines.
+    let ok_loops: [str] = [
+        "for (var i = 0; i < 16; i += 2) { x += 1.0; }",
+        "for (var x = 0.0; x < 1.0; x += 0.1) {}",
+        "for (var i = 0; i < a + b; i++) {}",
+        "for (var i = 0; i < min(n, 8); i++) {}",
+        "for (var i = 0; i < 2; i++) { i = 0; }",
+        "for (var i = 0; i < 2; i++) { let p = &i; }",
+        "for (var i: u32 = 2u; i >= 0u; i--) {}",
+        "for ( ; /* none */ ; ) {}",
+        "for (;;) // c\n { break; }",
+        "for (int i = 0; i < 4096; ++i) {}",
+        "if (cond) for (;;) {}",
+        "while (true) {}",
+        "while true {}",
+        "while a < b { a += 1; }",
+        "while (f(x)) {}",
+        "while (a < b) && (c < d) {}",
+        "while /* x */ (true) /* c */ {}",
+        "loop {}",
+        "loop /* c */ { continuing { break if x > 1; } }",
+        "do { x++; } while (x < 2);",
+    ]
+    for k in 0u64..ok_loops.len() {
+        let s = ok_loops[k]
+        assert validate_custom_shader_syntax(s) is .Ok(_)
+        let inst = instrument_custom_shader_loops(s)
+        assert inst.split(guard).len() == 2u64
+        assert inst.split("\n").len() == s.split("\n").len()
+    }
+
+    // do-while injects inside `do {` only, and a following `while` is also guarded.
+    let dw2 = "do { if (a) { x++; } } while (x < 10); while (true) { break; }"
+    assert validate_custom_shader_syntax(dw2) is .Ok(_)
+    assert instrument_custom_shader_loops(dw2).split(guard).len() == 3u64
+    let dw_nested = "do { do { x++; } while (a); } while (b);"
+    assert validate_custom_shader_syntax(dw_nested) is .Ok(_)
+    assert instrument_custom_shader_loops(dw_nested).split(guard).len() == 3u64
+    // Even if called directly on malformed `do {} while (c) {}`, both bodies are guarded.
+    assert instrument_custom_shader_loops("do {} while (c) {}").split(guard).len() == 3u64
+    // CRLF / CR normalization preserved.
+    let crlf = instrument_custom_shader_loops("loop {\r\n  break;\r}")
+    assert !crlf.contains("\r") && crlf.contains(guard)
+
+    // Braceless, empty-body, and malformed loops are rejected.
+    let bad_loops: [str] = [
+        "for (;;);",
+        "for (var i = 0; i < 2; i++) x++;",
+        "for (var i = 0; i < 2; i++) for (;;) {}",
+        "while (true);",
+        "while (x) y++;",
+        "while (x) ++y;",
+        "while (true) if (false) {}",
+        "while (true) switch (x) {}",
+        "while true if (false) {}",
+        "while {}",
+        "while a < b;",
+        "loop ;",
+        "loop x++;",
+        "do x++; while (true);",
+        "do { x++; }",
+        "do { x++; } while (true)",
+        "do { x++; } while (true) {}",
+        "do { x++; } while (true) while (true) {}",
+        "a.loop;",
+    ]
+    for k in 0u64..bad_loops.len() {
+        assert validate_custom_shader_syntax(bad_loops[k]) is .Err(_)
+    }
+
+    // Max 4 nested loops, max 64 total loops.
+    let header = "for (var i=0; i < oct; i++) {"
+    let nested4 = std.text.repeat(header, 4u64)
+    nested4.push("}}}}")
+    assert validate_custom_shader_syntax(nested4) is .Ok(_)
+    let nested5 = std.text.repeat(header, 5u64)
+    nested5.push("}}}}}")
+    assert validate_custom_shader_syntax(nested5) is .Err(_)
+    assert validate_custom_shader_syntax(std.text.repeat("$header}", 64u64)) is .Ok(_)
+    assert validate_custom_shader_syntax(std.text.repeat("$header}", 65u64)) is .Err(_)
+}
+
+test "parse_custom_params handles @param and pkg/shader annotations" {
+    let src = r#"
+// @param name="speed" label="Speed" type="float" default=0.6 min=0 max=3 step=0.05
+// @param name="accent" type="color" default=#e12631
+// @param name="center" label="Center" type="vec2" default="0.25, 0.75" min=-1 max=1 step=0.01
+// @param name="invert" type="bool" default=true
+// @param name="mode" type="enum" options="soft,hard,ribbon" default="hard"
+
+struct Params {
+  // @color default(#0b1026) label("Night") token(--color-bg)
+  bg: vec4f,
+  // @range(0, 100) step(5) default(40)
+  blur: f32,
+  // @xy range(-1, 1) default(0.25, -0.5) label("Focus")
+  at: vec2f,
+  // @bool default(true)
+  stars: u32,
+  // @hidden
+  secret: f32,
+  wobble: f32, // @angle default(45)
+}
+
+// @range gain 0 2 1.25
+// @color rim #ff8800
+fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { return vec4f(1.0); }
+"#
+    let ps = parse_custom_params(src)
+    assert ps.len() == 12u64
+
+    assert ps[0u64].name == "speed" && ps[0u64].label == "Speed" && ps[0u64].kind is .Float
+    assert geom.approx_eq(ps[0u64].x.to_f64(), 0.6, 0.001)
+    assert ps[0u64].min == 0.0 && ps[0u64].max == 3.0
+    assert geom.approx_eq(ps[0u64].step.to_f64(), 0.05, 0.001)
+
+    assert ps[1u64].name == "accent" && ps[1u64].label == "Accent" && ps[1u64].kind is .Color
+    assert geom.ch_to_u8(ps[1u64].x) == 0xe1u8
+    assert geom.ch_to_u8(ps[1u64].y) == 0x26u8
+    assert geom.ch_to_u8(ps[1u64].z) == 0x31u8
+
+    assert ps[2u64].name == "center" && ps[2u64].kind is .Vec2
+    assert ps[2u64].x == 0.25 && ps[2u64].y == 0.75
+
+    assert ps[3u64].name == "invert" && ps[3u64].kind is .Bool && ps[3u64].x == 1.0
+    assert ps[4u64].name == "mode" && ps[4u64].kind is .Enum && ps[4u64].x == 1.0 && ps[4u64].max == 2.0
+
+    assert ps[5u64].name == "bg" && ps[5u64].label == "Night" && ps[5u64].kind is .Color
+    assert geom.ch_to_u8(ps[5u64].x) == 0x0bu8 && geom.ch_to_u8(ps[5u64].z) == 0x26u8
+
+    assert ps[6u64].name == "blur" && ps[6u64].kind is .Float && ps[6u64].x == 40.0 && ps[6u64].max == 100.0 && ps[6u64].step == 5.0
+    assert ps[7u64].name == "at" && ps[7u64].kind is .Vec2 && ps[7u64].x == 0.25 && ps[7u64].y == -0.5
+    assert ps[8u64].name == "stars" && ps[8u64].kind is .Bool && ps[8u64].x == 1.0
+    assert ps[9u64].name == "wobble" && ps[9u64].kind is .Float && ps[9u64].x == 45.0 && ps[9u64].max == 360.0
+    assert ps[10u64].name == "gain" && ps[10u64].kind is .Float && ps[10u64].x == 1.25 && ps[10u64].max == 2.0
+    assert ps[11u64].name == "rim" && ps[11u64].kind is .Color && geom.ch_to_u8(ps[11u64].y) == 0x88u8
+
+    // L066: pure-Blood custom shader syntax sanity check accepts valid WGSL/GLSL & all 14 presets,
+    // and rejects empty/unbalanced/obviously malformed shader code.
+    assert validate_custom_shader_syntax(src) is .Ok(_)
+    assert validate_custom_shader_syntax("return vec4f(uv, 0.5, 1.0);") is .Ok(_)
+    assert validate_custom_shader_syntax("fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { let v = vec2f(1.0) + 3.0; return vec4f(v, 0.0, 1.0); }") is .Ok(_)
+    assert validate_custom_shader_syntax("vec4 shade(vec2 uv, float t, vec2 res) { float x = uv.x; return vec4(x, uv.y, 0.5, 1.0); }") is .Ok(_)
+    let presets = all_presets()
+    for pi in 0u64..presets.len() {
+        assert validate_custom_shader_syntax(presets[pi].default_wgsl) is .Ok(_)
+    }
+    assert validate_custom_shader_syntax("   // comment only\n") is .Err(_)
+    assert validate_custom_shader_syntax("/* unclosed") is .Err(_)
+    assert validate_custom_shader_syntax("fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { return vec4f(1.0);") is .Err(_)
+    assert validate_custom_shader_syntax("fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { return vec4f(1.0]; }") is .Err(_)
+    assert validate_custom_shader_syntax("fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { return vec4f(this is not wgsl !!!); }") is .Err(_)
+    assert validate_custom_shader_syntax("fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { return vec4f(this is not wgsl); }") is .Err(_)
+    assert validate_custom_shader_syntax("fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { for (var i = 0; i < 2; i++) { i = 0; } return vec4f(1.0); }") is .Ok(_)
+    assert validate_custom_shader_syntax("fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { for (var i = 0; i < 2; i++) { let p = &i; } return vec4f(1.0); }") is .Ok(_)
+    assert validate_custom_shader_syntax("fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { for (var i: u32 = 2u; i >= 0u; i--) {} return vec4f(1.0); }") is .Ok(_)
+    assert validate_custom_shader_syntax("fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { _bd_loop_budget = 0u; return vec4f(1.0); }") is .Err(_)
+    assert validate_custom_shader_syntax("fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { for (var i: u32 = 2u; i > 0u; i--) { if (i == 1u) { break; } } return vec4f(1.0); }") is .Ok(_)
+    let inst = instrument_custom_shader_loops("fn shade() { let n = 2147483647; for (var i = 0; i < n; i++) { x += 1.0; } }")
+    assert inst.contains("if (_bd_loop_budget >= 4096u) { break; } _bd_loop_budget += 1u;")
+    let inst_c = instrument_custom_shader_loops("// for (var i = 0; i < 2; i++) {\nreturn vec4f(1.0);")
+    assert !inst_c.contains("_bd_loop_budget")
+    assert validate_custom_shader_syntax("/* /* */ for (int i=0;i<2;i++) {} /* */ return vec4f(1.0);") is .Err(_)
+    assert validate_custom_shader_syntax("// hi\u{000B}loop {}\nreturn vec4f(1.0);") is .Err(_)
+    assert validate_custom_shader_syntax("// hi\u{000C}loop {}\nreturn vec4f(1.0);") is .Err(_)
+    assert validate_custom_shader_syntax("// hi\u{0085}loop {}\nreturn vec4f(1.0);") is .Err(_)
+    assert validate_custom_shader_syntax("// hi\u{2028}loop {}\nreturn vec4f(1.0);") is .Err(_)
+    assert validate_custom_shader_syntax("// hi\u{2029}loop {}\nreturn vec4f(1.0);") is .Err(_)
+    assert validate_custom_shader_syntax("float x = 0.0;\r#define break ;\rreturn vec4(x);") is .Err(_)
+    assert validate_custom_shader_syntax("#version 300 es\r#define break ;\nreturn vec4(1.0);") is .Err(_)
+    assert validate_custom_shader_syntax("// line splice \\\nreturn vec4(1.0);") is .Err(_)
+}

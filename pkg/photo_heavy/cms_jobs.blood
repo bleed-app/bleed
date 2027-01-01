@@ -1,0 +1,1724 @@
+/// Tiled, cooperative CMS `Convert to Profile` jobs (8/16/32f, RGB/CMYK/Gray/Lab,
+/// rendering intent, ISO 18619 BPC, deterministic TPDF dither, `preserve_black`)
+/// and 1D/3D/4D LUT baking (including soft-proof, device-link, GPU atlas, and
+/// `BLUT` v2 output) for `apps/workers/photo`, desktop, and CLI.
+namespace photo_heavy
+
+/// Options for tiled `Convert to Profile` operations.
+@derive(Copy, Eq, Show)
+pub struct ConvertProfileOptions {
+    pub intent: doc.RenderIntent = .RelativeColorimetric
+    pub bpc: bool = true
+    /// Applies deterministic TPDF dither when writing `u8` destination formats.
+    pub dither: bool = true
+    /// Preserves pure `0, 0, 0, K` on the K plate for CMYK-to-CMYK conversions.
+    pub preserve_black: bool = false
+    /// Leaves HDR float values unclamped outside `[0, 1]` where supported by the transform.
+    pub unclamped_hdr: bool = false
+    pub sdr_white_nits: f32 = 203.0f32
+    pub hlg_peak_nits: f32 = 1000.0f32
+    pub use_cicp: bool = true
+    pub interp_4d: cms.Interp4d = .KuhnSimplex
+    /// Deterministic seed mixed with `(tx, ty)` for TPDF dithering.
+    pub seed: u32 = 1u32
+    /// Optional destination alpha mode override (defaults to `src.alpha_mode` when inline alpha exists).
+    pub dst_alpha_mode: Option<doc.AlphaMode> = .None
+    /// When `true` and `src` has inline alpha while `dst_fmt` does not (e.g. `Rgba8 -> Cmyk8`),
+    /// also extracts the alpha channel into a matching `Mask*` `TileSurfaceV2`.
+    pub extract_alpha_plane: bool = false
+    /// Surface ID assigned to the extracted alpha plane when `extract_alpha_plane` is `true`.
+    pub alpha_plane_id: u64 = 0u64
+}
+
+/// Options for baking a 3D `BLUT` v2 from a `cms.Transform`.
+@derive(Copy, Eq, Show)
+pub struct LutBakeOptions {
+    /// 3D cube side (`2..=129` for `BLUT` v2; default `33`).
+    pub grid: u32 = 33u32
+    /// Input shaper mode (`cms.SHAPER_NONE`, `cms.SHAPER_SRGB`, `cms.SHAPER_LOG2_HDR`).
+    pub shaper: u8 = 0u8
+    /// 1D shaper table length emitted when `shaper != cms.SHAPER_NONE` (`0` = default `1024`).
+    pub shaper_size: u32 = 0u32
+    /// Keep baked `BLUT` v2 outputs unclamped for HDR/wide-gamut transforms.
+    pub unclamped: bool = false
+    /// Input domain min (used directly for `SHAPER_NONE`, or as shaper input domain).
+    pub domain_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Input domain max (for `SHAPER_LOG2_HDR` with unit domain, defaults to `1024.0` = `+10 EV`).
+    pub domain_max: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+}
+
+/// Errors returned by CMS conversion and LUT-baking jobs.
+pub enum CmsJobError {
+    Icc(cms.IccError)
+    Tile(photo.TileFault)
+    Blut(photo.BlutError)
+    UnsupportedFormat(str)
+    SpaceMismatch(str)
+    CannotEncode
+    ReleasedSurface
+    BadLutSize(str)
+    BadShaper
+    Cancelled
+    NotDone
+}
+
+pub fn CmsJobError.message(e: CmsJobError) -> str {
+    match e {
+        .Icc(ie) => ie.msg.clone(),
+        .Tile(_) => "tile arena read or allocation failed during CMS job",
+        .Blut(be) => be.message(),
+        .UnsupportedFormat(m) => m.clone(),
+        .SpaceMismatch(m) => m.clone(),
+        .CannotEncode => "destination ICC profile lacks an encoding (B2A/output) transform",
+        .ReleasedSurface => "surface has already been released",
+        .BadLutSize(m) => m.clone(),
+        .BadShaper => "unknown LUT shaper (expected 0, 1, or 2)",
+        .Cancelled => "CMS job was canceled",
+        .NotDone => "CMS job has not finished yet",
+    }
+}
+
+/// Output of a completed `ConvertProfileJob`.
+/// Note: when `alpha_plane` is `.Some(ap)`, `ap.default_px` carries the converted default
+/// alpha of absent source tiles (e.g. `0` for transparent empty tiles, `255` for opaque).
+pub struct ConvertProfileResult {
+    pub surface: photo.TileSurfaceV2
+    pub alpha_plane: Option<photo.TileSurfaceV2>
+}
+
+/// Returns the extracted alpha plane's `default_px` (`[0; 16]` when no alpha plane was extracted).
+pub fn ConvertProfileResult.alpha_default_px(r: ConvertProfileResult) -> [u8; 16] {
+    match r.alpha_plane {
+        .Some(ap) => ap.default_px,
+        .None => [0u8; 16],
+    }
+}
+
+/// Returns the default alpha coverage of absent tiles as `u8` (`0..=255`), reading the
+/// extracted `alpha_plane` when present and `surface.default_alpha_u8()` otherwise.
+pub fn ConvertProfileResult.alpha_default_u8(r: ConvertProfileResult) -> u8 {
+    match r.alpha_plane {
+        .Some(ap) => ap.default_alpha_u8(),
+        .None => r.surface.default_alpha_u8(),
+    }
+}
+
+/// Maps a `doc.PixelFormat` to its corresponding `cms.IccSpace` (`.None` for masks/indexed/bitmap).
+pub fn pixel_format_icc_space(fmt: doc.PixelFormat) -> Option<cms.IccSpace> {
+    match fmt {
+        .Rgba8 | .Rgba16U | .Rgba16F | .Rgba32F => .Some(.Rgb),
+        .Gray8 | .Gray16U | .Gray16F | .Gray32F => .Some(.Gray),
+        .Cmyk8 | .Cmyk16U => .Some(.Cmyk),
+        .Lab8 | .Lab16U | .Lab32F => .Some(.Lab),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical `doc.PixelFormat` for `(space, depth)` when supported.
+pub fn default_format_for_space(space: cms.IccSpace, depth: doc.BitDepth) -> Option<doc.PixelFormat> {
+    match space {
+        .Rgb => match depth {
+            .U8 => .Some(.Rgba8),
+            .U16 => .Some(.Rgba16U),
+            .F16 => .Some(.Rgba16F),
+            .F32 => .Some(.Rgba32F),
+            _ => .None,
+        },
+        .Gray => match depth {
+            .U8 => .Some(.Gray8),
+            .U16 => .Some(.Gray16U),
+            .F16 => .Some(.Gray16F),
+            .F32 => .Some(.Gray32F),
+            _ => .None,
+        },
+        .Cmyk => match depth {
+            .U8 => .Some(.Cmyk8),
+            .U16 => .Some(.Cmyk16U),
+            _ => .None,
+        },
+        .Lab => match depth {
+            .U8 => .Some(.Lab8),
+            .U16 => .Some(.Lab16U),
+            .F32 => .Some(.Lab32F),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn cj_to_transform_opts(options: ConvertProfileOptions, dst_fmt: doc.PixelFormat) -> cms.TransformOpts {
+    let is_u8 = cj_is_u8_fmt(dst_fmt)
+    cms.TransformOpts {
+        intent: options.intent.to_u8(),
+        bpc: options.bpc,
+        dither: options.dither && is_u8,
+        preserve_black: options.preserve_black,
+        unclamped_hdr: options.unclamped_hdr,
+        sdr_white_nits: options.sdr_white_nits,
+        hlg_peak_nits: options.hlg_peak_nits,
+        use_cicp: options.use_cicp,
+        interp_4d: options.interp_4d,
+    }
+}
+
+@inline
+priv fn cj_is_u8_fmt(fmt: doc.PixelFormat) -> bool {
+    fmt is .Rgba8 || fmt is .Gray8 || fmt is .Cmyk8 || fmt is .Lab8
+}
+
+@inline
+priv fn cj_is_u16_fmt(fmt: doc.PixelFormat) -> bool {
+    fmt is .Rgba16U || fmt is .Gray16U || fmt is .Cmyk16U || fmt is .Lab16U
+}
+
+@inline
+priv fn cj_tpdf_u8(v: f64, dither: bool, px: u32, ch: u32, seed: u32) -> u8 {
+    if !std.f64.is_finite(v) { return 0u8 }
+    let c = ph_clamp01_f64(v)
+    if !dither { return ph_f64_to_u8(c) }
+    let (h0, h1, _h2) = geom.pcg3d(px, ch, seed)
+    let n = geom.u32_to_unit_f64(h0) - geom.u32_to_unit_f64(h1) // TPDF in (-1, 1)
+    let q = std.f64.floor(c * 255.0f64 + n + 0.5f64)
+    if q <= 0.0f64 { 0u8 } else if q >= 255.0f64 { 255u8 } else { q.to_u8() }
+}
+
+/// Decodes one pixel into `cms.Transform` `f32` convention (`Rgb/Gray/Cmyk` in `[0,1]`/HDR,
+/// `Lab` in `L* [0,100], a*/b* [-128,127]`), returning `([c0..c3], alpha)` with straight color.
+priv fn cj_decode_cms_px(raw: [u8], off: u64, fmt: doc.PixelFormat, premul: bool) -> ([f32; 4], f32) {
+    let i255 = photo.INV_255_F32
+    match fmt {
+        .Rgba8 => {
+            let a = raw[off + 3u64].to_f32() * i255
+            let r = raw[off].to_f32() * i255
+            let g = raw[off + 1u64].to_f32() * i255
+            let b = raw[off + 2u64].to_f32() * i255
+            if premul {
+                if a > photo.ALPHA_EPS_F32 { let inv = 1.0f32 / a; ([r * inv, g * inv, b * inv, 0.0f32], a) }
+                else { ([0.0f32; 4], 0.0f32) }
+            } else { ([r, g, b, 0.0f32], a) }
+        },
+        .Rgba16U => {
+            let r = photo.u16_to_f32(std.bytes.load_u16_le(raw, off))
+            let g = photo.u16_to_f32(std.bytes.load_u16_le(raw, off + 2u64))
+            let b = photo.u16_to_f32(std.bytes.load_u16_le(raw, off + 4u64))
+            let a = photo.u16_to_f32(std.bytes.load_u16_le(raw, off + 6u64))
+            if premul {
+                if a > photo.ALPHA_EPS_F32 { let inv = 1.0f32 / a; ([r * inv, g * inv, b * inv, 0.0f32], a) }
+                else { ([0.0f32; 4], 0.0f32) }
+            } else { ([r, g, b, 0.0f32], a) }
+        },
+        .Rgba16F => {
+            let r = photo.f32_sanitize(photo.f16_to_f32(std.bytes.load_u16_le(raw, off)))
+            let g = photo.f32_sanitize(photo.f16_to_f32(std.bytes.load_u16_le(raw, off + 2u64)))
+            let b = photo.f32_sanitize(photo.f16_to_f32(std.bytes.load_u16_le(raw, off + 4u64)))
+            let a = ph_clamp01_f32(photo.f16_to_f32(std.bytes.load_u16_le(raw, off + 6u64)))
+            if premul {
+                if a > photo.ALPHA_EPS_F32 { let inv = 1.0f32 / a; ([r * inv, g * inv, b * inv, 0.0f32], a) }
+                else { ([0.0f32; 4], 0.0f32) }
+            } else { ([r, g, b, 0.0f32], a) }
+        },
+        .Rgba32F => {
+            let r = photo.f32_sanitize(ph_load_f32_le(raw, off))
+            let g = photo.f32_sanitize(ph_load_f32_le(raw, off + 4u64))
+            let b = photo.f32_sanitize(ph_load_f32_le(raw, off + 8u64))
+            let a = ph_clamp01_f32(ph_load_f32_le(raw, off + 12u64))
+            if premul {
+                if a > photo.ALPHA_EPS_F32 { let inv = 1.0f32 / a; ([r * inv, g * inv, b * inv, 0.0f32], a) }
+                else { ([0.0f32; 4], 0.0f32) }
+            } else { ([r, g, b, 0.0f32], a) }
+        },
+        .Gray8 => ([raw[off].to_f32() * i255, 0.0f32, 0.0f32, 0.0f32], 1.0f32),
+        .Gray16U => ([photo.u16_to_f32(std.bytes.load_u16_le(raw, off)), 0.0f32, 0.0f32, 0.0f32], 1.0f32),
+        .Gray16F => ([photo.f32_sanitize(photo.f16_to_f32(std.bytes.load_u16_le(raw, off))), 0.0f32, 0.0f32, 0.0f32], 1.0f32),
+        .Gray32F => ([photo.f32_sanitize(ph_load_f32_le(raw, off)), 0.0f32, 0.0f32, 0.0f32], 1.0f32),
+        .Cmyk8 => ([
+            raw[off].to_f32() * i255, raw[off + 1u64].to_f32() * i255,
+            raw[off + 2u64].to_f32() * i255, raw[off + 3u64].to_f32() * i255,
+        ], 1.0f32),
+        .Cmyk16U => ([
+            photo.u16_to_f32(std.bytes.load_u16_le(raw, off)),
+            photo.u16_to_f32(std.bytes.load_u16_le(raw, off + 2u64)),
+            photo.u16_to_f32(std.bytes.load_u16_le(raw, off + 4u64)),
+            photo.u16_to_f32(std.bytes.load_u16_le(raw, off + 6u64)),
+        ], 1.0f32),
+        .Lab8 => {
+            let lab = cms.u8_to_lab([raw[off], raw[off + 1u64], raw[off + 2u64]])
+            ([lab[0].to_f32(), lab[1].to_f32(), lab[2].to_f32(), 0.0f32], raw[off + 3u64].to_f32() * i255)
+        },
+        .Lab16U => {
+            let (l, a, b) = photo.lab16u_decode(
+                std.bytes.load_u16_le(raw, off),
+                std.bytes.load_u16_le(raw, off + 2u64),
+                std.bytes.load_u16_le(raw, off + 4u64),
+            )
+            ([l, a, b, 0.0f32], photo.u16_to_f32(std.bytes.load_u16_le(raw, off + 6u64)))
+        },
+        .Lab32F => ([
+            photo.f32_sanitize(ph_load_f32_le(raw, off)),
+            photo.f32_sanitize(ph_load_f32_le(raw, off + 4u64)),
+            photo.f32_sanitize(ph_load_f32_le(raw, off + 8u64)),
+            0.0f32,
+        ], ph_clamp01_f32(ph_load_f32_le(raw, off + 12u64))),
+        _ => ([0.0f32; 4], 0.0f32),
+    }
+}
+
+priv fn cj_encode_cms_px(
+    mut dst: [u8],
+    off: u64,
+    fmt: doc.PixelFormat,
+    premul: bool,
+    c: [f32; 4],
+    alpha: f32,
+    dither: bool,
+    px32: u32,
+    seed: u32,
+) {
+    let a = ph_clamp01_f32(alpha)
+    match fmt {
+        .Rgba8 => {
+            let s = if premul { a.to_f64() } else { 1.0f64 }
+            dst[off] = cj_tpdf_u8(c[0].to_f64() * s, dither, px32, 0u32, seed)
+            dst[off + 1u64] = cj_tpdf_u8(c[1].to_f64() * s, dither, px32, 1u32, seed)
+            dst[off + 2u64] = cj_tpdf_u8(c[2].to_f64() * s, dither, px32, 2u32, seed)
+            dst[off + 3u64] = ph_f64_to_u8(a.to_f64())
+        },
+        .Rgba16U => {
+            let s = if premul { a } else { 1.0f32 }
+            std.bytes.store_u16_le_slice(mut dst, off, photo.f32_to_u16(c[0] * s))
+            std.bytes.store_u16_le_slice(mut dst, off + 2u64, photo.f32_to_u16(c[1] * s))
+            std.bytes.store_u16_le_slice(mut dst, off + 4u64, photo.f32_to_u16(c[2] * s))
+            std.bytes.store_u16_le_slice(mut dst, off + 6u64, photo.f32_to_u16(a))
+        },
+        .Rgba16F => {
+            let s = if premul { a } else { 1.0f32 }
+            std.bytes.store_u16_le_slice(mut dst, off, photo.f32_to_f16_finite(c[0] * s))
+            std.bytes.store_u16_le_slice(mut dst, off + 2u64, photo.f32_to_f16_finite(c[1] * s))
+            std.bytes.store_u16_le_slice(mut dst, off + 4u64, photo.f32_to_f16_finite(c[2] * s))
+            std.bytes.store_u16_le_slice(mut dst, off + 6u64, photo.f32_to_f16_finite(a))
+        },
+        .Rgba32F => {
+            let s = if premul { a } else { 1.0f32 }
+            std.bytes.store_u32_le_slice(mut dst, off, std.f32.to_bits(photo.f32_sanitize(c[0] * s)))
+            std.bytes.store_u32_le_slice(mut dst, off + 4u64, std.f32.to_bits(photo.f32_sanitize(c[1] * s)))
+            std.bytes.store_u32_le_slice(mut dst, off + 8u64, std.f32.to_bits(photo.f32_sanitize(c[2] * s)))
+            std.bytes.store_u32_le_slice(mut dst, off + 12u64, std.f32.to_bits(a))
+        },
+        .Gray8 => { dst[off] = cj_tpdf_u8(c[0].to_f64(), dither, px32, 0u32, seed) },
+        .Gray16U => { std.bytes.store_u16_le_slice(mut dst, off, photo.f32_to_u16(c[0])) },
+        .Gray16F => { std.bytes.store_u16_le_slice(mut dst, off, photo.f32_to_f16_finite(c[0])) },
+        .Gray32F => { std.bytes.store_u32_le_slice(mut dst, off, std.f32.to_bits(photo.f32_sanitize(c[0]))) },
+        .Cmyk8 => {
+            dst[off] = cj_tpdf_u8(c[0].to_f64(), dither, px32, 0u32, seed)
+            dst[off + 1u64] = cj_tpdf_u8(c[1].to_f64(), dither, px32, 1u32, seed)
+            dst[off + 2u64] = cj_tpdf_u8(c[2].to_f64(), dither, px32, 2u32, seed)
+            dst[off + 3u64] = cj_tpdf_u8(c[3].to_f64(), dither, px32, 3u32, seed)
+        },
+        .Cmyk16U => {
+            std.bytes.store_u16_le_slice(mut dst, off, photo.f32_to_u16(c[0]))
+            std.bytes.store_u16_le_slice(mut dst, off + 2u64, photo.f32_to_u16(c[1]))
+            std.bytes.store_u16_le_slice(mut dst, off + 4u64, photo.f32_to_u16(c[2]))
+            std.bytes.store_u16_le_slice(mut dst, off + 6u64, photo.f32_to_u16(c[3]))
+        },
+        .Lab8 => {
+            let n = cms.lab_to_norm_v4([c[0].to_f64(), c[1].to_f64(), c[2].to_f64()])
+            dst[off] = cj_tpdf_u8(n[0], dither, px32, 0u32, seed)
+            dst[off + 1u64] = cj_tpdf_u8(n[1], dither, px32, 1u32, seed)
+            dst[off + 2u64] = cj_tpdf_u8(n[2], dither, px32, 2u32, seed)
+            dst[off + 3u64] = ph_f64_to_u8(a.to_f64())
+        },
+        .Lab16U => {
+            let (lu, au, bu) = photo.lab16u_encode(c[0], c[1], c[2])
+            std.bytes.store_u16_le_slice(mut dst, off, lu)
+            std.bytes.store_u16_le_slice(mut dst, off + 2u64, au)
+            std.bytes.store_u16_le_slice(mut dst, off + 4u64, bu)
+            std.bytes.store_u16_le_slice(mut dst, off + 6u64, photo.f32_to_u16(a))
+        },
+        .Lab32F => {
+            std.bytes.store_u32_le_slice(mut dst, off, std.f32.to_bits(photo.f32_sanitize(c[0])))
+            std.bytes.store_u32_le_slice(mut dst, off + 4u64, std.f32.to_bits(photo.f32_sanitize(c[1])))
+            std.bytes.store_u32_le_slice(mut dst, off + 8u64, std.f32.to_bits(photo.f32_sanitize(c[2])))
+            std.bytes.store_u32_le_slice(mut dst, off + 12u64, std.f32.to_bits(a))
+        },
+        _ => {},
+    }
+}
+
+priv fn cj_encode_mask_px(mut dst: [u8], off: u64, fmt: doc.PixelFormat, a: f32) {
+    let ac = ph_clamp01_f32(a)
+    match fmt {
+        .Mask8 => { dst[off] = ph_f64_to_u8(ac.to_f64()) },
+        .Mask16U => { std.bytes.store_u16_le_slice(mut dst, off, photo.f32_to_u16(ac)) },
+        .Mask16F => { std.bytes.store_u16_le_slice(mut dst, off, photo.f32_to_f16_finite(ac)) },
+        .Mask32F => { std.bytes.store_u32_le_slice(mut dst, off, std.f32.to_bits(ac)) },
+        _ => {},
+    }
+}
+
+priv fn cj_convert_solid_px(
+    xf: cms.Transform,
+    spx: [u8; 16],
+    src_fmt: doc.PixelFormat,
+    src_premul: bool,
+    dst_fmt: doc.PixelFormat,
+    dst_premul: bool,
+) -> ([u8; 16], f32) {
+    let sv: [u8] = spx
+    let (cv, a) = cj_decode_cms_px(sv, 0u64, src_fmt, src_premul)
+    let inp: [f64; 8] = [cv[0].to_f64(), cv[1].to_f64(), cv[2].to_f64(), cv[3].to_f64(), 0.0, 0.0, 0.0, 0.0]
+    let ov = xf.eval_one(inp)
+    let oc: [f32; 4] = [ph_finite_f32(ov[0]), ph_finite_f32(ov[1]), ph_finite_f32(ov[2]), ph_finite_f32(ov[3])]
+    let out = [0u8; 16]
+    cj_encode_cms_px(mut out[0u64..16u64], 0u64, dst_fmt, dst_premul, oc, a, false, 0u32, 0u32)
+    (out, a)
+}
+
+// ============================================================================
+// Cooperative tiled `ConvertProfileJob`
+// ============================================================================
+
+/// Cooperative, tile-chunked `Convert to Profile` state machine for `apps/workers/photo`.
+pub struct ConvertProfileJob {
+    priv transform: cms.Transform
+    priv src_fmt: doc.PixelFormat
+    priv dst_fmt: doc.PixelFormat
+    priv src_premul: bool
+    priv dst_premul: bool
+    priv dither: bool
+    priv seed: u32
+    priv keys: Vec<u64>
+    priv cursor: u64
+    priv dst: Option<photo.TileSurfaceV2>
+    priv dst_alpha: Option<photo.TileSurfaceV2>
+    priv cancelled: bool
+    priv last_err: Option<CmsJobError>
+    priv src_raw: Vec<u8>
+    priv dst_raw: Vec<u8>
+    priv src_f32: Vec<f32>
+    priv dst_f32: Vec<f32>
+    priv alpha_f32: Vec<f32>
+    priv alpha_raw: Vec<u8>
+}
+
+/// Creates a `ConvertProfileJob` from an already-compiled `cms.Transform`.
+pub fn ConvertProfileJob.from_transform(
+    mut arena: photo.TileArena,
+    src: photo.TileSurfaceV2,
+    move transform: cms.Transform,
+    dst_fmt: doc.PixelFormat,
+    dst_id: u64,
+    options: ConvertProfileOptions = ConvertProfileOptions {},
+) -> Result<ConvertProfileJob, CmsJobError> {
+    if src.released { return .Err(.ReleasedSurface) }
+    let .Some(src_sp) = pixel_format_icc_space(src.fmt) else {
+        return .Err(.UnsupportedFormat("source pixel format cannot be color-managed"))
+    }
+    let .Some(dst_sp) = pixel_format_icc_space(dst_fmt) else {
+        return .Err(.UnsupportedFormat("destination pixel format cannot be color-managed"))
+    }
+    if src_sp != transform.in_space {
+        return .Err(.SpaceMismatch("source pixel format does not match transform input color space"))
+    }
+    if dst_sp != transform.out_space {
+        return .Err(.SpaceMismatch("destination pixel format does not match transform output color space"))
+    }
+    let src_premul = src.alpha_mode is .Premultiplied && src.fmt.has_inline_alpha()
+    let dst_am = if dst_fmt.has_inline_alpha() {
+        options.dst_alpha_mode ?? (if src.fmt.has_inline_alpha() { src.alpha_mode } else { doc.AlphaMode.Straight })
+    } else {
+        doc.AlphaMode.Opaque
+    }
+    let dst_premul = dst_am is .Premultiplied && dst_fmt.has_inline_alpha()
+    let keys = if src.mips.is_empty() { Vec.new<u64>() } else { src.mips[0].keys() }
+    ph_sort_u64(mut keys)
+
+    let dst = photo.TileSurfaceV2.new(mut arena, dst_id, src.width, src.height, dst_fmt, dst_am)
+    let (def_px, def_a_raw) = cj_convert_solid_px(transform, src.default_px, src.fmt, src_premul, dst_fmt, dst_premul)
+    let def_a = ph_clamp01_f32(def_a_raw)
+    // Keep neutral default_px (e.g. 0% ink for CMYK, 0 for Gray) for fully transparent absent
+    // tiles so transparent-black (0, 0, 0, 0) never turns into opaque rich black on conversion.
+    if src.fmt.has_inline_alpha() && def_a <= 0.0f32 && !dst_fmt.has_inline_alpha() {
+        dst.default_px = photo.default_px_for(dst_fmt)
+    } else {
+        dst.default_px = def_px
+    }
+
+    let dst_alpha: Option<photo.TileSurfaceV2> = if options.extract_alpha_plane
+        && src.fmt.has_inline_alpha() && !dst_fmt.has_inline_alpha() {
+        if dst_fmt.alpha_plane_format() is .Some(mfmt) {
+            dst.alpha_plane_id = options.alpha_plane_id
+            let ap = photo.TileSurfaceV2.new(mut arena, options.alpha_plane_id, src.width, src.height, mfmt, .Opaque)
+            let apx = [0u8; 16]
+            cj_encode_mask_px(mut apx[0u64..16u64], 0u64, mfmt, def_a)
+            ap.default_px = apx
+            .Some(move ap)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    .Ok(ConvertProfileJob {
+        transform: move transform,
+        src_fmt: src.fmt,
+        dst_fmt,
+        src_premul,
+        dst_premul,
+        dither: options.dither && cj_is_u8_fmt(dst_fmt),
+        seed: options.seed,
+        keys: move keys,
+        cursor: 0u64,
+        dst: .Some(move dst),
+        dst_alpha: move dst_alpha,
+        cancelled: false,
+        last_err: .None,
+        src_raw: Vec.new<u8>(),
+        dst_raw: Vec.new<u8>(),
+        src_f32: Vec.new<f32>(),
+        dst_f32: Vec.new<f32>(),
+        alpha_f32: Vec.new<f32>(),
+        alpha_raw: Vec.new<u8>(),
+    })
+}
+
+/// Creates a `ConvertProfileJob` compiling `src_profile -> dst_profile` with a shared `BpcCache`.
+pub fn ConvertProfileJob.new_with_cache(
+    mut arena: photo.TileArena,
+    src: photo.TileSurfaceV2,
+    src_profile: cms.IccProfile,
+    dst_profile: cms.IccProfile,
+    dst_fmt: doc.PixelFormat,
+    dst_id: u64,
+    options: ConvertProfileOptions,
+    mut cache: cms.BpcCache,
+) -> Result<ConvertProfileJob, CmsJobError> {
+    if !dst_profile.can_encode { return .Err(.CannotEncode) }
+    let topts = cj_to_transform_opts(options, dst_fmt)
+    let xf = match cms.Transform.new_with_cache(src_profile, dst_profile, topts, mut cache) {
+        .Ok(t) => move t,
+        .Err(e) => return .Err(.Icc(move e)),
+    }
+    ConvertProfileJob.from_transform(mut arena, src, move xf, dst_fmt, dst_id, options)
+}
+
+/// Creates a `ConvertProfileJob` compiling `src_profile -> dst_profile`.
+pub fn ConvertProfileJob.new(
+    mut arena: photo.TileArena,
+    src: photo.TileSurfaceV2,
+    src_profile: cms.IccProfile,
+    dst_profile: cms.IccProfile,
+    dst_fmt: doc.PixelFormat,
+    dst_id: u64,
+    options: ConvertProfileOptions = ConvertProfileOptions {},
+) -> Result<ConvertProfileJob, CmsJobError> {
+    let cache = cms.BpcCache.new()
+    ConvertProfileJob.new_with_cache(mut arena, src, src_profile, dst_profile, dst_fmt, dst_id, options, mut cache)
+}
+
+/// Creates a `ConvertProfileJob` from an ICC `DeviceLink` profile.
+pub fn ConvertProfileJob.new_device_link(
+    mut arena: photo.TileArena,
+    src: photo.TileSurfaceV2,
+    link_profile: cms.IccProfile,
+    dst_fmt: doc.PixelFormat,
+    dst_id: u64,
+    options: ConvertProfileOptions = ConvertProfileOptions {},
+) -> Result<ConvertProfileJob, CmsJobError> {
+    let topts = cj_to_transform_opts(options, dst_fmt)
+    let xf = match cms.Transform.new_device_link(link_profile, topts) {
+        .Ok(t) => move t,
+        .Err(e) => return .Err(.Icc(move e)),
+    }
+    ConvertProfileJob.from_transform(mut arena, src, move xf, dst_fmt, dst_id, options)
+}
+
+/// Returns `(completed_tiles, total_tiles)`.
+pub fn ConvertProfileJob.progress(job: ConvertProfileJob) -> (u64, u64) {
+    (job.cursor, job.keys.len())
+}
+
+/// Releases any unconsumed output surfaces owned by `job` (idempotent).
+pub fn ConvertProfileJob.release(mut job: ConvertProfileJob, mut arena: photo.TileArena) {
+    if std.mem.replace(mut job.dst, .None) is .Some(d) {
+        let ds = move d; ds.release_surface(mut arena)
+    }
+    if std.mem.replace(mut job.dst_alpha, .None) is .Some(a) {
+        let as_ = move a; as_.release_surface(mut arena)
+    }
+}
+
+/// Cancels the job and releases all partially produced output surfaces.
+pub fn ConvertProfileJob.cancel(mut job: ConvertProfileJob, mut arena: photo.TileArena) {
+    job.cancelled = true
+    job.last_err = .Some(.Cancelled)
+    job.release(mut arena)
+}
+
+/// Converts up to `max_tiles` (`>= 1`) tiles and returns a cooperative `StepState`.
+pub fn ConvertProfileJob.step(
+    mut job: ConvertProfileJob,
+    mut arena: photo.TileArena,
+    src: photo.TileSurfaceV2,
+    max_tiles: u64,
+) -> worker_proto.StepState {
+    if job.cancelled { return .Cancelled }
+    if job.last_err.is_some() { return .Err }
+    if src.released { job.last_err = .Some(.ReleasedSurface); return .Err }
+    if src.fmt != job.src_fmt { job.last_err = .Some(.SpaceMismatch("source surface format changed between steps")); return .Err }
+    if job.cursor >= job.keys.len() { return .Done }
+    let budget = if max_tiles == 0u64 { 1u64 } else { max_tiles }
+    let .Some(dst_in) = std.mem.replace(mut job.dst, .None) else {
+        job.last_err = .Some(.ReleasedSurface); return .Err
+    }
+    let dst = move dst_in
+    let dst_alpha = std.mem.replace(mut job.dst_alpha, .None)
+    let want_alpha = dst_alpha.is_some()
+    let ic = job.transform.in_ch.to_u64()
+    let oc = job.transform.out_ch.to_u64()
+    let src_bpp = job.src_fmt.bytes_per_pixel().to_u64()
+    let dst_bpp = job.dst_fmt.bytes_per_pixel().to_u64()
+    let src_has_a = job.src_fmt.has_inline_alpha()
+    let dst_has_a = job.dst_fmt.has_inline_alpha()
+    let same_u8 = cj_is_u8_fmt(job.src_fmt) && cj_is_u8_fmt(job.dst_fmt)
+        && (job.src_premul == job.dst_premul || !dst_has_a) && !want_alpha
+        && !(job.src_premul && !dst_has_a)
+    let same_u16 = cj_is_u16_fmt(job.src_fmt) && cj_is_u16_fmt(job.dst_fmt)
+        && (job.src_premul == job.dst_premul || !dst_has_a) && !want_alpha
+        && !(job.src_premul && !dst_has_a)
+
+    let done_now: u64 = 0u64
+    while done_now < budget && job.cursor < job.keys.len() {
+        let k = job.keys[job.cursor]
+        let (tx, ty) = photo.unpack_tile_key(k)
+        let tile_seed = geom.pcg3d(tx.to_u32(), ty.to_u32(), job.seed).0
+        if src.mips[0].lookup(k) is .Some(h) {
+            let handled_solid = false
+            if arena.solid_px(h) is .Some(spx) {
+                let is_clear = src_has_a && (dst_has_a || want_alpha) && {
+                    let sv: [u8] = spx
+                    cj_decode_cms_px(sv, 0u64, job.src_fmt, job.src_premul).1 <= 0.0f32
+                }
+                if !job.dither || is_clear {
+                    let (opx, oa) = if is_clear && !dst_has_a {
+                        (photo.default_px_for(job.dst_fmt), 0.0f32)
+                    } else {
+                        cj_convert_solid_px(job.transform, spx, job.src_fmt, job.src_premul, job.dst_fmt, job.dst_premul)
+                    }
+                    let _ = dst.put_solid_tile(mut arena, tx, ty, opx)
+                    if std.mem.replace(mut dst_alpha, .None) is .Some(da) {
+                        let da_mut = move da
+                        let apx = [0u8; 16]
+                        cj_encode_mask_px(mut apx[0u64..16u64], 0u64, da_mut.fmt, oa)
+                        let _ = da_mut.put_solid_tile(mut arena, tx, ty, apx)
+                        dst_alpha = .Some(move da_mut)
+                    }
+                    handled_solid = true
+                }
+            }
+            if !handled_solid {
+                let sbytes = job.src_fmt.tile_bytes()
+                let dbytes = job.dst_fmt.tile_bytes()
+                if job.src_raw.len() != sbytes { job.src_raw = Vec.zeroed_u8(sbytes) }
+                if job.dst_raw.len() != dbytes { job.dst_raw = Vec.zeroed_u8(dbytes) }
+                let rr = { let d = job.src_raw.view_of_mut(); arena.read_into(h, mut d) }
+                if rr is .Err(tf) {
+                    job.last_err = .Some(.Tile(tf))
+                    job.dst = .Some(move dst)
+                    job.dst_alpha = move dst_alpha
+                    return if tf is .Paged { .. } || tf is .Fetching { .. } { .NeedScratch } else { .Err }
+                }
+                if same_u8 {
+                    let am = if dst_has_a {
+                        if job.src_premul { cms.EvalAlpha.Premultiplied }
+                        else if src_has_a { cms.EvalAlpha.Copy }
+                        else { cms.EvalAlpha.Opaque }
+                    } else { cms.EvalAlpha.None }
+                    let layout = cms.StrideOpts {
+                        src_stride: src_bpp, dst_stride: dst_bpp,
+                        src_has_alpha: src_has_a, dst_has_alpha: dst_has_a, alpha: am,
+                    }
+                    let er = {
+                        let dm = job.dst_raw.view_of_mut()
+                        job.transform.eval_u8_strided(job.src_raw.view_of(), mut dm, photo.TILE_PIXELS, tile_seed, layout)
+                    }
+                    if er is .Err(ie) {
+                        job.last_err = .Some(.Icc(move ie))
+                        job.dst = .Some(move dst); job.dst_alpha = move dst_alpha
+                        return .Err
+                    }
+                } else if same_u16 {
+                    let ss = src_bpp / 2u64; let ds = dst_bpp / 2u64
+                    let su16 = Vec.filled(photo.TILE_PIXELS * ss, 0u16)
+                    let du16 = Vec.filled(photo.TILE_PIXELS * ds, 0u16)
+                    let srv = job.src_raw.view_of()
+                    let i: u64 = 0u64
+                    while i < su16.len() { su16[i] = std.bytes.load_u16_le(srv, i * 2u64); i += 1u64 }
+                    let am = if dst_has_a {
+                        if job.src_premul { cms.EvalAlpha.Premultiplied }
+                        else if src_has_a { cms.EvalAlpha.Copy }
+                        else { cms.EvalAlpha.Opaque }
+                    } else { cms.EvalAlpha.None }
+                    let layout = cms.StrideOpts {
+                        src_stride: ss, dst_stride: ds,
+                        src_has_alpha: src_has_a, dst_has_alpha: dst_has_a, alpha: am,
+                    }
+                    let er = {
+                        let dm = du16.view_of_mut()
+                        job.transform.eval_u16_strided(su16.view_of(), mut dm, photo.TILE_PIXELS, layout)
+                    }
+                    if er is .Err(ie) {
+                        job.last_err = .Some(.Icc(move ie))
+                        job.dst = .Some(move dst); job.dst_alpha = move dst_alpha
+                        return .Err
+                    }
+                    let drm = job.dst_raw.view_of_mut()
+                    i = 0u64
+                    while i < du16.len() { std.bytes.store_u16_le_slice(mut drm, i * 2u64, du16[i]); i += 1u64 }
+                } else {
+                    // General 8/16u/16f/32f path via `eval_f32_strided` (uses CMS SIMD MatrixTrc path).
+                    let sn = photo.TILE_PIXELS * ic
+                    let dn = photo.TILE_PIXELS * oc
+                    if job.src_f32.len() != sn { job.src_f32 = Vec.filled(sn, 0.0f32) }
+                    if job.dst_f32.len() != dn { job.dst_f32 = Vec.filled(dn, 0.0f32) }
+                    if job.alpha_f32.len() != photo.TILE_PIXELS { job.alpha_f32 = Vec.filled(photo.TILE_PIXELS, 1.0f32) }
+                    let srv = job.src_raw.view_of()
+                    let pi: u64 = 0u64
+                    while pi < photo.TILE_PIXELS {
+                        let (cv, a) = cj_decode_cms_px(srv, pi * src_bpp, job.src_fmt, job.src_premul)
+                        let so = pi * ic
+                        let c: u64 = 0u64
+                        while c < ic { job.src_f32[so + c] = cv[c]; c += 1u64 }
+                        job.alpha_f32[pi] = a
+                        pi += 1u64
+                    }
+                    let layout = cms.StrideOpts { src_stride: ic, dst_stride: oc }
+                    let er = {
+                        let dfm = job.dst_f32.view_of_mut()
+                        job.transform.eval_f32_strided(job.src_f32.view_of(), mut dfm, photo.TILE_PIXELS, layout)
+                    }
+                    if er is .Err(ie) {
+                        job.last_err = .Some(.Icc(move ie))
+                        job.dst = .Some(move dst); job.dst_alpha = move dst_alpha
+                        return .Err
+                    }
+                    let drm = job.dst_raw.view_of_mut()
+                    let dfv = job.dst_f32.view_of()
+                    pi = 0u64
+                    while pi < photo.TILE_PIXELS {
+                        let doff = pi * oc
+                        let ov: [f32; 4] = [
+                            dfv[doff],
+                            if oc > 1u64 { dfv[doff + 1u64] } else { 0.0f32 },
+                            if oc > 2u64 { dfv[doff + 2u64] } else { 0.0f32 },
+                            if oc > 3u64 { dfv[doff + 3u64] } else { 0.0f32 },
+                        ]
+                        cj_encode_cms_px(mut drm, pi * dst_bpp, job.dst_fmt, job.dst_premul, ov, job.alpha_f32[pi], job.dither, pi.to_u32(), tile_seed)
+                        pi += 1u64
+                    }
+                    if std.mem.replace(mut dst_alpha, .None) is .Some(da) {
+                        let da_mut = move da
+                        let abytes = da_mut.fmt.tile_bytes()
+                        let abpp = da_mut.fmt.bytes_per_pixel().to_u64()
+                        if job.alpha_raw.len() != abytes { job.alpha_raw = Vec.zeroed_u8(abytes) }
+                        {
+                            let arm = job.alpha_raw.view_of_mut()
+                            let ai: u64 = 0u64
+                            while ai < photo.TILE_PIXELS {
+                                cj_encode_mask_px(mut arm, ai * abpp, da_mut.fmt, job.alpha_f32[ai])
+                                ai += 1u64
+                            }
+                        }
+                        if da_mut.put_tile_bytes(mut arena, tx, ty, job.alpha_raw.view_of()) is .Err(tf) {
+                            job.last_err = .Some(.Tile(tf))
+                            job.dst = .Some(move dst); job.dst_alpha = .Some(move da_mut)
+                            return .Err
+                        }
+                        dst_alpha = .Some(move da_mut)
+                    }
+                }
+                if dst.put_tile_bytes(mut arena, tx, ty, job.dst_raw.view_of()) is .Err(tf) {
+                    job.last_err = .Some(.Tile(tf))
+                    job.dst = .Some(move dst); job.dst_alpha = move dst_alpha
+                    return .Err
+                }
+            }
+        }
+        job.cursor += 1u64
+        done_now += 1u64
+    }
+    job.dst = .Some(move dst)
+    job.dst_alpha = move dst_alpha
+    if job.cursor >= job.keys.len() { .Done } else { .More }
+}
+
+/// Takes ownership of the completed conversion result (releases partial surfaces on error).
+pub fn ConvertProfileJob.take_result(
+    mut job: ConvertProfileJob,
+    mut arena: photo.TileArena,
+) -> Result<ConvertProfileResult, CmsJobError> {
+    if job.cancelled { return .Err(.Cancelled) }
+    if std.mem.replace(mut job.last_err, .None) is .Some(e) {
+        job.release(mut arena)
+        return .Err(move e)
+    }
+    if job.cursor < job.keys.len() { return .Err(.NotDone) }
+    let .Some(surface) = std.mem.replace(mut job.dst, .None) else {
+        return .Err(.ReleasedSurface)
+    }
+    let alpha_plane = std.mem.replace(mut job.dst_alpha, .None)
+    .Ok(ConvertProfileResult { surface: move surface, alpha_plane: move alpha_plane })
+}
+
+/// Runs a tiled `Convert to Profile` on `TileSurfaceV2` with a cooperative progress/cancel
+/// callback `on_progress(done_tiles, total_tiles) -> bool` (return `false` to cancel).
+pub fn convert_profile_with_progress(
+    mut arena: photo.TileArena,
+    src: photo.TileSurfaceV2,
+    src_profile: cms.IccProfile,
+    dst_profile: cms.IccProfile,
+    dst_fmt: doc.PixelFormat,
+    dst_id: u64,
+    options: ConvertProfileOptions,
+    on_progress: |u64, u64| -> bool,
+) -> Result<ConvertProfileResult, CmsJobError> {
+    let job = ConvertProfileJob.new(mut arena, src, src_profile, dst_profile, dst_fmt, dst_id, options)?
+    let (d0, t0) = job.progress()
+    if !on_progress(d0, t0) {
+        job.cancel(mut arena)
+        return .Err(.Cancelled)
+    }
+    loop {
+        let st = job.step(mut arena, src, 1u64)
+        let (dn, tot) = job.progress()
+        match st {
+            .More => {
+                if !on_progress(dn, tot) {
+                    job.cancel(mut arena)
+                    return .Err(.Cancelled)
+                }
+            },
+            .Done => {
+                let _ = on_progress(dn, tot)
+                break
+            },
+            _ => { return job.take_result(mut arena) },
+        }
+    }
+    job.take_result(mut arena)
+}
+
+/// One-shot tiled `Convert to Profile` on `TileSurfaceV2`.
+pub fn convert_profile_typed(
+    mut arena: photo.TileArena,
+    src: photo.TileSurfaceV2,
+    src_profile: cms.IccProfile,
+    dst_profile: cms.IccProfile,
+    dst_fmt: doc.PixelFormat,
+    dst_id: u64,
+    options: ConvertProfileOptions = ConvertProfileOptions {},
+) -> Result<photo.TileSurfaceV2, CmsJobError> {
+    let job = ConvertProfileJob.new(mut arena, src, src_profile, dst_profile, dst_fmt, dst_id, options)?
+    loop {
+        match job.step(mut arena, src, 8u64) {
+            .More => {},
+            .Done => break,
+            _ => {
+                let res = job.take_result(mut arena)?
+                let ConvertProfileResult { surface, alpha_plane } = move res
+                if move alpha_plane is .Some(a) { let am = move a; am.release_surface(mut arena) }
+                return .Ok(move surface)
+            },
+        }
+    }
+    let res = job.take_result(mut arena)?
+    let ConvertProfileResult { surface, alpha_plane } = move res
+    if move alpha_plane is .Some(a) { let am = move a; am.release_surface(mut arena) }
+    .Ok(move surface)
+}
+
+/// One-shot tiled RGB-to-RGB `Convert to Profile` on a v1 8-bit `TileSurface`.
+pub fn convert_surface_profile(
+    mut arena: photo.TileArena,
+    src: photo.TileSurface,
+    src_profile: cms.IccProfile,
+    dst_profile: cms.IccProfile,
+    dst_id: u64,
+    options: ConvertProfileOptions = ConvertProfileOptions {},
+) -> Result<photo.TileSurface, CmsJobError> {
+    if src.released { return .Err(.ReleasedSurface) }
+    if !dst_profile.can_encode { return .Err(.CannotEncode) }
+    let topts = cj_to_transform_opts(options, .Rgba8)
+    let xf = match cms.Transform.new(src_profile, dst_profile, topts) {
+        .Ok(t) => move t,
+        .Err(e) => return .Err(.Icc(move e)),
+    }
+    if xf.in_space != .Rgb || xf.out_space != .Rgb {
+        return .Err(.SpaceMismatch("TileSurface conversion requires RGB source and destination profiles"))
+    }
+    let dst = photo.TileSurface.new_in(mut arena, dst_id, src.width, src.height)
+    let keys = src.map.keys()
+    ph_sort_u64(mut keys)
+    let sbuf = Vec.zeroed_u8(photo.TILE_RGBA_BYTES)
+    let dbuf = Vec.zeroed_u8(photo.TILE_RGBA_BYTES)
+    let layout = cms.StrideOpts {
+        src_stride: 4u64, dst_stride: 4u64,
+        src_has_alpha: true, dst_has_alpha: true, alpha: .Copy,
+    }
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        let (tx, ty) = photo.unpack_tile_key(k)
+        if src.map.lookup(k) is .Some(idx) {
+            let h = src.tile_handle(idx)
+            let did_solid = false
+            if arena.solid_px(h) is .Some(spx) {
+                if !options.dither || spx[3] == 0u8 {
+                    let (opx, _oa) = cj_convert_solid_px(xf, spx, .Rgba8, false, .Rgba8, false)
+                    dst.put_solid_tile(mut arena, tx, ty, opx[0], opx[1], opx[2], opx[3])
+                    did_solid = true
+                }
+            }
+            if !did_solid {
+                let rr = { let d = sbuf.view_of_mut(); arena.read_into(h, mut d) }
+                if rr is .Err(tf) { dst.release_surface(mut arena); return .Err(.Tile(tf)) }
+                let seed = geom.pcg3d(tx.to_u32(), ty.to_u32(), options.seed).0
+                let er = { let dm = dbuf.view_of_mut(); xf.eval_u8_strided(sbuf.view_of(), mut dm, photo.TILE_PIXELS, seed, layout) }
+                if er is .Err(ie) { dst.release_surface(mut arena); return .Err(.Icc(move ie)) }
+                if photo.is_solid_tile(dbuf.view_of(), .Rgba8) is .Some(opx) {
+                    dst.put_solid_tile(mut arena, tx, ty, opx[0], opx[1], opx[2], opx[3])
+                } else {
+                    dst.put_tile_bytes(mut arena, tx, ty, dbuf.view_of())
+                }
+            }
+        }
+        ki += 1u64
+    }
+    .Ok(move dst)
+}
+
+// ============================================================================
+// Cooperative 3D / 1D / Soft-Proof / Device-Link LUT baking (`BLUT` v2 + GPU)
+// ============================================================================
+
+/// Cooperative slice-by-slice 3D `BLUT` v2 baker for `apps/workers/photo`.
+pub struct LutBakeJob {
+    priv transform: cms.Transform
+    priv grid: u32
+    priv shaper: u8
+    priv shaper_size: u32
+    priv unclamped: bool
+    priv dmin: [f32; 3]
+    priv dmax: [f32; 3]
+    priv slice_b: u32
+    priv data_3d: Vec<f32>
+    priv cancelled: bool
+    priv last_err: Option<CmsJobError>
+}
+
+priv fn cj_build_shaper_1d(shaper: u8, size: u32, smin: [f32; 3], smax: [f32; 3]) -> Vec<f32> {
+    let n = size.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n * 3u64)
+    let inv = 1.0f64 / (n - 1u64).to_f64()
+    let i: u64 = 0u64
+    while i < n {
+        let t = i.to_f64() * inv
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let x = smin[c].to_f64() + (smax[c].to_f64() - smin[c].to_f64()) * t
+            out.push(cms.shaper_encode(shaper, x).to_f32())
+            c += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn cj_resolve_shaper_domain(options: LutBakeOptions) -> ([f32; 3], [f32; 3]) {
+    let is_unit = options.domain_min[0] == 0.0f32 && options.domain_min[1] == 0.0f32 && options.domain_min[2] == 0.0f32
+        && options.domain_max[0] == 1.0f32 && options.domain_max[1] == 1.0f32 && options.domain_max[2] == 1.0f32
+    if options.shaper == cms.SHAPER_LOG2_HDR && is_unit {
+        let hi = std.f64.exp2(cms.HDR_SHAPER_MAX_EV).to_f32()
+        ([0.0f32, 0.0f32, 0.0f32], [hi, hi, hi])
+    } else {
+        (options.domain_min, options.domain_max)
+    }
+}
+
+/// Creates a cooperative 3D `BLUT` v2 bake job for a 3-input, 1- or 3-output `cms.Transform`.
+pub fn LutBakeJob.new(
+    move transform: cms.Transform,
+    options: LutBakeOptions = LutBakeOptions {},
+) -> Result<LutBakeJob, CmsJobError> {
+    if transform.in_ch != 3u8 || (transform.out_ch != 3u8 && transform.out_ch != 1u8) {
+        return .Err(.SpaceMismatch("3D BLUT bake requires a 3-channel input and 1- or 3-channel output transform"))
+    }
+    if options.grid < 2u32 || options.grid > photo.BLUT_MAX_3D_SIZE {
+        return .Err(.BadLutSize("3D BLUT grid must be in 2..=129"))
+    }
+    if options.shaper > cms.SHAPER_LOG2_HDR { return .Err(.BadShaper) }
+    let sh_sz = if options.shaper == cms.SHAPER_NONE {
+        0u32
+    } else if options.shaper_size == 0u32 {
+        1024u32
+    } else if options.shaper_size < 2u32 || options.shaper_size > photo.BLUT_MAX_1D_SIZE {
+        return .Err(.BadLutSize("1D shaper size must be in 2..=65536"))
+    } else {
+        options.shaper_size
+    }
+    let (dmin, dmax) = cj_resolve_shaper_domain(options)
+    let g = options.grid.to_u64()
+    .Ok(LutBakeJob {
+        transform: move transform,
+        grid: options.grid,
+        shaper: options.shaper,
+        shaper_size: sh_sz,
+        unclamped: options.unclamped,
+        dmin,
+        dmax,
+        slice_b: 0u32,
+        data_3d: Vec.filled(g * g * g * 3u64, 0.0f32),
+        cancelled: false,
+        last_err: .None,
+    })
+}
+
+/// Returns `(completed_blue_slices, grid)`.
+pub fn LutBakeJob.progress(job: LutBakeJob) -> (u32, u32) {
+    (job.slice_b, job.grid)
+}
+
+pub fn LutBakeJob.cancel(mut job: LutBakeJob) {
+    job.cancelled = true
+    job.last_err = .Some(.Cancelled)
+    job.data_3d = Vec.new<f32>()
+}
+
+/// Bakes up to `max_slices` (`>= 1`) blue planes of the 3D LUT.
+pub fn LutBakeJob.step(mut job: LutBakeJob, max_slices: u32) -> worker_proto.StepState {
+    if job.cancelled { return .Cancelled }
+    if job.last_err.is_some() { return .Err }
+    if job.slice_b >= job.grid { return .Done }
+    let budget = if max_slices == 0u32 { 1u32 } else { max_slices }
+    let n = job.grid.to_u64()
+    let inv = 1.0f64 / (n - 1u64).to_f64()
+    let plane_px = n * n
+    let oc = job.transform.out_ch.to_u64()
+    let in_plane = Vec.filled(plane_px * 3u64, 0.0f32)
+    let out_plane = Vec.filled(plane_px * oc, 0.0f32)
+    let layout = cms.StrideOpts { src_stride: 3u64, dst_stride: oc }
+    let in_lab = job.transform.in_space == .Lab
+    let out_lab = job.transform.out_space == .Lab
+    let done: u32 = 0u32
+    while done < budget && job.slice_b < job.grid {
+        let bi = job.slice_b.to_u64()
+        let ub = bi.to_f64() * inv
+        let zb = if job.shaper != cms.SHAPER_NONE {
+            cms.shaper_decode(job.shaper, ub)
+        } else {
+            job.dmin[2].to_f64() + (job.dmax[2].to_f64() - job.dmin[2].to_f64()) * ub
+        }
+        let gi: u64 = 0u64
+        while gi < n {
+            let ug = gi.to_f64() * inv
+            let zg = if job.shaper != cms.SHAPER_NONE {
+                cms.shaper_decode(job.shaper, ug)
+            } else {
+                job.dmin[1].to_f64() + (job.dmax[1].to_f64() - job.dmin[1].to_f64()) * ug
+            }
+            let ri: u64 = 0u64
+            while ri < n {
+                let ur = ri.to_f64() * inv
+                let zr = if job.shaper != cms.SHAPER_NONE {
+                    cms.shaper_decode(job.shaper, ur)
+                } else {
+                    job.dmin[0].to_f64() + (job.dmax[0].to_f64() - job.dmin[0].to_f64()) * ur
+                }
+                let o = (gi * n + ri) * 3u64
+                if in_lab {
+                    let lb = cms.norm_v4_to_lab([zr, zg, zb])
+                    in_plane[o] = lb[0].to_f32(); in_plane[o + 1u64] = lb[1].to_f32(); in_plane[o + 2u64] = lb[2].to_f32()
+                } else {
+                    in_plane[o] = zr.to_f32(); in_plane[o + 1u64] = zg.to_f32(); in_plane[o + 2u64] = zb.to_f32()
+                }
+                ri += 1u64
+            }
+            gi += 1u64
+        }
+        let er = {
+            let om = out_plane.view_of_mut()
+            job.transform.eval_f32_strided(in_plane.view_of(), mut om, plane_px, layout)
+        }
+        if er is .Err(ie) {
+            job.last_err = .Some(.Icc(move ie))
+            return .Err
+        }
+        let base = bi * plane_px * 3u64
+        let pi: u64 = 0u64
+        while pi < plane_px {
+            let so = pi * oc
+            let (r0, g0, b0) = if oc == 1u64 {
+                let y = out_plane[so]; (y, y, y)
+            } else if out_lab {
+                let nv = cms.lab_to_norm_v4([out_plane[so].to_f64(), out_plane[so + 1u64].to_f64(), out_plane[so + 2u64].to_f64()])
+                (nv[0].to_f32(), nv[1].to_f32(), nv[2].to_f32())
+            } else {
+                (out_plane[so], out_plane[so + 1u64], out_plane[so + 2u64])
+            }
+            let doff = base + pi * 3u64
+            if job.unclamped {
+                job.data_3d[doff] = photo.f32_sanitize(r0)
+                job.data_3d[doff + 1u64] = photo.f32_sanitize(g0)
+                job.data_3d[doff + 2u64] = photo.f32_sanitize(b0)
+            } else {
+                job.data_3d[doff] = ph_clamp01_f32(r0)
+                job.data_3d[doff + 1u64] = ph_clamp01_f32(g0)
+                job.data_3d[doff + 2u64] = ph_clamp01_f32(b0)
+            }
+            pi += 1u64
+        }
+        job.slice_b += 1u32
+        done += 1u32
+    }
+    if job.slice_b >= job.grid { .Done } else { .More }
+}
+
+/// Finalizes and returns the baked `photo.Blut`.
+pub fn LutBakeJob.take_blut(mut job: LutBakeJob) -> Result<photo.Blut, CmsJobError> {
+    if job.cancelled { return .Err(.Cancelled) }
+    if std.mem.replace(mut job.last_err, .None) is .Some(e) { return .Err(move e) }
+    if job.slice_b < job.grid { return .Err(.NotDone) }
+    let d3 = std.mem.replace(mut job.data_3d, Vec.new<f32>())
+    let cm = if job.unclamped { photo.LutClamp.Unclamped } else { photo.LutClamp.ClampSdr }
+    let res = if job.shaper != cms.SHAPER_NONE {
+        let d1 = cj_build_shaper_1d(job.shaper, job.shaper_size, job.dmin, job.dmax)
+        photo.Blut.new_shaper_3d(
+            job.shaper_size, move d1, job.dmin, job.dmax,
+            job.grid, move d3, [0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32], cm,
+        )
+    } else {
+        photo.Blut.new_3d(job.grid, move d3, job.dmin, job.dmax, cm)
+    }
+    match res {
+        .Ok(b) => .Ok(move b),
+        .Err(be) => .Err(.Blut(be)),
+    }
+}
+
+/// Finalizes and encodes the baked LUT as `BLUT` v2 bytes.
+pub fn LutBakeJob.take_blut_bytes(mut job: LutBakeJob) -> Result<Vec<u8>, CmsJobError> {
+    let b = job.take_blut()?
+    match b.encode() {
+        .Ok(bytes) => .Ok(move bytes),
+        .Err(be) => .Err(.Blut(be)),
+    }
+}
+
+/// One-shot 3D `BLUT` v2 bake from a `cms.Transform` (borrows `transform`).
+pub fn bake_blut_3d(
+    transform: cms.Transform,
+    options: LutBakeOptions = LutBakeOptions {},
+) -> Result<photo.Blut, CmsJobError> {
+    if transform.in_ch != 3u8 || (transform.out_ch != 3u8 && transform.out_ch != 1u8) {
+        return .Err(.SpaceMismatch("3D BLUT bake requires a 3-channel input and 1- or 3-channel output transform"))
+    }
+    if options.grid < 2u32 || options.grid > photo.BLUT_MAX_3D_SIZE {
+        return .Err(.BadLutSize("3D BLUT grid must be in 2..=129"))
+    }
+    if options.shaper > cms.SHAPER_LOG2_HDR { return .Err(.BadShaper) }
+    let sh_sz = if options.shaper == cms.SHAPER_NONE { 0u32 }
+        else if options.shaper_size == 0u32 { 1024u32 }
+        else if options.shaper_size < 2u32 || options.shaper_size > photo.BLUT_MAX_1D_SIZE {
+            return .Err(.BadLutSize("1D shaper size must be in 2..=65536"))
+        } else { options.shaper_size }
+    let (dmin, dmax) = cj_resolve_shaper_domain(options)
+    let n = options.grid.to_u64()
+    let inv = 1.0f64 / (n - 1u64).to_f64()
+    let plane_px = n * n
+    let oc = transform.out_ch.to_u64()
+    let in_plane = Vec.filled(plane_px * 3u64, 0.0f32)
+    let out_plane = Vec.filled(plane_px * oc, 0.0f32)
+    let d3 = Vec.filled(n * n * n * 3u64, 0.0f32)
+    let layout = cms.StrideOpts { src_stride: 3u64, dst_stride: oc }
+    let in_lab = transform.in_space == .Lab
+    let out_lab = transform.out_space == .Lab
+    let bi: u64 = 0u64
+    while bi < n {
+        let ub = bi.to_f64() * inv
+        let zb = if options.shaper != cms.SHAPER_NONE { cms.shaper_decode(options.shaper, ub) }
+            else { dmin[2].to_f64() + (dmax[2].to_f64() - dmin[2].to_f64()) * ub }
+        let gi: u64 = 0u64
+        while gi < n {
+            let ug = gi.to_f64() * inv
+            let zg = if options.shaper != cms.SHAPER_NONE { cms.shaper_decode(options.shaper, ug) }
+                else { dmin[1].to_f64() + (dmax[1].to_f64() - dmin[1].to_f64()) * ug }
+            let ri: u64 = 0u64
+            while ri < n {
+                let ur = ri.to_f64() * inv
+                let zr = if options.shaper != cms.SHAPER_NONE { cms.shaper_decode(options.shaper, ur) }
+                    else { dmin[0].to_f64() + (dmax[0].to_f64() - dmin[0].to_f64()) * ur }
+                let o = (gi * n + ri) * 3u64
+                if in_lab {
+                    let lb = cms.norm_v4_to_lab([zr, zg, zb])
+                    in_plane[o] = lb[0].to_f32(); in_plane[o + 1u64] = lb[1].to_f32(); in_plane[o + 2u64] = lb[2].to_f32()
+                } else {
+                    in_plane[o] = zr.to_f32(); in_plane[o + 1u64] = zg.to_f32(); in_plane[o + 2u64] = zb.to_f32()
+                }
+                ri += 1u64
+            }
+            gi += 1u64
+        }
+        let er = { let om = out_plane.view_of_mut(); transform.eval_f32_strided(in_plane.view_of(), mut om, plane_px, layout) }
+        if er is .Err(ie) { return .Err(.Icc(move ie)) }
+        let base = bi * plane_px * 3u64
+        let pi: u64 = 0u64
+        while pi < plane_px {
+            let so = pi * oc
+            let (r0, g0, b0) = if oc == 1u64 { let y = out_plane[so]; (y, y, y) }
+                else if out_lab {
+                    let nv = cms.lab_to_norm_v4([out_plane[so].to_f64(), out_plane[so + 1u64].to_f64(), out_plane[so + 2u64].to_f64()])
+                    (nv[0].to_f32(), nv[1].to_f32(), nv[2].to_f32())
+                } else { (out_plane[so], out_plane[so + 1u64], out_plane[so + 2u64]) }
+            let doff = base + pi * 3u64
+            if options.unclamped {
+                d3[doff] = photo.f32_sanitize(r0); d3[doff + 1u64] = photo.f32_sanitize(g0); d3[doff + 2u64] = photo.f32_sanitize(b0)
+            } else {
+                d3[doff] = ph_clamp01_f32(r0); d3[doff + 1u64] = ph_clamp01_f32(g0); d3[doff + 2u64] = ph_clamp01_f32(b0)
+            }
+            pi += 1u64
+        }
+        bi += 1u64
+    }
+    let cm = if options.unclamped { photo.LutClamp.Unclamped } else { photo.LutClamp.ClampSdr }
+    let res = if options.shaper != cms.SHAPER_NONE {
+        let d1 = cj_build_shaper_1d(options.shaper, sh_sz, dmin, dmax)
+        photo.Blut.new_shaper_3d(sh_sz, move d1, dmin, dmax, options.grid, move d3, [0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32], cm)
+    } else {
+        photo.Blut.new_3d(options.grid, move d3, dmin, dmax, cm)
+    }
+    match res { .Ok(b) => .Ok(move b), .Err(be) => .Err(.Blut(be)) }
+}
+
+/// One-shot 3D `BLUT` v2 bake returning encoded binary bytes.
+pub fn bake_blut_3d_bytes(
+    transform: cms.Transform,
+    options: LutBakeOptions = LutBakeOptions {},
+) -> Result<Vec<u8>, CmsJobError> {
+    let b = bake_blut_3d(transform, options)?
+    match b.encode() { .Ok(v) => .Ok(move v), .Err(be) => .Err(.Blut(be)) }
+}
+
+/// Bakes a 1D `BLUT` v2 (`size` in `2..=65536`) from a 1-channel (Gray) or 3-channel (RGB)
+/// `cms.Transform` sampled along the diagonal ramp `[domain_min, domain_max]`.
+pub fn bake_blut_1d(
+    transform: cms.Transform,
+    size: u32,
+    domain_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    domain_max: [f32; 3] = [1.0f32, 1.0f32, 1.0f32],
+    clamp_mode: photo.LutClamp = .ClampSdr,
+) -> Result<photo.Blut, CmsJobError> {
+    if size < 2u32 || size > photo.BLUT_MAX_1D_SIZE {
+        return .Err(.BadLutSize("1D BLUT size must be in 2..=65536"))
+    }
+    if (transform.in_ch != 1u8 && transform.in_ch != 3u8)
+        || (transform.out_ch != 1u8 && transform.out_ch != 3u8) {
+        return .Err(.SpaceMismatch("1D BLUT bake requires 1- or 3-channel input and output"))
+    }
+    let n = size.to_u64()
+    let inv = 1.0f64 / (n - 1u64).to_f64()
+    let data: Vec<f32> = Vec.with_capacity(n * 3u64)
+    let unclamped = clamp_mode is .Unclamped
+    let i: u64 = 0u64
+    while i < n {
+        let t = i.to_f64() * inv
+        let x0 = domain_min[0].to_f64() + (domain_max[0].to_f64() - domain_min[0].to_f64()) * t
+        let x1 = domain_min[1].to_f64() + (domain_max[1].to_f64() - domain_min[1].to_f64()) * t
+        let x2 = domain_min[2].to_f64() + (domain_max[2].to_f64() - domain_min[2].to_f64()) * t
+        let ov = transform.eval_one([x0, x1, x2, 0.0, 0.0, 0.0, 0.0, 0.0])
+        let (r, g, b) = if transform.out_ch == 1u8 {
+            let y = ph_finite_f32(ov[0]); (y, y, y)
+        } else {
+            (ph_finite_f32(ov[0]), ph_finite_f32(ov[1]), ph_finite_f32(ov[2]))
+        }
+        if unclamped { data.push(r); data.push(g); data.push(b) }
+        else { data.push(ph_clamp01_f32(r)); data.push(ph_clamp01_f32(g)); data.push(ph_clamp01_f32(b)) }
+        i += 1u64
+    }
+    match photo.Blut.new_1d(size, move data, domain_min, domain_max, clamp_mode) {
+        .Ok(b) => .Ok(move b),
+        .Err(be) => .Err(.Blut(be)),
+    }
+}
+
+/// Bakes a soft-proof `src -> proof -> dst` 3D `BLUT` v2.
+pub fn bake_soft_proof_blut(
+    src: cms.IccProfile,
+    proof: cms.IccProfile,
+    dst: cms.IccProfile,
+    transform_options: cms.TransformOpts,
+    proof_options: cms.ProofOpts,
+    bake_options: LutBakeOptions = LutBakeOptions {},
+) -> Result<photo.Blut, CmsJobError> {
+    let xf = match cms.Transform.new_proof(src, proof, dst, transform_options, proof_options) {
+        .Ok(t) => move t,
+        .Err(e) => return .Err(.Icc(move e)),
+    }
+    bake_blut_3d(xf, bake_options)
+}
+
+/// Bakes an ICC `DeviceLink` profile into a 3D `BLUT` v2 (or 1D if 1-channel input).
+pub fn bake_device_link_blut(
+    link: cms.IccProfile,
+    transform_options: cms.TransformOpts,
+    bake_options: LutBakeOptions = LutBakeOptions {},
+) -> Result<photo.Blut, CmsJobError> {
+    let xf = match cms.Transform.new_device_link(link, transform_options) {
+        .Ok(t) => move t,
+        .Err(e) => return .Err(.Icc(move e)),
+    }
+    if xf.in_ch == 1u8 {
+        let cm = if bake_options.unclamped { photo.LutClamp.Unclamped } else { photo.LutClamp.ClampSdr }
+        let sz = if bake_options.shaper_size >= 2u32 { bake_options.shaper_size } else { 256u32 }
+        return bake_blut_1d(xf, sz, bake_options.domain_min, bake_options.domain_max, cm)
+    }
+    bake_blut_3d(xf, bake_options)
+}
+
+/// Bakes a whitelisted 2D `rgba16float` GPU LUT atlas (`17/33/49/65` 3D, `9/17/25` 4D) via `pkg/cms`.
+pub fn bake_gpu_lut(transform: cms.Transform, grid: u32, shaper: u8) -> Result<cms.BakedLut, CmsJobError> {
+    match transform.bake_gpu_lut(grid, shaper) {
+        .Ok(b) => .Ok(move b),
+        .Err(e) => .Err(.Icc(move e)),
+    }
+}
+
+/// Bakes a soft-proof `rgba16float` GPU LUT atlas (with out-of-gamut `Delta E*ab` in `.a`).
+pub fn bake_soft_proof_gpu_lut(
+    src: cms.IccProfile,
+    proof: cms.IccProfile,
+    dst: cms.IccProfile,
+    transform_options: cms.TransformOpts,
+    proof_options: cms.ProofOpts,
+    grid: u32,
+    shaper: u8,
+) -> Result<cms.BakedLut, CmsJobError> {
+    let xf = match cms.Transform.new_proof(src, proof, dst, transform_options, proof_options) {
+        .Ok(t) => move t,
+        .Err(e) => return .Err(.Icc(move e)),
+    }
+    bake_gpu_lut(xf, grid, shaper)
+}
+
+/// Converts a 3D `cms.BakedLut` 2D atlas into a `photo.Blut` (`BLUT` v2, with 1D shaper when `shaper != 0`).
+pub fn baked_gpu_lut_to_blut(
+    baked: cms.BakedLut,
+    clamp_mode: photo.LutClamp = .ClampSdr,
+) -> Result<photo.Blut, CmsJobError> {
+    if baked.dims != 3u8 {
+        return .Err(.SpaceMismatch("only 3D BakedLut atlases convert to BLUT v2"))
+    }
+    if baked.shaper > cms.SHAPER_LOG2_HDR { return .Err(.BadShaper) }
+    let g = baked.grid.to_u64()
+    let tx = baked.tiles_x.to_u64()
+    let w = baked.width.to_u64()
+    let h = baked.height.to_u64()
+    if g < 2u64 || g > photo.BLUT_MAX_3D_SIZE.to_u64() || tx == 0u64 {
+        return .Err(.BadLutSize("invalid 3D BakedLut atlas dimensions"))
+    }
+    let ty = (g + tx - 1u64) / tx
+    let need_w = std.u64.saturating_mul(tx, g)
+    let need_h = std.u64.saturating_mul(ty, g)
+    let need_bytes = std.u64.saturating_mul(std.u64.saturating_mul(w, h), 8u64)
+    if w < need_w || h < need_h || baked.rgba16f.len() < need_bytes {
+        return .Err(.BadLutSize("invalid 3D BakedLut atlas dimensions"))
+    }
+    let raw = baked.rgba16f.view_of()
+    let d3: Vec<f32> = Vec.with_capacity(g * g * g * 3u64)
+    let bi: u64 = 0u64
+    while bi < g {
+        let bx = (bi % tx) * g
+        let by = (bi / tx) * g
+        let gi: u64 = 0u64
+        while gi < g {
+            let y = by + gi
+            let ri: u64 = 0u64
+            while ri < g {
+                let off = (y * w + bx + ri) * 8u64
+                d3.push(photo.f32_sanitize(cms.f16_bits_to_f32(std.bytes.load_u16_le(raw, off))))
+                d3.push(photo.f32_sanitize(cms.f16_bits_to_f32(std.bytes.load_u16_le(raw, off + 2u64))))
+                d3.push(photo.f32_sanitize(cms.f16_bits_to_f32(std.bytes.load_u16_le(raw, off + 4u64))))
+                ri += 1u64
+            }
+            gi += 1u64
+        }
+        bi += 1u64
+    }
+    let res = if baked.shaper != cms.SHAPER_NONE {
+        let (smin, smax) = cj_resolve_shaper_domain(LutBakeOptions { shaper: baked.shaper })
+        let d1 = cj_build_shaper_1d(baked.shaper, 1024u32, smin, smax)
+        photo.Blut.new_shaper_3d(1024u32, move d1, smin, smax, baked.grid, move d3, [0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32], clamp_mode)
+    } else {
+        photo.Blut.new_3d(baked.grid, move d3, [0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32], clamp_mode)
+    }
+    match res { .Ok(b) => .Ok(move b), .Err(be) => .Err(.Blut(be)) }
+}
+
+// ============================================================================
+// Minimal synthetic ICC v2 builders for inline CMYK & DeviceLink tests
+// ============================================================================
+
+priv fn cj_push_u16_be(mut b: Vec<u8>, v: u16) {
+    b.push((v >> 8u16).to_u8()); b.push((v & 0xFFu16).to_u8())
+}
+
+priv fn cj_push_u32_be(mut b: Vec<u8>, v: u32) {
+    b.push((v >> 24u32).to_u8()); b.push(((v >> 16u32) & 0xFFu32).to_u8())
+    b.push(((v >> 8u32) & 0xFFu32).to_u8()); b.push((v & 0xFFu32).to_u8())
+}
+
+priv fn cj_put_u32_be(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v >> 24u32).to_u8(); b[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8(); b[off + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+priv fn cj_test_assemble_v2(cls: u32, dspace: u32, pcs: u32, sigs: [u32], payloads: [Vec<u8>]) -> Vec<u8> {
+    let n = sigs.len()
+    let out = Vec.zeroed_u8(132u64 + n * 12u64)
+    cj_put_u32_be(mut out, 4u64, cms.SIG_BLED)
+    out[8] = 2u8; out[9] = 0x40u8
+    cj_put_u32_be(mut out, 12u64, cls)
+    cj_put_u32_be(mut out, 16u64, dspace)
+    cj_put_u32_be(mut out, 20u64, pcs)
+    out[24] = 0x07u8; out[25] = 0xEAu8; out[27] = 1u8; out[29] = 1u8
+    cj_put_u32_be(mut out, 36u64, cms.SIG_ACSP)
+    cj_put_u32_be(mut out, 64u64, 1u32)
+    // D50 illuminant s15Fixed16: (0.9642, 1.0, 0.8249)
+    cj_put_u32_be(mut out, 68u64, 0x0000_F6D6u32)
+    cj_put_u32_be(mut out, 72u64, 0x0001_0000u32)
+    cj_put_u32_be(mut out, 76u64, 0x0000_D32Du32)
+    cj_put_u32_be(mut out, 128u64, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        while (out.len() & 3u64) != 0u64 { out.push(0u8) }
+        let off = out.len().to_u32()
+        let p = payloads[i].view_of()
+        out.push_bytes(p)
+        let rec = 132u64 + i * 12u64
+        cj_put_u32_be(mut out, rec, sigs[i])
+        cj_put_u32_be(mut out, rec + 4u64, off)
+        cj_put_u32_be(mut out, rec + 8u64, p.len().to_u32())
+        i += 1u64
+    }
+    while (out.len() & 3u64) != 0u64 { out.push(0u8) }
+    let sz = out.len().to_u32()
+    cj_put_u32_be(mut out, 0u64, sz)
+    out
+}
+
+priv fn cj_test_desc_tag() -> Vec<u8> {
+    let b = Vec.zeroed_u8(92u64)
+    cj_put_u32_be(mut b, 0u64, cms.TYPE_DESC)
+    cj_put_u32_be(mut b, 8u64, 2u32)
+    b[12] = 'T'; b[13] = 0u8
+    b
+}
+
+priv fn cj_test_cprt_tag() -> Vec<u8> {
+    let b = Vec.zeroed_u8(12u64)
+    cj_put_u32_be(mut b, 0u64, cms.TYPE_TEXT)
+    b[8] = 'C'; b[9] = 'C'; b[10] = '0'; b[11] = 0u8
+    b
+}
+
+priv fn cj_test_mft2_hdr(mut b: Vec<u8>, in_ch: u8, out_ch: u8, grid: u8) {
+    cj_push_u32_be(mut b, cms.TYPE_MFT2); cj_push_u32_be(mut b, 0u32)
+    b.push(in_ch); b.push(out_ch); b.push(grid); b.push(0u8)
+    let i: u64 = 0u64
+    while i < 9u64 {
+        cj_push_u32_be(mut b, if i == 0u64 || i == 4u64 || i == 8u64 { 0x0001_0000u32 } else { 0u32 })
+        i += 1u64
+    }
+    cj_push_u16_be(mut b, 2u16); cj_push_u16_be(mut b, 2u16)
+    let c: u64 = 0u64
+    while c < in_ch.to_u64() { cj_push_u16_be(mut b, 0u16); cj_push_u16_be(mut b, 65535u16); c += 1u64 }
+}
+
+priv fn cj_test_cmyk_icc(with_b2a: bool) -> Vec<u8> {
+    let a2b: Vec<u8> = Vec.new<u8>()
+    cj_test_mft2_hdr(mut a2b, 4u8, 3u8, 2u8)
+    let idx: u64 = 0u64
+    while idx < 16u64 {
+        let ic = ((idx >> 3u64) & 1u64).to_f64()
+        let im = ((idx >> 2u64) & 1u64).to_f64()
+        let iy = ((idx >> 1u64) & 1u64).to_f64()
+        let ik = (idx & 1u64).to_f64()
+        let l = 10.0 + 90.0 * ph_clamp01_f64((1.0 - 0.3 * ic - 0.3 * im - 0.2 * iy) * (1.0 - ik))
+        let enc = cms.lab_to_v2_u16([l, (im - ic) * 40.0 * (1.0 - ik), (iy - 0.5 * (ic + im)) * 40.0 * (1.0 - ik)])
+        cj_push_u16_be(mut a2b, enc[0]); cj_push_u16_be(mut a2b, enc[1]); cj_push_u16_be(mut a2b, enc[2])
+        idx += 1u64
+    }
+    let c: u64 = 0u64
+    while c < 3u64 { cj_push_u16_be(mut a2b, 0u16); cj_push_u16_be(mut a2b, 65535u16); c += 1u64 }
+    let wtpt = Vec.zeroed_u8(20u64)
+    cj_put_u32_be(mut wtpt, 0u64, cms.TYPE_XYZ)
+    cj_put_u32_be(mut wtpt, 8u64, 0x0000_F6D6u32)
+    cj_put_u32_be(mut wtpt, 12u64, 0x0001_0000u32)
+    cj_put_u32_be(mut wtpt, 16u64, 0x0000_D32Du32)
+    let sigs: Vec<u32> = [cms.TAG_DESC, cms.TAG_CPRT, cms.TAG_WTPT, cms.TAG_A2B0]
+    let pays: Vec<Vec<u8>> = [cj_test_desc_tag(), cj_test_cprt_tag(), move wtpt, move a2b]
+    if with_b2a {
+        let b2a: Vec<u8> = Vec.new<u8>()
+        cj_test_mft2_hdr(mut b2a, 3u8, 4u8, 2u8)
+        let li: u64 = 0u64
+        while li < 8u64 {
+            let kv = if ((li >> 2u64) & 1u64) == 0u64 { 65535u16 } else { 0u16 }
+            cj_push_u16_be(mut b2a, 0u16); cj_push_u16_be(mut b2a, 0u16)
+            cj_push_u16_be(mut b2a, 0u16); cj_push_u16_be(mut b2a, kv)
+            li += 1u64
+        }
+        c = 0u64
+        while c < 4u64 { cj_push_u16_be(mut b2a, 0u16); cj_push_u16_be(mut b2a, 65535u16); c += 1u64 }
+        sigs.push(cms.TAG_B2A0)
+        pays.push(move b2a)
+    }
+    cj_test_assemble_v2(cms.SIG_PRTR, cms.SIG_CMYK, cms.SIG_LAB, sigs.view_of(), pays.view_of())
+}
+
+priv fn cj_test_rgb_swap_link_icc() -> Vec<u8> {
+    let a2b: Vec<u8> = Vec.new<u8>()
+    cj_test_mft2_hdr(mut a2b, 3u8, 3u8, 2u8)
+    let idx: u64 = 0u64
+    while idx < 8u64 {
+        let r = if ((idx >> 2u64) & 1u64) != 0u64 { 65535u16 } else { 0u16 }
+        let g = if ((idx >> 1u64) & 1u64) != 0u64 { 65535u16 } else { 0u16 }
+        let b = if (idx & 1u64) != 0u64 { 65535u16 } else { 0u16 }
+        // Swap R <-> B
+        cj_push_u16_be(mut a2b, b); cj_push_u16_be(mut a2b, g); cj_push_u16_be(mut a2b, r)
+        idx += 1u64
+    }
+    let c: u64 = 0u64
+    while c < 3u64 { cj_push_u16_be(mut a2b, 0u16); cj_push_u16_be(mut a2b, 65535u16); c += 1u64 }
+    let sigs: [u32; 3] = [cms.TAG_DESC, cms.TAG_CPRT, cms.TAG_A2B0]
+    let pays: Vec<Vec<u8>> = [cj_test_desc_tag(), cj_test_cprt_tag(), move a2b]
+    cj_test_assemble_v2(cms.SIG_LINK, cms.SIG_RGB, cms.SIG_RGB, sigs, pays.view_of())
+}
+
+test "cms_jobs: tiled Convert to Profile (RGB/Gray/Lab/CMYK, 8/16/32f, dither, cancel) and LUT bakes, 0 leaks" {
+    let arena = photo.TileArena.new(67_108_864u64, 33_554_432u64)
+    let .Some(srgb) = cms.builtin_profile("srgb") else { assert false; return }
+    let .Some(p3) = cms.builtin_profile("display-p3") else { assert false; return }
+    let .Some(gray22) = cms.builtin_profile("gray-2.2") else { assert false; return }
+    let .Some(gray18) = cms.builtin_profile("gray-1.8") else { assert false; return }
+    let .Some(lab) = cms.builtin_profile("lab-d50") else { assert false; return }
+    let .Some(lin_srgb) = cms.builtin_profile("linear-srgb") else { assert false; return }
+
+    // 1. sRGB Rgba32F -> Display P3 Rgba16U -> sRGB Rgba32F round-trip (2 tiles: solid + resident).
+    let src = photo.TileSurfaceV2.new(mut arena, 1u64, 512u32, 256u32, .Rgba32F, .Straight)
+    let spx = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut spx[0u64..16u64], 0u64, std.f32.to_bits(0.72f32))
+    std.bytes.store_u32_le_slice(mut spx[0u64..16u64], 4u64, std.f32.to_bits(0.31f32))
+    std.bytes.store_u32_le_slice(mut spx[0u64..16u64], 8u64, std.f32.to_bits(0.54f32))
+    std.bytes.store_u32_le_slice(mut spx[0u64..16u64], 12u64, std.f32.to_bits(0.8f32))
+    let _ = src.put_solid_tile(mut arena, 0i32, 0i32, spx)
+    let _ = src.put_solid_tile(mut arena, 1i32, 0i32, spx)
+    let .Ok(p3_16) = convert_profile_typed(mut arena, src, srgb, p3, .Rgba16U, 2u64) else { assert false; return }
+    let .Ok(rt_32) = convert_profile_typed(mut arena, p3_16, p3, srgb, .Rgba32F, 3u64) else { assert false; return }
+    let .Some(rth) = rt_32.get_tile(0u8, 0i32, 0i32) else { assert false; return }
+    let .Some(rtpx) = arena.solid_px(rth) else { assert false; return }
+    let rtv: [u8] = rtpx
+    assert std.f32.abs(ph_load_f32_le(rtv, 0u64) - 0.72f32) < 1.0e-3f32
+    assert std.f32.abs(ph_load_f32_le(rtv, 4u64) - 0.31f32) < 1.0e-3f32
+    assert std.f32.abs(ph_load_f32_le(rtv, 12u64) - 0.8f32) < 1.0e-3f32
+    p3_16.release_surface(mut arena)
+    rt_32.release_surface(mut arena)
+
+    // 2. Cooperative progress + cancel + RGB -> Lab32F + RGB -> Gray8 (with dither) + RGB -> Cmyk8 (alpha extract).
+    let cancel_res = convert_profile_with_progress(
+        mut arena, src, srgb, p3, .Rgba8, 4u64, ConvertProfileOptions { dither: false },
+        |done, _tot| done < 1u64,
+    )
+    assert cancel_res is .Err(.Cancelled)
+
+    let .Ok(lab_s) = convert_profile_typed(mut arena, src, srgb, lab, .Lab32F, 5u64) else { assert false; return }
+    let .Some(lh) = lab_s.get_tile(0u8, 0i32, 0i32) else { assert false; return }
+    let .Some(lpx) = arena.solid_px(lh) else { assert false; return }
+    let lv: [u8] = lpx
+    assert ph_load_f32_le(lv, 0u64) > 30.0f32 && ph_load_f32_le(lv, 0u64) < 70.0f32
+    lab_s.release_surface(mut arena)
+
+    let .Ok(g8) = convert_profile_typed(mut arena, src, srgb, gray22, .Gray8, 6u64, ConvertProfileOptions { dither: true }) else {
+        assert false; return
+    }
+    assert g8.has_tile(0i32, 0i32)
+    g8.release_surface(mut arena)
+
+    let cmyk_b = cj_test_cmyk_icc(true)
+    let .Ok(cmyk_p) = cms.parse_icc(cmyk_b.view_of(), cms.ParseOpts {}) else { assert false; return }
+    let cmyk_ro_b = cj_test_cmyk_icc(false)
+    let .Ok(cmyk_ro) = cms.parse_icc(cmyk_ro_b.view_of(), cms.ParseOpts {}) else { assert false; return }
+    assert ConvertProfileJob.new(mut arena, src, srgb, cmyk_ro, .Cmyk8, 7u64) is .Err(.CannotEncode)
+    let .Ok(cmyk_res) = convert_profile_with_progress(
+        mut arena, src, srgb, cmyk_p, .Cmyk16U, 8u64,
+        ConvertProfileOptions { extract_alpha_plane: true, alpha_plane_id: 9u64 },
+        |_d, _t| true,
+    ) else { assert false; return }
+    let ConvertProfileResult { surface: cs, alpha_plane: cap } = move cmyk_res
+    assert cs.fmt is .Cmyk16U && cs.has_tile(0i32, 0i32)
+    assert cap.is_some()
+    if move cap is .Some(ap) { let am = move ap; assert am.fmt is .Mask16U; am.release_surface(mut arena) }
+    // Cmyk16U -> sRGB Rgba8 round-trip.
+    let .Ok(cs_rgb) = convert_profile_typed(mut arena, cs, cmyk_p, srgb, .Rgba8, 10u64, ConvertProfileOptions { dither: false }) else {
+        assert false; return
+    }
+    cs_rgb.release_surface(mut arena)
+    cs.release_surface(mut arena)
+    src.release_surface(mut arena)
+
+    // 3. v1 TileSurface conversion.
+    let s1 = photo.TileSurface.new_in(mut arena, 11u64, 16u32, 16u32)
+    s1.put_solid_tile(mut arena, 0i32, 0i32, 200u8, 50u8, 50u8, 255u8)
+    let .Ok(s1_p3) = convert_surface_profile(mut arena, s1, srgb, p3, 12u64, ConvertProfileOptions { dither: false }) else {
+        assert false; return
+    }
+    assert s1_p3.get_px(arena, 0i32, 0i32).0 < 200u8 // sRGB red sits inside wider P3 gamut
+    s1_p3.release_surface(mut arena)
+    s1.release_surface(mut arena)
+
+    // 4. 1D, 3D (cooperative LutBakeJob + shaper), soft-proof, device-link, and GPU atlas -> BLUT v2.
+    let .Ok(t_gg) = cms.Transform.new(gray22, gray18, cms.TransformOpts {}) else { assert false; return }
+    let .Ok(b1d) = bake_blut_1d(t_gg, 64u32) else { assert false; return }
+    assert b1d.is_1d_only() && b1d.encode().is_ok()
+
+    let .Ok(t_sp) = cms.Transform.new(srgb, p3, cms.TransformOpts {}) else { assert false; return }
+    let .Ok(bj) = LutBakeJob.new(move t_sp, LutBakeOptions { grid: 9u32 }) else { assert false; return }
+    assert bj.step(4u32) is .More
+    assert bj.progress() == (4u32, 9u32)
+    assert bj.step(10u32) is .Done
+    let .Ok(blut_bytes) = bj.take_blut_bytes() else { assert false; return }
+    assert photo.is_blut_header(blut_bytes.view_of())
+    let .Ok(blut_dec) = photo.Blut.decode(blut_bytes.view_of()) else { assert false; return }
+    let .Ok(t_sp2) = cms.Transform.new(srgb, p3, cms.TransformOpts {}) else { assert false; return }
+    let exact = t_sp2.eval_one([0.5, 0.25, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0])
+    let samp = blut_dec.sample(0.5f32, 0.25f32, 0.75f32)
+    assert std.f32.abs(samp.0 - exact[0].to_f32()) < 5.0e-3f32
+
+    // HDR shaper + 3D BLUT bake (linear-srgb -> srgb, SHAPER_LOG2_HDR).
+    let .Ok(t_hdr) = cms.Transform.new(lin_srgb, srgb, cms.TransformOpts { unclamped_hdr: true }) else { assert false; return }
+    let .Ok(b_hdr) = bake_blut_3d(t_hdr, LutBakeOptions { grid: 9u32, shaper: cms.SHAPER_LOG2_HDR, shaper_size: 256u32, unclamped: true }) else {
+        assert false; return
+    }
+    assert b_hdr.has_shaper() && b_hdr.unclamped
+
+    // Soft-proof BLUT + GPU atlas -> BLUT.
+    let .Ok(b_proof) = bake_soft_proof_blut(srgb, cmyk_p, srgb, cms.TransformOpts {}, cms.ProofOpts {}, LutBakeOptions { grid: 5u32 }) else {
+        assert false; return
+    }
+    assert b_proof.is_3d_only()
+    let .Ok(gpu_p) = bake_soft_proof_gpu_lut(srgb, cmyk_p, srgb, cms.TransformOpts {}, cms.ProofOpts {}, 17u32, cms.SHAPER_NONE) else {
+        assert false; return
+    }
+    assert baked_gpu_lut_to_blut(gpu_p).is_ok()
+
+    // Device-link R<->B swap BLUT bake.
+    let dl_b = cj_test_rgb_swap_link_icc()
+    let .Ok(dl_p) = cms.parse_icc(dl_b.view_of(), cms.ParseOpts {}) else { assert false; return }
+    let .Ok(b_dl) = bake_device_link_blut(dl_p, cms.TransformOpts {}, LutBakeOptions { grid: 5u32 }) else { assert false; return }
+    let dls = b_dl.sample(1.0f32, 0.5f32, 0.0f32)
+    assert dls.0 < 0.01f32 && std.f32.abs(dls.1 - 0.5f32) < 0.01f32 && dls.2 > 0.99f32
+
+    // 5. Resident (non-solid) u8->u8 (dither on/off), u16->u16, and LutBakeJob cancel.
+    let res8 = photo.TileSurfaceV2.new(mut arena, 20u64, 256u32, 256u32, .Rgba8, .Straight)
+    let r8_buf = Vec.zeroed_u8(doc.PixelFormat.Rgba8.tile_bytes())
+    let ri: u64 = 0u64
+    while ri < photo.TILE_PIXELS {
+        let o = ri * 4u64
+        r8_buf[o] = (ri & 255u64).to_u8()
+        r8_buf[o + 1u64] = 100u8
+        r8_buf[o + 2u64] = 150u8
+        r8_buf[o + 3u64] = 255u8
+        ri += 1u64
+    }
+    assert res8.put_tile_bytes(mut arena, 0i32, 0i32, r8_buf.view_of()).is_ok()
+    let .Ok(res8_p3) = convert_profile_typed(mut arena, res8, srgb, p3, .Rgba8, 21u64, ConvertProfileOptions { dither: true }) else {
+        assert false; return
+    }
+    assert res8_p3.has_tile(0i32, 0i32)
+    res8_p3.release_surface(mut arena)
+    res8.release_surface(mut arena)
+
+    let res16 = photo.TileSurfaceV2.new(mut arena, 22u64, 256u32, 256u32, .Rgba16U, .Straight)
+    let r16_buf = Vec.zeroed_u8(doc.PixelFormat.Rgba16U.tile_bytes())
+    {
+        let dm = r16_buf.view_of_mut()
+        ri = 0u64
+        while ri < photo.TILE_PIXELS {
+            let o = ri * 8u64
+            std.bytes.store_u16_le_slice(mut dm, o, ri.to_u16())
+            std.bytes.store_u16_le_slice(mut dm, o + 2u64, 30000u16)
+            std.bytes.store_u16_le_slice(mut dm, o + 4u64, 15000u16)
+            std.bytes.store_u16_le_slice(mut dm, o + 6u64, 65535u16)
+            ri += 1u64
+        }
+    }
+    assert res16.put_tile_bytes(mut arena, 0i32, 0i32, r16_buf.view_of()).is_ok()
+    let .Ok(res16_lab) = convert_profile_typed(mut arena, res16, srgb, lab, .Lab16U, 23u64) else {
+        assert false; return
+    }
+    assert res16_lab.has_tile(0i32, 0i32)
+    res16_lab.release_surface(mut arena)
+    res16.release_surface(mut arena)
+
+    let .Ok(t_can) = cms.Transform.new(srgb, p3, cms.TransformOpts {}) else { assert false; return }
+    let .Ok(bj_can) = LutBakeJob.new(move t_can, LutBakeOptions { grid: 9u32 }) else { assert false; return }
+    assert bj_can.step(2u32) is .More
+    bj_can.cancel()
+    assert bj_can.step(2u32) is .Cancelled
+    assert bj_can.take_blut() is .Err(.Cancelled)
+
+    // Malformed BakedLut atlas rejected cleanly (no OOB).
+    let bad_baked = cms.BakedLut { dims: 3u8, grid: 17u32, width: 17u32, height: 17u32, tiles_x: 1u32, tiles_y: 1u32, shaper: 0u8, rgba16f: Vec.zeroed_u8(17u64 * 17u64 * 8u64) }
+    assert baked_gpu_lut_to_blut(bad_baked) is .Err(.BadLutSize(_))
+
+    assert default_format_for_space(.Cmyk, .U16) == .Some(.Cmyk16U)
+    assert !arena.has_leaks() && arena.check_invariants()
+}
+
+test "photo_heavy.cms_jobs: extracted alpha plane preserves default_px for transparent and non-zero empty tiles" {
+    let arena = photo.TileArena.new(8u64 * 1024u64 * 1024u64, 2u64 * 1024u64 * 1024u64)
+    let .Some(srgb) = cms.builtin_profile("srgb") else { assert false; return }
+    let .Some(gray22) = cms.builtin_profile("gray-gamma-22") else { assert false; return }
+    let cmyk_b = cj_test_cmyk_icc(true)
+    let .Ok(cmyk_p) = cms.parse_icc(cmyk_b.view_of(), cms.ParseOpts {}) else { assert false; return }
+
+    // Transparent empty 512x256 RGBA8 surface -> CMYK8: default_px stays 0% ink and alpha default is 0.
+    let src0 = photo.TileSurfaceV2.new(mut arena, 1u64, 512u32, 256u32, .Rgba8, .Straight)
+    let _ = src0.put_solid_tile(mut arena, 0i32, 0i32, [0u8; 16]) // explicit transparent solid tile
+    let .Ok(r0) = convert_profile_with_progress(
+        mut arena, src0, srgb, cmyk_p, .Cmyk8, 2u64,
+        ConvertProfileOptions { dither: true, extract_alpha_plane: true, alpha_plane_id: 3u64 },
+        |_d, _t| true,
+    ) else { assert false; return }
+    assert r0.alpha_default_u8() == 0u8
+    assert r0.alpha_default_px() == [0u8; 16]
+    let ConvertProfileResult { surface: cs0, alpha_plane: ap0 } = move r0
+    assert cs0.default_px == photo.default_px_for(.Cmyk8)
+    if move ap0 is .Some(a) { let am = move a; assert am.default_alpha_u8() == 0u8; am.release_surface(mut arena) }
+    else { assert false; return }
+    cs0.release_surface(mut arena)
+
+    // Semi-transparent default_px (alpha = 128) -> Gray8 + Mask8 preserves default alpha 128 (not 0 or 255).
+    src0.default_px[0] = 200u8; src0.default_px[1] = 200u8; src0.default_px[2] = 200u8; src0.default_px[3] = 128u8
+    let .Ok(r1) = convert_profile_with_progress(
+        mut arena, src0, srgb, gray22, .Gray8, 4u64,
+        ConvertProfileOptions { extract_alpha_plane: true, alpha_plane_id: 5u64 },
+        |_d, _t| true,
+    ) else { assert false; return }
+    assert r1.alpha_default_u8() == 128u8
+    let ConvertProfileResult { surface: gs1, alpha_plane: ap1 } = move r1
+    assert gs1.default_px[0] > 150u8
+    if move ap1 is .Some(a) { let am = move a; assert am.default_px[0] == 128u8; am.release_surface(mut arena) }
+    else { assert false; return }
+    gs1.release_surface(mut arena)
+    src0.release_surface(mut arena)
+    assert !arena.has_leaks() && arena.check_invariants()
+}

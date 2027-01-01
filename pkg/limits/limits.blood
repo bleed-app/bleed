@@ -1,0 +1,2136 @@
+/// Single pure evaluator for Bleed browser-limit telemetry, unified total-tab
+/// memory budgets, live-bytes ledger, hysteresis, pre-open guards, frequency
+/// caps, zero-server-upload handoff URLs, and honest copy.
+///
+/// All other packages emit raw measurements only and never render their own
+/// limit banners. Zero I/O, zero `unsafe`, zero recursion, and overflow-safe
+/// `u64` arithmetic throughout.
+namespace limits
+
+// ---------------------------------------------------------------------------
+// Binary size & threshold constants
+// ---------------------------------------------------------------------------
+
+pub const KIB: u64 = 1_024u64
+pub const MIB: u64 = 1_048_576u64
+pub const GIB: u64 = 1_073_741_824u64
+
+/// 4 GiB `wasm32` linear-memory address space.
+pub const WASM32_MAX_BYTES: u64 = 4_294_967_296u64
+
+/// 94% of 4 GiB (`3.76 GiB`), the only point where sticky `committed` bytes count.
+pub const WASM32_CEILING_BYTES: u64 = 4_037_269_258u64
+
+/// Estimated live bytes per document node in `LiveLedger`.
+pub const NODE_LEDGER_BYTES: u64 = 1_800u64
+
+/// Reserve kept free during silent 85% reclaim so saving `.bleed` still succeeds.
+pub const SAVE_RESERVE_BYTES: u64 = 33_554_432u64 // 32 MiB
+
+/// Maximum single new allocation allowed while the 92% safety line is active.
+pub const SAFETY_MAX_ALLOC_BYTES: u64 = 67_108_864u64 // 64 MiB
+
+/// Scratch-disk usage above which `Warm` (`ScratchDisk`) enters.
+pub const SCRATCH_WARM_BYTES: u64 = 268_435_456u64 // 256 MiB
+
+/// Upper bound on reserved OPFS headroom: `min(512 MiB, 0.1 * quota)`.
+pub const SCRATCH_HEADROOM_CAP_BYTES: u64 = 536_870_912u64 // 512 MiB
+
+/// Deep-color (16/32-bit) `Limit` enter (1.5 GiB) and leave (1.2 GiB) thresholds.
+pub const DEEP_COLOR_ENTER_BYTES: u64 = 1_610_612_736u64
+pub const DEEP_COLOR_LEAVE_BYTES: u64 = 1_288_490_188u64
+
+/// Pixel-count thresholds.
+pub const LARGE_RAW_PIXELS: u64 = 50_000_000u64
+pub const BASIC_GPU_PIXELS: u64 = 16_000_000u64
+
+/// Tiled RAW working set (~260 MiB) used by `estimate_open` instead of `W*H*10`.
+pub const RAW_TILED_WORKING_SET_BYTES: u64 = 272_629_760u64 // 260 MiB
+/// Default preview-cache pixel cap for RAW `estimate_open` (4 MiB px * 4 B = 16 MiB).
+pub const RAW_PREVIEW_MAX_PIXELS: u64 = 4_194_304u64
+
+/// Default CLI memory budget (4 GiB) when `--mem-budget-mb` is unset.
+pub const CLI_DEFAULT_BUDGET_BYTES: u64 = 4_294_967_296u64
+
+/// Maximum `navigator.deviceMemory` value recognized (Chrome 147+ reports up to 32).
+pub const MAX_DEVICE_MEMORY_GB: u32 = 32u32
+
+/// Browser-storage path for persisted frequency-cap preferences (never uploaded).
+pub const PREFS_PATH: str = "blood-design/v1/prefs/limits.json"
+pub const PREFS_VERSION: u32 = 1u32
+pub const PREFS_MAX_DOCS: u64 = 200u64
+
+// Timing & cap constants (milliseconds).
+pub const HYSTERESIS_LEAVE_MS: u64 = 30_000u64
+pub const SESSION_GRACE_MS: u64 = 60_000u64
+pub const SLOW_EDIT_THRESHOLD_MS: u64 = 1_000u64
+pub const SLOW_EDIT_WINDOW_MS: u64 = 120_000u64
+pub const SLOW_EDIT_CLEAR_MS: u64 = 300_000u64
+pub const SLOW_EDIT_COUNT: u32 = 3u32
+pub const BATCH_HEAVY_MS: u64 = 120_000u64
+
+pub const DAY_MS: u64 = 86_400_000u64
+pub const SAME_REASON_COOLDOWN_MS: u64 = 1_209_600_000u64 // 14 d
+pub const DIFF_REASON_COOLDOWN_MS: u64 = 86_400_000u64    // 24 h
+pub const WEEK_WINDOW_MS: u64 = 604_800_000u64            // 7 d
+pub const ACTION_COOLDOWN_MS: u64 = 2_592_000_000u64      // 30 d
+
+pub const MAX_BANNERS_PER_SESSION: u32 = 1u32
+pub const MAX_BANNERS_PER_WEEK: u32 = 2u32
+pub const MAX_DISMISSALS_BEFORE_OFF: u32 = 3u32
+
+pub const MEM_WARM_ENTER_PCT: u64 = 55u64
+pub const MEM_WARM_LEAVE_PCT: u64 = 48u64
+pub const MEM_WARM_SAMPLES: u32 = 3u32
+pub const MEM_LIMIT_ENTER_PCT: u64 = 70u64
+pub const MEM_LIMIT_LEAVE_PCT: u64 = 60u64
+pub const MEM_LIMIT_SAMPLES: u32 = 2u32
+pub const MEM_RECLAIM_PCT: u64 = 85u64
+pub const MEM_SAFETY_PCT: u64 = 92u64
+pub const MEM_GUARD_PCT: u64 = 90u64
+pub const OPFS_WARM_PCT: u64 = 75u64
+pub const OPFS_LIMIT_PCT: u64 = 90u64
+
+// Current native desktop caps (raised as streaming codecs & tiled raster land).
+pub const DESKTOP_MAX_IMAGE_PIXELS: u64 = 67_108_864u64
+pub const DESKTOP_MAX_LAYERED_PIXELS: u64 = 268_435_456u64
+pub const DESKTOP_MAX_RAW_PIXELS: u64 = 250_000_000u64
+pub const DESKTOP_MAX_RASTER_DIM: u32 = 32_768u32
+pub const DESKTOP_MAX_RAW_DIM: u32 = 65_536u32
+pub const DESKTOP_MAX_FILE_BYTES: u64 = 68_719_476_736u64 // 64 GiB
+
+// Fixed UI copy (zero download button on the safety line).
+pub const SAFETY_LINE_TEXT: str = "Almost out of memory. Save a copy now."
+pub const SAFETY_ACTION_TEXT: str = "Save .bleed"
+pub const ALLOC_REFUSED_TEXT: str = "Not enough memory for this"
+pub const NEITHER_CAN_OPEN_TEXT: str = "Neither the browser nor the desktop app can open a file this big yet."
+pub const HANDOFF_PRIVACY_TEXT: str = "Your file goes from this browser to your disk. It isn't uploaded."
+pub const HANDOFF_TITLE_TEXT: str = "Continue in the desktop app"
+pub const PREF_TOGGLE_LABEL: str = "Suggest the desktop app for heavy files"
+
+priv const REASON_SLOTS: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Overflow-free exact 128-bit-emulated u64 ratio helpers
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+priv fn lm_mul_wide(a: u64, b: u64) -> (u64, u64) {
+    let a0 = a & 0xffff_ffffu64
+    let a1 = a >> 32u64
+    let b0 = b & 0xffff_ffffu64
+    let b1 = b >> 32u64
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32u64) + (p01 & 0xffff_ffffu64) + (p10 & 0xffff_ffffu64)
+    let lo = (p00 & 0xffff_ffffu64) | (mid << 32u64)
+    let hi = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid >> 32u64)
+    (hi, lo)
+}
+
+/// Exact `num * 100 >= den * pct` for arbitrary `u64` without overflow.
+@inline
+priv fn lm_ratio_ge(num: u64, den: u64, pct: u64) -> bool {
+    if den == 0u64 { return false }
+    let (lh, ll) = lm_mul_wide(num, 100u64)
+    let (rh, rl) = lm_mul_wide(den, pct)
+    lh > rh || (lh == rh && ll >= rl)
+}
+
+/// Exact `num * 100 > den * pct` for arbitrary `u64` without overflow.
+@inline
+priv fn lm_ratio_gt(num: u64, den: u64, pct: u64) -> bool {
+    if den == 0u64 { return false }
+    let (lh, ll) = lm_mul_wide(num, 100u64)
+    let (rh, rl) = lm_mul_wide(den, pct)
+    lh > rh || (lh == rh && ll > rl)
+}
+
+/// Exact `floor(val * num / den)` for small `num, den > 0`, saturating at `u64::MAX`.
+@inline
+priv fn lm_mul_div_floor(val: u64, num: u64, den: u64) -> u64 {
+    if den == 0u64 { return 0u64 }
+    let q = val / den
+    let r = val % den
+    let hi = std.u64.saturating_mul(q, num)
+    let lo = std.u64.saturating_mul(r, num) / den
+    std.u64.saturating_add(hi, lo)
+}
+
+/// Exact `ceil(val * num / den)` for small `num, den > 0` (`r * num` safe), saturating.
+@inline
+priv fn lm_mul_div_ceil(val: u64, num: u64, den: u64) -> u64 {
+    if den == 0u64 { return 0u64 }
+    let q = val / den
+    let r = val % den
+    let hi = std.u64.saturating_mul(q, num)
+    let rn = std.u64.saturating_mul(r, num)
+    let lo = if rn == 0u64 { 0u64 } else { (rn - 1u64) / den + 1u64 }
+    std.u64.saturating_add(hi, lo)
+}
+
+/// Exact `floor(num * 100 / den)` capped at `999`.
+priv fn lm_pct_floor(num: u64, den: u64) -> u32 {
+    if den == 0u64 { return 0u32 }
+    let q = num / den
+    if q >= 10u64 { return 999u32 }
+    let r = num % den
+    // `r < den`; compute `floor(r * 100 / den)` via binary search over 0..=99 (zero overflow).
+    let lo: u64 = 0u64
+    let hi: u64 = 99u64
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        if lm_ratio_ge(r, den, mid) { lo = mid } else { hi = mid - 1u64 }
+    }
+    let total = q * 100u64 + lo
+    if total > 999u64 { 999u32 } else { total.to_u32() }
+}
+
+@inline
+priv fn lm_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+priv fn lm_min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+// ---------------------------------------------------------------------------
+// Core enums & environment types
+// ---------------------------------------------------------------------------
+
+/// Four browser-limit severity states.
+@derive(Copy, Eq, Ord, Show)
+pub enum LimitLevel {
+    Calm
+    Warm
+    Limit
+    Blocked
+}
+
+/// Canonical reasons for a `Warm`, `Limit`, `Blocked`, or inline-note state.
+@derive(Copy, Eq, Show)
+pub enum LimitReason {
+    None
+    Memory
+    ScratchDisk
+    StorageQuota
+    DeepColor
+    LargePhoto
+    BasicGraphics
+    SlowEdits
+    BatchHeavy
+    FileTooBig
+    StorageFull
+    MissingOsCodec
+    LiveFolder
+    MobileMemory
+    PrinterProfile
+    HdrDisplay
+}
+
+/// Stable slot index `0..16` for bitmasks and per-reason cooldown arrays.
+pub fn LimitReason.slot(r: LimitReason) -> u32 {
+    match r {
+        .None => 0u32,
+        .Memory => 1u32,
+        .ScratchDisk => 2u32,
+        .StorageQuota => 3u32,
+        .DeepColor => 4u32,
+        .LargePhoto => 5u32,
+        .BasicGraphics => 6u32,
+        .SlowEdits => 7u32,
+        .BatchHeavy => 8u32,
+        .FileTooBig => 9u32,
+        .StorageFull => 10u32,
+        .MissingOsCodec => 11u32,
+        .LiveFolder => 12u32,
+        .MobileMemory => 13u32,
+        .PrinterProfile => 14u32,
+        .HdrDisplay => 15u32,
+    }
+}
+
+pub fn LimitReason.bit(r: LimitReason) -> u32 {
+    if r is .None { 0u32 } else { 1u32 << r.slot() }
+}
+
+/// Active browser graphics backend (no unreachable `None` variant).
+@derive(Copy, Eq, Show)
+pub enum GpuBackend {
+    WebGpu
+    WebGl2
+}
+
+/// Active scratch-paging storage tier (Tier B `createWritable` is excluded).
+@derive(Copy, Eq, Show)
+pub enum ScratchTier {
+    /// Tier A: OPFS `FileSystemSyncAccessHandle`.
+    OpfsSync
+    /// Tier C: per-session IndexedDB.
+    Idb
+    /// Tier D: compressed in-RAM tiles only (no disk paging).
+    RamOnly
+    /// Native desktop/CLI filesystem scratch.
+    NativeDisk
+}
+
+pub fn ScratchTier.can_page(t: ScratchTier) -> bool {
+    !(t is .RamOnly)
+}
+
+/// Detected client OS and architecture for budget & desktop-download routing.
+@derive(Copy, Eq, Show)
+pub enum HostOs {
+    MacArm
+    MacIntel
+    Windows
+    Linux
+    Ios
+    IpadOs
+    Android
+    ChromeOs
+    Unknown
+}
+
+/// Maps host probe strings (`os`, `arch`) to `HostOs`.
+/// On macOS, an empty/hidden `arch` maps to `MacArm` (only Chromium exposes x86).
+pub fn HostOs.from_probe(os: str, arch: str) -> HostOs {
+    let o = std.text.ascii_lower_str(os.trim())
+    let a = std.text.ascii_lower_str(arch.trim())
+    if o == "macos" || o == "mac" || o == "darwin" {
+        if a == "x86" || a == "x86_64" || a == "x64" || a == "amd64" { return .MacIntel }
+        return .MacArm
+    }
+    if o == "windows" || o == "win" { return .Windows }
+    if o == "linux" { return .Linux }
+    if o == "ios" || o == "iphone" { return .Ios }
+    if o == "ipados" || o == "ipad" { return .IpadOs }
+    if o == "android" { return .Android }
+    if o == "chromeos" || o == "cros" { return .ChromeOs }
+    .Unknown
+}
+
+pub fn HostOs.is_ios(os: HostOs) -> bool {
+    os is .Ios | .IpadOs
+}
+
+pub fn HostOs.is_mobile(os: HostOs) -> bool {
+    os is .Ios | .IpadOs | .Android
+}
+
+/// Returns `true` iff Bleed ships a native desktop build for `os`.
+pub fn HostOs.has_desktop_build(os: HostOs) -> bool {
+    os is .MacArm | .Windows | .Linux
+}
+
+/// Clean download route with zero query parameters or referrer tags, or `""`.
+pub fn HostOs.download_route(os: HostOs) -> str {
+    match os {
+        .MacArm => "/download/macos-arm64",
+        .Windows => "/download/windows-x86_64",
+        .Linux => "/download/linux-x86_64",
+        _ => "",
+    }
+}
+
+pub fn HostOs.display_name(os: HostOs) -> str {
+    match os {
+        .MacArm | .MacIntel => "macOS",
+        .Windows => "Windows",
+        .Linux => "Linux",
+        .Ios => "iOS",
+        .IpadOs => "iPadOS",
+        .Android => "Android",
+        .ChromeOs => "ChromeOS",
+        .Unknown => "desktop",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live-bytes ledger & unified total-tab budgets
+// ---------------------------------------------------------------------------
+
+/// App-level live-bytes ledger.
+///
+/// `memory.buffer.byteLength` never shrinks and cumulative heap counters only
+/// grow, so `Warm` and `Limit` are driven exclusively from this ledger.
+@derive(Copy, Eq, Show)
+pub struct LiveLedger {
+    pub resident_tiles: u64 = 0u64
+    pub undo_tiles: u64 = 0u64
+    pub decoded_images: u64 = 0u64
+    pub fonts: u64 = 0u64
+    pub staged_buffers: u64 = 0u64
+    pub node_count: u64 = 0u64
+    pub worker_live: u64 = 0u64
+}
+
+pub fn LiveLedger.node_bytes(l: LiveLedger) -> u64 {
+    std.u64.saturating_mul(l.node_count, NODE_LEDGER_BYTES)
+}
+
+/// Live bytes owned by the main `editor.wasm` module (excludes workers).
+pub fn LiveLedger.main_bytes(l: LiveLedger) -> u64 {
+    let s = std.u64.saturating_add(l.resident_tiles, l.undo_tiles)
+    s = std.u64.saturating_add(s, l.decoded_images)
+    s = std.u64.saturating_add(s, l.fonts)
+    s = std.u64.saturating_add(s, l.staged_buffers)
+    std.u64.saturating_add(s, l.node_bytes())
+}
+
+/// Total live bytes across the main module and all worker `MemReport`s.
+pub fn LiveLedger.total_bytes(l: LiveLedger) -> u64 {
+    std.u64.saturating_add(l.main_bytes(), l.worker_live)
+}
+
+/// Unified memory budgets for the current environment.
+@derive(Copy, Eq, Show)
+pub struct MemoryBudgets {
+    pub tab_budget: u64
+    pub module_ceiling: u64
+    pub ram_budget: u64
+    pub undo_ram: u64
+    pub gpu_vram: u64
+    /// Sum of worker pool caps enforced via `bdw_init` (`0` when `shared_64bit`).
+    pub worker_pool_sum: u64
+    /// Per-kind worker cap (`1` on iOS/iPadOS; `0` = default pool sizing).
+    pub max_workers_per_kind: u32
+    pub shared_64bit: bool
+}
+
+/// Computes native `bleed-desktop` budgets from `bd_os_mem_info` total RAM bytes.
+pub fn desktop_budgets(os_ram_bytes: u64) -> MemoryBudgets {
+    let ram = if os_ram_bytes == 0u64 { CLI_DEFAULT_BUDGET_BYTES } else { os_ram_bytes }
+    MemoryBudgets {
+        tab_budget: ram,
+        module_ceiling: ram,
+        ram_budget: lm_clamp_u64(lm_mul_div_floor(ram, 40u64, 100u64), GIB, 32u64 * GIB),
+        undo_ram: lm_clamp_u64(lm_mul_div_floor(ram, 10u64, 100u64), 256u64 * MIB, 8u64 * GIB),
+        gpu_vram: lm_clamp_u64(lm_mul_div_floor(ram, 25u64, 100u64), GIB, 16u64 * GIB),
+        worker_pool_sum: 0u64,
+        max_workers_per_kind: 0u32,
+        shared_64bit: true,
+    }
+}
+
+/// Computes headless CLI budgets (default `4 GiB` when `mem_budget_mb == 0`).
+pub fn cli_budgets(mem_budget_mb: u64 = 0u64) -> MemoryBudgets {
+    let total = if mem_budget_mb == 0u64 {
+        CLI_DEFAULT_BUDGET_BYTES
+    } else {
+        std.u64.saturating_mul(mem_budget_mb, MIB)
+    }
+    MemoryBudgets {
+        tab_budget: total,
+        module_ceiling: total,
+        ram_budget: lm_mul_div_floor(total, 50u64, 100u64),
+        undo_ram: lm_mul_div_floor(total, 10u64, 100u64),
+        gpu_vram: 0u64,
+        worker_pool_sum: 0u64,
+        max_workers_per_kind: 0u32,
+        shared_64bit: true,
+    }
+}
+
+/// Computes unified total-tab budgets from environment descriptors.
+/// `device_memory_gb` is clamped to `0..=32` (`0` = unknown, e.g. Safari/Firefox).
+pub fn compute_budgets(
+    os: HostOs,
+    mobile: bool,
+    device_memory_gb: u32,
+    is_desktop: bool,
+    os_ram_bytes: u64 = 0u64,
+) -> MemoryBudgets {
+    if is_desktop { return desktop_budgets(os_ram_bytes) }
+    let dm = if device_memory_gb > MAX_DEVICE_MEMORY_GB { MAX_DEVICE_MEMORY_GB } else { device_memory_gb }
+    if os.is_ios() {
+        return MemoryBudgets {
+            tab_budget: GIB, // 1.0 GiB
+            module_ceiling: GIB,
+            ram_budget: 192u64 * MIB,
+            undo_ram: 32u64 * MIB,
+            gpu_vram: 192u64 * MIB,
+            worker_pool_sum: 256u64 * MIB,
+            max_workers_per_kind: 1u32,
+            shared_64bit: false,
+        }
+    }
+    if os is .Android || mobile {
+        let low = dm > 0u32 && dm <= 2u32
+        let tab = if low { 768u64 * MIB } else { 1_288_490_188u64 } // 1.2 GiB
+        return MemoryBudgets {
+            tab_budget: tab,
+            module_ceiling: tab,
+            ram_budget: if low { 128u64 * MIB } else { 256u64 * MIB },
+            undo_ram: 48u64 * MIB,
+            gpu_vram: 256u64 * MIB,
+            worker_pool_sum: 384u64 * MIB,
+            max_workers_per_kind: 0u32,
+            shared_64bit: false,
+        }
+    }
+    if dm == 0u32 {
+        // Desktop web with hidden deviceMemory (Safari / Firefox): 2.5 GiB.
+        return MemoryBudgets {
+            tab_budget: 2_560u64 * MIB,
+            module_ceiling: WASM32_CEILING_BYTES,
+            ram_budget: 768u64 * MIB,
+            undo_ram: 128u64 * MIB,
+            gpu_vram: 512u64 * MIB,
+            worker_pool_sum: 1_024u64 * MIB,
+            max_workers_per_kind: 0u32,
+            shared_64bit: false,
+        }
+    }
+    if dm <= 4u32 {
+        return MemoryBudgets {
+            tab_budget: dm.to_u64() * 512u64 * MIB,
+            module_ceiling: WASM32_CEILING_BYTES,
+            ram_budget: 384u64 * MIB,
+            undo_ram: 64u64 * MIB,
+            gpu_vram: 384u64 * MIB,
+            worker_pool_sum: 512u64 * MIB,
+            max_workers_per_kind: 0u32,
+            shared_64bit: false,
+        }
+    }
+    if dm < 8u32 {
+        // Non-power-of-two intermediate values (5..=7 GiB).
+        return MemoryBudgets {
+            tab_budget: dm.to_u64() * 512u64 * MIB,
+            module_ceiling: WASM32_CEILING_BYTES,
+            ram_budget: 768u64 * MIB,
+            undo_ram: 128u64 * MIB,
+            gpu_vram: 512u64 * MIB,
+            worker_pool_sum: 1_024u64 * MIB,
+            max_workers_per_kind: 0u32,
+            shared_64bit: false,
+        }
+    }
+    // Desktop web, dm >= 8 (up to 32): 3.76 GiB/module, 6 GiB tab.
+    MemoryBudgets {
+        tab_budget: 6u64 * GIB,
+        module_ceiling: WASM32_CEILING_BYTES,
+        ram_budget: if dm >= 16u32 { 1_536u64 * MIB } else { 1_024u64 * MIB },
+        undo_ram: 192u64 * MIB,
+        gpu_vram: 768u64 * MIB,
+        worker_pool_sum: 1_536u64 * MIB,
+        max_workers_per_kind: 0u32,
+        shared_64bit: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry sample, suppression profile, and hysteresis evaluator
+// ---------------------------------------------------------------------------
+
+/// Raw telemetry snapshot emitted by the host and editor runtime.
+@derive(Copy, Eq, Show)
+pub struct LimitSample {
+    pub ledger: LiveLedger = LiveLedger {}
+    /// Sticky `editor.wasm` `memory.buffer.byteLength` (used ONLY near 94% ceiling).
+    pub wasm_committed_bytes: u64 = 0u64
+    /// Largest single worker `memory.buffer.byteLength` (used ONLY near 94% ceiling).
+    pub max_worker_committed_bytes: u64 = 0u64
+    pub memory_grow_failed: bool = false
+    pub gpu_bytes: u64 = 0u64
+    pub scratch_bytes: u64 = 0u64
+    pub scratch_tier: ScratchTier = .OpfsSync
+    pub opfs_usage_bytes: u64 = 0u64
+    /// `0` means unknown quota (relative OPFS checks stay inactive).
+    pub opfs_quota_bytes: u64 = 0u64
+    /// Authoritative `QuotaExceededError` observed from browser storage.
+    pub quota_exceeded: bool = false
+    pub doc_is_deep_color: bool = false
+    pub doc_depth_bits: u32 = 8u32
+    pub deep_color_bytes: u64 = 0u64
+    pub raw_in_develop: bool = false
+    pub raw_pixels: u64 = 0u64
+    pub active_pixels: u64 = 0u64
+    pub gpu_backend: GpuBackend = .WebGpu
+    pub is_fallback_adapter: bool = false
+    /// Count of edits taking `> 1,000 ms` within the last 2 minutes.
+    pub slow_edits_in_2m: u32 = 0u32
+    /// Timestamp (ms) of the most recent slow edit, if known.
+    pub last_slow_edit_ms: Option<u64> = .None
+    /// Estimated remaining duration (ms) of an active batch/merge/denoise job.
+    pub batch_est_ms: u64 = 0u64
+    pub os: HostOs = .MacArm
+    pub mobile: bool = false
+    pub device_memory_gb: u32 = 8u32
+    pub is_desktop: bool = false
+    pub os_ram_bytes: u64 = 0u64
+    pub os_disk_free_bytes: u64 = 0u64
+    pub has_live_folder: bool = true
+    pub has_heic_codec: bool = false
+}
+
+pub fn LimitSample.budgets(s: LimitSample) -> MemoryBudgets {
+    compute_budgets(s.os, s.mobile, s.device_memory_gb, s.is_desktop, s.os_ram_bytes)
+}
+
+/// Returns the total-tab budget in bytes for `s`.
+pub fn budget_bytes(s: LimitSample) -> u64 {
+    s.budgets().tab_budget
+}
+
+/// UI suppression flags and feature-readiness gates.
+@derive(Copy, Eq, Show)
+pub struct LimitProfile {
+    pub is_desktop: bool = false
+    pub qa_mode: bool = false
+    pub is_embed: bool = false
+    pub is_present: bool = false
+    pub is_view_only_guest: bool = false
+    pub session_age_ms: u64 = SESSION_GRACE_MS
+    /// True during drag, stroke, text edit, open menu/dialog, or playback.
+    pub active_interaction: bool = false
+    /// True when follow, spotlight, or component-edit banner holds `.bd-banner`.
+    pub other_banner_active: bool = false
+    /// True when the mobile desktop-hint is already visible.
+    pub phone_hint_visible: bool = false
+    /// `Limit` banner must remain gated off until streaming ZIP64 `.bleed` save ships.
+    pub streaming_save_ready: bool = true
+    /// HDR-to-desktop note stays suppressed until native desktop EDR ships.
+    pub desktop_edr_ready: bool = false
+    /// Whether frequency caps allow a `Limit` banner right now (from `LimitPrefs`).
+    pub banner_cap_allowed: bool = true
+    /// Whether the user clicked "Hide for this file" on the `Warm` pill.
+    pub pill_hidden_for_doc: bool = false
+}
+
+pub fn LimitProfile.default() -> LimitProfile { LimitProfile {} }
+
+/// Pure hysteresis state carried from one `assess` call to the next.
+@derive(Copy, Eq, Show)
+pub struct HysteresisState {
+    pub mem_warm_streak: u32 = 0u32
+    pub mem_warm_active: bool = false
+    pub mem_warm_below_since: Option<u64> = .None
+    pub mem_limit_streak: u32 = 0u32
+    pub mem_limit_active: bool = false
+    pub mem_limit_below_since: Option<u64> = .None
+    pub scratch_warm_active: bool = false
+    pub scratch_zero_since: Option<u64> = .None
+    pub deep_color_active: bool = false
+    pub slow_edits_active: bool = false
+    pub last_slow_edit_ms: Option<u64> = .None
+    pub safety_active: bool = false
+}
+
+/// Output of `assess`.
+@derive(Copy, Eq, Show)
+pub struct LimitVerdict {
+    /// Visible UI severity after suppression & OS gating.
+    pub level: LimitLevel = .Calm
+    /// Primary visible reason (`None` when `level is .Calm`).
+    pub reason: LimitReason = .None
+    /// Unsuppressed severity (for `limits.status` RPC and diagnostics).
+    pub raw_level: LimitLevel = .Calm
+    pub raw_reason: LimitReason = .None
+    pub reasons_mask: u32 = 0u32
+    /// Effective live-memory percentage (`max(total/tab, main/module)`).
+    pub live_pct: u32 = 0u32
+    pub opfs_pct: u32 = 0u32
+    pub live_bytes: u64 = 0u64
+    pub main_live_bytes: u64 = 0u64
+    pub budgets: MemoryBudgets = MemoryBudgets {
+        tab_budget: 0u64, module_ceiling: 0u64, ram_budget: 0u64, undo_ram: 0u64,
+        gpu_vram: 0u64, worker_pool_sum: 0u64, max_workers_per_kind: 0u32, shared_64bit: false,
+    }
+    /// True at `>= 85%` live memory: silently free caches & spill undo, keeping 32 MiB.
+    pub should_reclaim: bool = false
+    /// True when the uncapped 92% live / 94% committed OOM condition is active.
+    pub safety_active: bool = false
+    /// True when the separate `Almost out of memory. Save a copy now.` line should show.
+    pub show_safety: bool = false
+    /// True when the quiet 24 px `Warm` pill should show.
+    pub show_pill: bool = false
+    /// True when the 32 px `Limit` banner should show (respects frequency caps).
+    pub show_banner: bool = false
+    /// True when a `Download` button may be offered for `s.os`.
+    pub show_download: bool = false
+    pub state: HysteresisState = HysteresisState {}
+}
+
+pub fn LimitVerdict.initial() -> LimitVerdict { LimitVerdict {} }
+
+/// Returns `true` when a new allocation of `bytes` must be refused (`> 64 MiB`
+/// while the OOM safety condition is active).
+pub fn should_refuse_alloc(v: LimitVerdict, bytes: u64) -> bool {
+    v.safety_active && bytes > SAFETY_MAX_ALLOC_BYTES
+}
+
+@inline
+priv fn lm_live_ge(main_b: u64, total_b: u64, b: MemoryBudgets, pct: u64) -> bool {
+    lm_ratio_ge(total_b, b.tab_budget, pct) || lm_ratio_ge(main_b, b.module_ceiling, pct)
+}
+
+@inline
+priv fn lm_live_lt(main_b: u64, total_b: u64, b: MemoryBudgets, pct: u64) -> bool {
+    !lm_live_ge(main_b, total_b, b, pct)
+}
+
+@inline
+priv fn lm_hard_suppressed(s: LimitSample, p: LimitProfile) -> bool {
+    s.is_desktop || p.is_desktop || p.qa_mode || p.is_embed || p.is_present || p.is_view_only_guest
+}
+
+/// Evaluates the current browser-limit state from `s`, `p`, and `prev` at `now_ms`.
+pub fn assess(s: LimitSample, p: LimitProfile, prev: LimitVerdict, now_ms: u64) -> LimitVerdict {
+    let is_desk = s.is_desktop || p.is_desktop
+    let budgets = compute_budgets(s.os, s.mobile, s.device_memory_gb, is_desk, s.os_ram_bytes)
+    let main_b = s.ledger.main_bytes()
+    let total_b = s.ledger.total_bytes()
+    let pct_tab = lm_pct_floor(total_b, budgets.tab_budget)
+    let pct_mod = lm_pct_floor(main_b, budgets.module_ceiling)
+    let live_pct = if pct_mod > pct_tab { pct_mod } else { pct_tab }
+    let opfs_pct = if s.opfs_quota_bytes > 0u64 {
+        lm_pct_floor(s.opfs_usage_bytes, s.opfs_quota_bytes)
+    } else {
+        0u32
+    }
+
+    let st = prev.state
+
+    // 1. Memory Warm: live >= 55% for 3 samples; leave < 48% for 30 s.
+    if lm_live_ge(main_b, total_b, budgets, MEM_WARM_ENTER_PCT) {
+        if st.mem_warm_streak < 1_000_000u32 { st.mem_warm_streak += 1u32 }
+        if st.mem_warm_streak >= MEM_WARM_SAMPLES { st.mem_warm_active = true }
+    } else {
+        st.mem_warm_streak = 0u32
+    }
+    if st.mem_warm_active {
+        if lm_live_lt(main_b, total_b, budgets, MEM_WARM_LEAVE_PCT) {
+            match st.mem_warm_below_since {
+                .None => st.mem_warm_below_since = .Some(now_ms),
+                .Some(since) => {
+                    if std.u64.saturating_sub(now_ms, since) >= HYSTERESIS_LEAVE_MS {
+                        st.mem_warm_active = false
+                        st.mem_warm_below_since = .None
+                    }
+                }
+            }
+        } else {
+            st.mem_warm_below_since = .None
+        }
+    } else {
+        st.mem_warm_below_since = .None
+    }
+
+    // 2. Memory Limit: live >= 70% for 2 samples; leave < 60% for 30 s.
+    if lm_live_ge(main_b, total_b, budgets, MEM_LIMIT_ENTER_PCT) {
+        if st.mem_limit_streak < 1_000_000u32 { st.mem_limit_streak += 1u32 }
+        if st.mem_limit_streak >= MEM_LIMIT_SAMPLES { st.mem_limit_active = true }
+    } else {
+        st.mem_limit_streak = 0u32
+    }
+    if st.mem_limit_active {
+        if lm_live_lt(main_b, total_b, budgets, MEM_LIMIT_LEAVE_PCT) {
+            match st.mem_limit_below_since {
+                .None => st.mem_limit_below_since = .Some(now_ms),
+                .Some(since) => {
+                    if std.u64.saturating_sub(now_ms, since) >= HYSTERESIS_LEAVE_MS {
+                        st.mem_limit_active = false
+                        st.mem_limit_below_since = .None
+                    }
+                }
+            }
+        } else {
+            st.mem_limit_below_since = .None
+        }
+    } else {
+        st.mem_limit_below_since = .None
+    }
+
+    // 3. Scratch Warm: scratch > 256 MiB; leave 0 for 30 s.
+    if s.scratch_bytes > SCRATCH_WARM_BYTES {
+        st.scratch_warm_active = true
+        st.scratch_zero_since = .None
+    } else if st.scratch_warm_active {
+        if s.scratch_bytes == 0u64 {
+            match st.scratch_zero_since {
+                .None => st.scratch_zero_since = .Some(now_ms),
+                .Some(since) => {
+                    if std.u64.saturating_sub(now_ms, since) >= HYSTERESIS_LEAVE_MS {
+                        st.scratch_warm_active = false
+                        st.scratch_zero_since = .None
+                    }
+                }
+            }
+        } else {
+            st.scratch_zero_since = .None
+        }
+    }
+
+    // 4. Relative OPFS quota ONLY (no fixed `free < 1 GiB` rule).
+    let opfs_warm = s.opfs_quota_bytes > 0u64
+        && lm_ratio_ge(s.opfs_usage_bytes, s.opfs_quota_bytes, OPFS_WARM_PCT)
+    let opfs_limit = s.opfs_quota_bytes > 0u64
+        && lm_ratio_ge(s.opfs_usage_bytes, s.opfs_quota_bytes, OPFS_LIMIT_PCT)
+
+    // 5. DeepColor (16/32-bit > 1.5 GiB; leave < 1.2 GiB).
+    if s.doc_is_deep_color && s.deep_color_bytes > DEEP_COLOR_ENTER_BYTES {
+        st.deep_color_active = true
+    } else if !s.doc_is_deep_color || s.deep_color_bytes < DEEP_COLOR_LEAVE_BYTES {
+        st.deep_color_active = false
+    }
+
+    // 6. LargePhoto, BasicGraphics, BatchHeavy.
+    let large_photo = s.raw_in_develop && s.raw_pixels >= LARGE_RAW_PIXELS
+    let basic_gpu = s.is_fallback_adapter
+        || ((s.gpu_backend is .WebGl2) && s.active_pixels >= BASIC_GPU_PIXELS)
+    let batch_heavy = s.batch_est_ms > BATCH_HEAVY_MS
+
+    // 7. SlowEdits: 3 edits > 1,000 ms in 2 min; leave after none for 5 min.
+    if s.last_slow_edit_ms is .Some(t) {
+        match st.last_slow_edit_ms {
+            .None => st.last_slow_edit_ms = .Some(t),
+            .Some(old) => if t > old { st.last_slow_edit_ms = .Some(t) },
+        }
+    }
+    if s.slow_edits_in_2m >= SLOW_EDIT_COUNT {
+        st.slow_edits_active = true
+        if st.last_slow_edit_ms is .None { st.last_slow_edit_ms = .Some(now_ms) }
+    } else if st.slow_edits_active && s.slow_edits_in_2m == 0u32 {
+        match st.last_slow_edit_ms {
+            .None => st.slow_edits_active = false,
+            .Some(last) => {
+                if std.u64.saturating_sub(now_ms, last) >= SLOW_EDIT_CLEAR_MS {
+                    st.slow_edits_active = false
+                }
+            }
+        }
+    }
+
+    // 8. Silent 85% reclaim & uncapped 92% safety line (or 94% wasm32 committed ceiling).
+    let should_reclaim = lm_live_ge(main_b, total_b, budgets, MEM_RECLAIM_PCT)
+    let committed_high = !is_desk
+        && (s.wasm_committed_bytes >= WASM32_CEILING_BYTES
+            || s.max_worker_committed_bytes >= WASM32_CEILING_BYTES)
+    let safety_enter = !is_desk
+        && (lm_live_ge(main_b, total_b, budgets, MEM_SAFETY_PCT)
+            || committed_high
+            || s.memory_grow_failed)
+    if safety_enter {
+        st.safety_active = true
+    } else if st.safety_active {
+        if is_desk || (lm_live_lt(main_b, total_b, budgets, MEM_RECLAIM_PCT)
+            && !committed_high && !s.memory_grow_failed)
+        {
+            st.safety_active = false
+        }
+    }
+
+    // 9. Combine active reasons in priority order.
+    let mask: u32 = 0u32
+    if st.mem_warm_active || st.mem_limit_active { mask |= LimitReason.Memory.bit() }
+    if st.scratch_warm_active { mask |= LimitReason.ScratchDisk.bit() }
+    if opfs_warm || opfs_limit { mask |= LimitReason.StorageQuota.bit() }
+    if st.deep_color_active { mask |= LimitReason.DeepColor.bit() }
+    if large_photo { mask |= LimitReason.LargePhoto.bit() }
+    if basic_gpu { mask |= LimitReason.BasicGraphics.bit() }
+    if st.slow_edits_active { mask |= LimitReason.SlowEdits.bit() }
+    if batch_heavy { mask |= LimitReason.BatchHeavy.bit() }
+    if s.quota_exceeded { mask |= LimitReason.StorageFull.bit() }
+
+    let raw_level: LimitLevel = .Calm
+    let raw_reason: LimitReason = .None
+    if s.quota_exceeded {
+        raw_level = .Blocked; raw_reason = .StorageFull
+    } else if st.mem_limit_active {
+        raw_level = .Limit; raw_reason = .Memory
+    } else if opfs_limit {
+        raw_level = .Limit; raw_reason = .StorageQuota
+    } else if st.deep_color_active {
+        raw_level = .Limit; raw_reason = .DeepColor
+    } else if large_photo {
+        raw_level = .Limit; raw_reason = .LargePhoto
+    } else if basic_gpu {
+        raw_level = .Limit; raw_reason = .BasicGraphics
+    } else if st.slow_edits_active {
+        raw_level = .Limit; raw_reason = .SlowEdits
+    } else if batch_heavy {
+        raw_level = .Limit; raw_reason = .BatchHeavy
+    } else if st.mem_warm_active {
+        raw_level = .Warm; raw_reason = .Memory
+    } else if st.scratch_warm_active {
+        raw_level = .Warm; raw_reason = .ScratchDisk
+    } else if opfs_warm {
+        raw_level = .Warm; raw_reason = .StorageQuota
+    }
+
+    // 10. Suppression & OS gating.
+    let hard_off = lm_hard_suppressed(s, p)
+    let os_supported = s.os.has_desktop_build()
+    let quiet_off = hard_off
+        || !os_supported
+        || p.session_age_ms < SESSION_GRACE_MS
+        || p.active_interaction
+        || p.phone_hint_visible
+
+    // Safety line ignores frequency caps, session grace, and unsupported OS,
+    // and never carries a download button; suppressed only on desktop / qa_mode.
+    let show_safety = st.safety_active && !is_desk && !p.qa_mode
+
+    let level: LimitLevel = .Calm
+    let reason: LimitReason = .None
+    let show_pill = false
+    let show_banner = false
+    let show_download = false
+
+    match raw_level {
+        .Blocked => {
+            if !hard_off {
+                level = .Blocked
+                reason = raw_reason
+                show_download = os_supported
+            }
+        }
+        .Limit => {
+            if !quiet_off {
+                level = .Limit
+                reason = raw_reason
+                let can_banner = p.streaming_save_ready
+                    && p.banner_cap_allowed
+                    && !p.other_banner_active
+                    && !show_safety
+                if can_banner {
+                    show_banner = true
+                    show_download = os_supported
+                } else if !p.pill_hidden_for_doc
+                    && (st.mem_warm_active || st.mem_limit_active || st.scratch_warm_active || opfs_warm)
+                {
+                    // Pill remains available when banners are capped or turned off.
+                    show_pill = true
+                }
+            }
+        }
+        .Warm => {
+            if !quiet_off {
+                level = .Warm
+                reason = raw_reason
+                show_pill = !p.pill_hidden_for_doc
+            }
+        }
+        .Calm => {}
+    }
+
+    LimitVerdict {
+        level,
+        reason,
+        raw_level,
+        raw_reason,
+        reasons_mask: mask,
+        live_pct,
+        opfs_pct,
+        live_bytes: total_b,
+        main_live_bytes: main_b,
+        budgets,
+        should_reclaim,
+        safety_active: st.safety_active,
+        show_safety,
+        show_pill,
+        show_banner,
+        show_download,
+        state: st,
+    }
+}
+
+/// Returns `true` when a non-dismissible inline note (state 4) may be shown.
+/// Exempt from the 60 s session grace; suppressed on desktop, `qa_mode`,
+/// embed/present/view-only, unsupported OS, and HDR before `desktop_edr_ready`.
+pub fn should_show_note(reason: LimitReason, s: LimitSample, p: LimitProfile) -> bool {
+    if lm_hard_suppressed(s, p) || !s.os.has_desktop_build() { return false }
+    if reason is .HdrDisplay && !p.desktop_edr_ready { return false }
+    true
+}
+
+/// Compact rolling tracker for edits taking `> 1,000 ms` in a 2-minute window.
+pub struct SlowEditTracker {
+    priv stamps: Vec<u64>
+    pub last_ms: Option<u64>
+}
+
+pub fn SlowEditTracker.new() -> SlowEditTracker {
+    SlowEditTracker { stamps: [], last_ms: .None }
+}
+
+/// Records an edit duration at `now_ms`. Returns `true` if it counted as slow.
+pub fn SlowEditTracker.record(mut t: SlowEditTracker, now_ms: u64, duration_ms: u64) -> bool {
+    if duration_ms <= SLOW_EDIT_THRESHOLD_MS { return false }
+    t.prune(now_ms)
+    if t.stamps.len() < 64u64 { t.stamps.push(now_ms) }
+    t.last_ms = .Some(now_ms)
+    true
+}
+
+pub fn SlowEditTracker.prune(mut t: SlowEditTracker, now_ms: u64) {
+    let kept: Vec<u64> = []
+    for i in 0u64..t.stamps.len() {
+        let ts = t.stamps[i]
+        if std.u64.saturating_sub(now_ms, ts) <= SLOW_EDIT_WINDOW_MS {
+            kept.push(ts)
+        }
+    }
+    t.stamps = move kept
+}
+
+pub fn SlowEditTracker.count_in_window(t: SlowEditTracker, now_ms: u64) -> u32 {
+    let c: u32 = 0u32
+    for i in 0u64..t.stamps.len() {
+        if std.u64.saturating_sub(now_ms, t.stamps[i]) <= SLOW_EDIT_WINDOW_MS {
+            c += 1u32
+        }
+    }
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Pre-open estimate, guard, and native desktop capability check
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum IntakeKind {
+    FlatRaster
+    Layered
+    Raw
+    Heic
+    LiveFolder
+    Bleed
+    Vector
+    Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColorDepth {
+    U8
+    U16
+    F16
+    F32
+}
+
+pub fn ColorDepth.bytes_per_channel(d: ColorDepth) -> u64 {
+    match d {
+        .U8 => 1u64,
+        .U16 | .F16 => 2u64,
+        .F32 => 4u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewKind {
+    None
+    Embedded
+    Composite
+    Reduced
+}
+
+/// Header-only facts sniffed before reading full file bytes (`<= 1 MiB` slice).
+@derive(Copy, Eq, Show)
+pub struct HeadFacts {
+    pub kind: IntakeKind
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub channels: u32 = 4u32
+    pub depth: ColorDepth = .U8
+    pub layers: u32 = 1u32
+    /// Sum of layer rectangle pixel counts for `Layered` (`0` = `w * h * layers`).
+    pub layer_pixels_sum: u64 = 0u64
+    pub file_bytes: u64 = 0u64
+    pub preview: PreviewKind = .None
+    /// Optional explicit RAW preview-cache size in bytes (`0` = auto up to 16 MiB).
+    pub preview_cache_bytes: u64 = 0u64
+    /// True when the decoder streams/pages tiles to scratch instead of pinning all in RAM.
+    pub can_page: bool = false
+}
+
+/// Estimated memory and scratch footprint for opening a file.
+@derive(Copy, Eq, Show)
+pub struct OpenEstimate {
+    pub kind: IntakeKind
+    pub w: u32
+    pub h: u32
+    pub depth: ColorDepth
+    pub layers: u32
+    pub total_pixels: u64
+    pub file_bytes: u64
+    pub resident: u64
+    pub scratch: u64
+    pub preview: PreviewKind
+    pub can_page: bool
+    pub needs_os_codec: bool
+}
+
+/// Estimates resident RAM and scratch bytes before reading a file's body.
+///
+/// RAW files use the tiled working set (`~260 MiB` + preview cache), NOT `W*H*10`.
+/// On `ScratchTier.RamOnly`, no bytes are moved to `scratch`.
+pub fn estimate_open(head: HeadFacts, s: LimitSample) -> OpenEstimate {
+    let budgets = s.budgets()
+    let img_px = std.u64.saturating_mul(head.w.to_u64(), head.h.to_u64())
+    let ch = if head.channels == 0u32 { 4u64 } else { head.channels.to_u64() }
+    let bpc = head.depth.bytes_per_channel()
+    let bpp = std.u64.saturating_mul(ch, bpc)
+    let paging = head.can_page && s.scratch_tier.can_page()
+    let page_cap = lm_min_u64(GIB, budgets.ram_budget)
+
+    let total_pixels = img_px
+    let resident: u64 = 0u64
+    let scratch: u64 = 0u64
+    let needs_os_codec = head.kind is .Heic
+
+    match head.kind {
+        .FlatRaster | .Heic => {
+            let raw_b = std.u64.saturating_mul(img_px, bpp)
+            let with_mips = lm_mul_div_ceil(raw_b, 134u64, 100u64)
+            if paging && with_mips > page_cap {
+                resident = page_cap
+                scratch = with_mips - page_cap
+            } else {
+                resident = with_mips
+            }
+        }
+        .Layered => {
+            let lcnt = if head.layers == 0u32 { 1u64 } else { head.layers.to_u64() }
+            let layer_px = if head.layer_pixels_sum > 0u64 {
+                head.layer_pixels_sum
+            } else {
+                std.u64.saturating_mul(img_px, lcnt)
+            }
+            total_pixels = std.u64.saturating_add(layer_px, img_px) // layers + composite
+            let raw_b = std.u64.saturating_mul(total_pixels, bpp)
+            let with_mips = lm_mul_div_ceil(raw_b, 134u64, 100u64)
+            if paging && with_mips > page_cap {
+                resident = page_cap
+                scratch = with_mips - page_cap
+            } else {
+                resident = with_mips
+            }
+        }
+        .Raw => {
+            let prev_cache = if head.preview_cache_bytes > 0u64 {
+                head.preview_cache_bytes
+            } else {
+                lm_min_u64(img_px, RAW_PREVIEW_MAX_PIXELS) * 4u64
+            }
+            resident = std.u64.saturating_add(RAW_TILED_WORKING_SET_BYTES, prev_cache)
+            scratch = 0u64
+        }
+        .LiveFolder => {
+            resident = 0u64
+            scratch = 0u64
+        }
+        .Bleed | .Vector => {
+            let est = if head.layer_pixels_sum > 0u64 {
+                total_pixels = head.layer_pixels_sum
+                lm_mul_div_ceil(std.u64.saturating_mul(head.layer_pixels_sum, bpp), 134u64, 100u64)
+            } else {
+                std.u64.saturating_mul(head.file_bytes, 2u64)
+            }
+            if paging && est > page_cap {
+                resident = page_cap
+                scratch = est - page_cap
+            } else {
+                resident = est
+            }
+        }
+        .Unknown => {
+            resident = std.u64.saturating_mul(head.file_bytes, 6u64)
+            scratch = 0u64
+        }
+    }
+
+    OpenEstimate {
+        kind: head.kind,
+        w: head.w,
+        h: head.h,
+        depth: head.depth,
+        layers: head.layers,
+        total_pixels,
+        file_bytes: head.file_bytes,
+        resident,
+        scratch,
+        preview: head.preview,
+        can_page: paging,
+        needs_os_codec,
+    }
+}
+
+/// Computes available OPFS scratch bytes after reserving `min(512 MiB, 0.1 * quota)`.
+pub fn available_scratch_bytes(usage: u64, quota: u64) -> u64 {
+    if quota == 0u64 { return 0u64 }
+    let headroom = lm_min_u64(SCRATCH_HEADROOM_CAP_BYTES, quota / 10u64)
+    let free = std.u64.saturating_sub(quota, usage)
+    std.u64.saturating_sub(free, headroom)
+}
+
+/// Checks whether opening `e` must be blocked before reading bytes.
+/// Returns `.None` when opening may proceed (or on native desktop).
+pub fn guard(e: OpenEstimate, s: LimitSample) -> Option<LimitReason> {
+    if s.is_desktop { return .None }
+    if e.kind is .LiveFolder && !s.has_live_folder {
+        return .Some(.LiveFolder)
+    }
+    if (e.kind is .Heic || e.needs_os_codec) && !s.has_heic_codec {
+        return .Some(.MissingOsCodec)
+    }
+    if s.quota_exceeded {
+        return .Some(.StorageFull)
+    }
+    let is_ram_only = s.scratch_tier is .RamOnly
+    if e.scratch > 0u64 && !is_ram_only && s.opfs_quota_bytes > 0u64 {
+        let avail = available_scratch_bytes(s.opfs_usage_bytes, s.opfs_quota_bytes)
+        if e.scratch > avail { return .Some(.StorageFull) }
+    }
+    let paging = e.can_page && !is_ram_only
+    let eff_resident = if is_ram_only {
+        std.u64.saturating_add(e.resident, e.scratch)
+    } else {
+        e.resident
+    }
+    if !paging {
+        let budgets = s.budgets()
+        let total_after = std.u64.saturating_add(s.ledger.total_bytes(), eff_resident)
+        let main_after = std.u64.saturating_add(s.ledger.main_bytes(), eff_resident)
+        if lm_ratio_gt(total_after, budgets.tab_budget, MEM_GUARD_PCT)
+            || lm_ratio_gt(main_after, budgets.module_ceiling, MEM_GUARD_PCT)
+        {
+            return if s.os.is_mobile() || s.mobile {
+                .Some(.MobileMemory)
+            } else {
+                .Some(.FileTooBig)
+            }
+        }
+    }
+    .None
+}
+
+/// Native desktop codec/dimension capability table.
+@derive(Copy, Eq, Show)
+pub struct DesktopCaps {
+    pub max_image_pixels: u64 = DESKTOP_MAX_IMAGE_PIXELS
+    pub max_layered_pixels: u64 = DESKTOP_MAX_LAYERED_PIXELS
+    pub max_raw_pixels: u64 = DESKTOP_MAX_RAW_PIXELS
+    pub max_raster_dim: u32 = DESKTOP_MAX_RASTER_DIM
+    pub max_raw_dim: u32 = DESKTOP_MAX_RAW_DIM
+    pub max_file_bytes: u64 = DESKTOP_MAX_FILE_BYTES
+}
+
+pub fn DesktopCaps.current() -> DesktopCaps { DesktopCaps {} }
+
+/// Returns `true` if the native desktop build can open `e` under `caps`.
+pub fn desktop_can_open_with(e: OpenEstimate, caps: DesktopCaps) -> bool {
+    if e.file_bytes > caps.max_file_bytes { return false }
+    if e.needs_os_codec { return false }
+    let img_px = std.u64.saturating_mul(e.w.to_u64(), e.h.to_u64())
+    match e.kind {
+        .LiveFolder => true,
+        .Heic => false,
+        .Raw => e.w <= caps.max_raw_dim && e.h <= caps.max_raw_dim && img_px <= caps.max_raw_pixels,
+        .FlatRaster => {
+            e.w <= caps.max_raster_dim && e.h <= caps.max_raster_dim && img_px <= caps.max_image_pixels
+        }
+        .Layered => {
+            let total = if e.total_pixels > 0u64 {
+                e.total_pixels
+            } else {
+                std.u64.saturating_mul(img_px, if e.layers == 0u32 { 1u64 } else { e.layers.to_u64() })
+            }
+            e.w <= caps.max_raster_dim
+                && e.h <= caps.max_raster_dim
+                && img_px <= caps.max_image_pixels
+                && total <= caps.max_layered_pixels
+        }
+        .Bleed | .Vector | .Unknown => {
+            (e.w == 0u32 || e.w <= caps.max_raster_dim)
+                && (e.h == 0u32 || e.h <= caps.max_raster_dim)
+                && (e.total_pixels == 0u64 || e.total_pixels <= caps.max_layered_pixels)
+        }
+    }
+}
+
+/// Returns `true` if the native desktop build can open `e` (hides Download otherwise).
+pub fn desktop_can_open(e: OpenEstimate) -> bool {
+    desktop_can_open_with(e, DesktopCaps.current())
+}
+
+/// OS-aware `desktop_can_open` (also checks platform build availability;
+/// the desktop app cannot decode HEIC or other OS-codec formats on any OS).
+pub fn desktop_can_open_on(e: OpenEstimate, os: HostOs) -> bool {
+    if !os.has_desktop_build() { return false }
+    if e.kind is .Heic || e.needs_os_codec { return false }
+    desktop_can_open(e)
+}
+
+/// Complete guard-dialog decision combining `guard`, `desktop_can_open_on`,
+/// suppression flags, and `LiveFolder` once-per-reason gating.
+pub struct GuardDecision {
+    pub blocked: bool
+    pub reason: LimitReason
+    pub show_dialog: bool
+    pub show_download: bool
+    pub show_preview: bool
+    pub desktop_supported: bool
+    pub download_route: str
+    pub title: str
+    pub body: str
+}
+
+pub fn guard_decision(
+    e: OpenEstimate,
+    s: LimitSample,
+    p: LimitProfile,
+    prefs: LimitPrefs,
+) -> GuardDecision {
+    let .Some(reason) = guard(e, s) else {
+        return GuardDecision {
+            blocked: false, reason: .None, show_dialog: false, show_download: false,
+            show_preview: false, desktop_supported: desktop_can_open_on(e, s.os),
+            download_route: "", title: "", body: "",
+        }
+    }
+    let hard_off = lm_hard_suppressed(s, p)
+    let once_seen = (reason is .LiveFolder) && prefs.was_blocked_shown(reason)
+    let desk_ok = desktop_can_open_on(e, s.os)
+    let show_dl = desk_ok && s.os.has_desktop_build()
+    let route = if show_dl { s.os.download_route() } else { "" }
+    let (title, body) = guard_copy(reason, s.os, desk_ok)
+    GuardDecision {
+        blocked: true,
+        reason,
+        show_dialog: !hard_off && !once_seen,
+        show_download: show_dl,
+        show_preview: !(e.preview is .None),
+        desktop_supported: desk_ok,
+        download_route: route,
+        title,
+        body,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frequency caps & `limits.json` persistence (200 newest documents)
+// ---------------------------------------------------------------------------
+
+/// Per-document cooldown record stored in `LimitPrefs`.
+@derive(Eq, Show)
+pub struct DocLimitRecord {
+    pub doc_id: str
+    pub mask: u32 = 0u32
+    /// Cooldown until any different reason may show on this doc (24 h).
+    pub any_until_ms: u64 = 0u64
+    /// Cooldown after `Download` or `Save .bleed` (30 d).
+    pub action_until_ms: u64 = 0u64
+    /// Per-reason cooldown expiry (14 d), indexed by `LimitReason.slot()`.
+    pub reason_until_ms: [u64; 16] = [0u64; 16]
+    pub pill_hidden: bool = false
+    pub updated_ms: u64 = 0u64
+}
+
+/// Persisted browser-local frequency-cap preferences (`PREFS_PATH`).
+@derive(Eq, Show)
+pub struct LimitPrefs {
+    pub version: u32 = PREFS_VERSION
+    pub handoff_ok: bool = false
+    /// Permanent banner opt-out (set after 3 total dismissals or via Preferences).
+    /// `Warm` pill, 92% safety line, and `Blocked` guards remain active.
+    pub off: bool = false
+    pub dismiss_count: u32 = 0u32
+    /// Bitmask of `Blocked` reasons already shown once (used for `LiveFolder`).
+    pub blocked_seen_mask: u32 = 0u32
+    /// Timestamps (ms) of recently shown `Limit` banners (for the 2/7 d cap).
+    pub shown_ms: Vec<u64> = []
+    /// Up to `PREFS_MAX_DOCS` (200) newest document records.
+    pub docs: Vec<DocLimitRecord> = []
+}
+
+pub fn LimitPrefs.new() -> LimitPrefs { LimitPrefs {} }
+
+priv fn lm_find_doc(prefs: LimitPrefs, doc_id: str) -> Option<u64> {
+    for i in 0u64..prefs.docs.len() {
+        if prefs.docs[i].doc_id == doc_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn lm_ensure_doc(mut prefs: LimitPrefs, doc_id: str, now_ms: u64) -> u64 {
+    if lm_find_doc(prefs, doc_id) is .Some(i) {
+        prefs.docs[i].updated_ms = now_ms
+        return i
+    }
+    if prefs.docs.len() >= PREFS_MAX_DOCS {
+        // Evict the oldest record by `updated_ms`.
+        let oldest: u64 = 0u64
+        for i in 1u64..prefs.docs.len() {
+            if prefs.docs[i].updated_ms < prefs.docs[oldest].updated_ms {
+                oldest = i
+            }
+        }
+        prefs.docs[oldest] = DocLimitRecord { doc_id: doc_id.clone(), updated_ms: now_ms }
+        return oldest
+    }
+    let idx = prefs.docs.len()
+    prefs.docs.push(DocLimitRecord { doc_id: doc_id.clone(), updated_ms: now_ms })
+    idx
+}
+
+priv fn lm_prune_shown(mut prefs: LimitPrefs, now_ms: u64) {
+    let kept: Vec<u64> = []
+    for i in 0u64..prefs.shown_ms.len() {
+        let ts = prefs.shown_ms[i]
+        if std.u64.saturating_sub(now_ms, ts) < WEEK_WINDOW_MS {
+            kept.push(ts)
+        }
+    }
+    prefs.shown_ms = move kept
+}
+
+/// Returns `true` if a `Limit` banner for `(doc_id, reason)` passes all caps:
+/// not `off`, `< 1` per session, `< 2` per 7 d, `>= 30 d` since Download/Save,
+/// `>= 14 d` since same doc/reason, and `>= 24 h` since same doc/other reason.
+pub fn LimitPrefs.can_show_banner(
+    prefs: LimitPrefs,
+    doc_id: str,
+    reason: LimitReason,
+    session_banners_shown: u32,
+    now_ms: u64,
+) -> bool {
+    if prefs.off || (reason is .None) { return false }
+    if session_banners_shown >= MAX_BANNERS_PER_SESSION { return false }
+    let week_cnt: u32 = 0u32
+    for i in 0u64..prefs.shown_ms.len() {
+        let ts = prefs.shown_ms[i]
+        if ts <= now_ms && now_ms - ts < WEEK_WINDOW_MS {
+            week_cnt += 1u32
+            if week_cnt >= MAX_BANNERS_PER_WEEK { return false }
+        }
+    }
+    if !doc_id.is_empty() {
+        if lm_find_doc(prefs, doc_id) is .Some(i) {
+            let rec = prefs.docs[i]
+            if now_ms < rec.action_until_ms { return false }
+            let slot = reason.slot().to_u64()
+            if slot < REASON_SLOTS && now_ms < rec.reason_until_ms[slot] { return false }
+            if now_ms < rec.any_until_ms { return false }
+        }
+    }
+    true
+}
+
+/// Records that a `Limit` banner was displayed (never called for the `Warm` pill).
+pub fn LimitPrefs.record_banner_shown(
+    mut prefs: LimitPrefs,
+    doc_id: str,
+    reason: LimitReason,
+    now_ms: u64,
+) {
+    lm_prune_shown(mut prefs, now_ms)
+    prefs.shown_ms.push(now_ms)
+    if !doc_id.is_empty() {
+        let i = lm_ensure_doc(mut prefs, doc_id, now_ms)
+        let slot = reason.slot().to_u64()
+        prefs.docs[i].mask |= reason.bit()
+        let r_until = std.u64.saturating_add(now_ms, SAME_REASON_COOLDOWN_MS)
+        let a_until = std.u64.saturating_add(now_ms, DIFF_REASON_COOLDOWN_MS)
+        if slot < REASON_SLOTS && r_until > prefs.docs[i].reason_until_ms[slot] {
+            prefs.docs[i].reason_until_ms[slot] = r_until
+        }
+        if a_until > prefs.docs[i].any_until_ms {
+            prefs.docs[i].any_until_ms = a_until
+        }
+    }
+}
+
+/// Records a user dismissal (`×`) of a `Limit` banner.
+/// After `MAX_DISMISSALS_BEFORE_OFF` (3) total dismissals, sets `off = true`.
+pub fn LimitPrefs.record_dismiss(
+    mut prefs: LimitPrefs,
+    doc_id: str,
+    reason: LimitReason,
+    now_ms: u64,
+) {
+    if prefs.dismiss_count < 0xffff_ffffu32 { prefs.dismiss_count += 1u32 }
+    if prefs.dismiss_count >= MAX_DISMISSALS_BEFORE_OFF { prefs.off = true }
+    if !doc_id.is_empty() {
+        let i = lm_ensure_doc(mut prefs, doc_id, now_ms)
+        let slot = reason.slot().to_u64()
+        prefs.docs[i].mask |= reason.bit()
+        let r_until = std.u64.saturating_add(now_ms, SAME_REASON_COOLDOWN_MS)
+        let a_until = std.u64.saturating_add(now_ms, DIFF_REASON_COOLDOWN_MS)
+        if slot < REASON_SLOTS && r_until > prefs.docs[i].reason_until_ms[slot] {
+            prefs.docs[i].reason_until_ms[slot] = r_until
+        }
+        if a_until > prefs.docs[i].any_until_ms {
+            prefs.docs[i].any_until_ms = a_until
+        }
+    }
+}
+
+/// Records clicking `Download free app` or `Save .bleed` (30 d cooldown for `doc_id`).
+pub fn LimitPrefs.record_action(mut prefs: LimitPrefs, doc_id: str, now_ms: u64) {
+    if doc_id.is_empty() { return }
+    let i = lm_ensure_doc(mut prefs, doc_id, now_ms)
+    let until = std.u64.saturating_add(now_ms, ACTION_COOLDOWN_MS)
+    if until > prefs.docs[i].action_until_ms {
+        prefs.docs[i].action_until_ms = until
+    }
+}
+
+pub fn LimitPrefs.record_handoff_ok(mut prefs: LimitPrefs) { prefs.handoff_ok = true }
+pub fn LimitPrefs.set_off(mut prefs: LimitPrefs, off: bool) { prefs.off = off }
+
+pub fn LimitPrefs.hide_pill_for_doc(mut prefs: LimitPrefs, doc_id: str, now_ms: u64) {
+    if doc_id.is_empty() { return }
+    let i = lm_ensure_doc(mut prefs, doc_id, now_ms)
+    prefs.docs[i].pill_hidden = true
+}
+
+pub fn LimitPrefs.is_pill_hidden(prefs: LimitPrefs, doc_id: str) -> bool {
+    if doc_id.is_empty() { return false }
+    match lm_find_doc(prefs, doc_id) {
+        .Some(i) => prefs.docs[i].pill_hidden,
+        .None => false,
+    }
+}
+
+pub fn LimitPrefs.record_blocked_shown(mut prefs: LimitPrefs, reason: LimitReason) {
+    prefs.blocked_seen_mask |= reason.bit()
+}
+
+pub fn LimitPrefs.was_blocked_shown(prefs: LimitPrefs, reason: LimitReason) -> bool {
+    (prefs.blocked_seen_mask & reason.bit()) != 0u32
+}
+
+/// Serializes `LimitPrefs` to compact JSON for `PREFS_PATH`.
+pub fn encode_prefs_json(prefs: LimitPrefs) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("v", PREFS_VERSION.to_u64())
+    w.field_bool("handoff_ok", prefs.handoff_ok)
+    w.field_bool("off", prefs.off)
+    w.field_u64("dismiss_count", prefs.dismiss_count.to_u64())
+    w.field_u64("blocked_seen", prefs.blocked_seen_mask.to_u64())
+    w.key("shown")
+    w.begin_array()
+    for i in 0u64..prefs.shown_ms.len() { w.u64(prefs.shown_ms[i]) }
+    w.end_array()
+    w.key("docs")
+    w.begin_object()
+    let limit = lm_min_u64(prefs.docs.len(), PREFS_MAX_DOCS)
+    for i in 0u64..limit {
+        let d = prefs.docs[i]
+        w.key(d.doc_id)
+        w.begin_object()
+        w.field_u64("mask", d.mask.to_u64())
+        w.field_u64("until", d.any_until_ms)
+        w.field_u64("action_until", d.action_until_ms)
+        w.field_bool("pill_hidden", d.pill_hidden)
+        w.field_u64("updated", d.updated_ms)
+        w.key("reasons")
+        w.begin_array()
+        for s in 0u64..REASON_SLOTS { w.u64(d.reason_until_ms[s]) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Parses `LimitPrefs` JSON (capping loaded documents at `PREFS_MAX_DOCS` newest).
+pub fn decode_prefs_json(text: str) -> Result<LimitPrefs, str> {
+    let .Ok(jd) = (try std.json.Doc.parse(text)) else { return .Err("invalid limits.json") }
+    let root = jd.root()
+    if !root.is_object() { return .Err("limits.json root must be an object") }
+    let v = match root.get("v") {
+        .Some(n) => n.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    if v != PREFS_VERSION.to_u64() { return .Err("unsupported limits.json version") }
+    let out = LimitPrefs.new()
+    if root.get("handoff_ok") is .Some(n) { out.handoff_ok = n.as_bool() ?? false }
+    if root.get("off") is .Some(n) { out.off = n.as_bool() ?? false }
+    if root.get("dismiss_count") is .Some(n) {
+        let dc = n.as_u64() ?? 0u64
+        out.dismiss_count = if dc > 0xffff_ffffu64 { 0xffff_ffffu32 } else { dc.to_u32() }
+    }
+    if root.get("blocked_seen") is .Some(n) {
+        let bs = n.as_u64() ?? 0u64
+        out.blocked_seen_mask = (bs & 0xffff_ffffu64).to_u32()
+    }
+    if root.get("shown") is .Some(arr) && arr.is_array() {
+        let n = lm_min_u64(arr.len(), 64u64)
+        for i in 0u64..n {
+            if arr.at(i) is .Some(el) {
+                if el.as_u64() is .Some(ts) { out.shown_ms.push(ts) }
+            }
+        }
+    }
+    if root.get("docs") is .Some(docs_obj) && docs_obj.is_object() {
+        let it = docs_obj.fields()
+        let seen: u64 = 0u64
+        while seen < 4096u64 {
+            let .Some(f) = it.next(docs_obj) else { break }
+            seen += 1u64
+            if !f.value.is_object() { continue }
+            let id = f.key_str()
+            if id.is_empty() || id.len() > 256u64 { continue }
+            let mask = match f.value.get("mask") { .Some(n) => ((n.as_u64() ?? 0u64) & 0xffff_ffffu64).to_u32(), .None => 0u32 }
+            let until = match f.value.get("until") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+            let act = match f.value.get("action_until") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+            let ph = match f.value.get("pill_hidden") { .Some(n) => n.as_bool() ?? false, .None => false }
+            let upd = match f.value.get("updated") { .Some(n) => n.as_u64() ?? until, .None => until }
+            let r_arr: [u64; 16] = [0u64; 16]
+            if f.value.get("reasons") is .Some(ra) && ra.is_array() {
+                let rn = lm_min_u64(ra.len(), REASON_SLOTS)
+                for s in 0u64..rn {
+                    if ra.at(s) is .Some(el) { r_arr[s] = el.as_u64() ?? 0u64 }
+                }
+            } else if mask != 0u32 && until > 0u64 {
+                for s in 0u64..REASON_SLOTS {
+                    if (mask & (1u32 << s.to_u32())) != 0u32 { r_arr[s] = until }
+                }
+            }
+            if out.docs.len() >= PREFS_MAX_DOCS && lm_find_doc(out, id) is .None {
+                let min_upd = out.docs[0u64].updated_ms
+                for k in 1u64..out.docs.len() {
+                    if out.docs[k].updated_ms < min_upd { min_upd = out.docs[k].updated_ms }
+                }
+                if upd <= min_upd { continue }
+            }
+            let idx = lm_ensure_doc(mut out, id, upd)
+            out.docs[idx] = DocLimitRecord {
+                doc_id: id, mask, any_until_ms: until, action_until_ms: act,
+                reason_until_ms: r_arr, pill_hidden: ph, updated_ms: upd,
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-server-upload handoff URLs (`#drop=` upload is forbidden)
+// ---------------------------------------------------------------------------
+
+/// Validates a 32-character lowercase hex handoff token (`[0-9a-f]{32}`).
+pub fn is_valid_handoff_token(token: str) -> bool {
+    if token.len() != 32u64 { return false }
+    for i in 0u64..32u64 {
+        let b = token.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn lm_is_safe_room_part(s: str) -> bool {
+    if s.is_empty() || s.len() > 256u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Handoff link for an unedited file or live folder (zero copy, zero upload).
+pub fn handoff_url_open() -> str { "bleed://open" }
+
+/// Handoff link for an edited `.bleed` saved to Downloads with `manifest.handoff`.
+pub fn handoff_url_file(token_hex: str) -> Option<str> {
+    if !is_valid_handoff_token(token_hex) { return .None }
+    .Some("bleed://open#file=$token_hex")
+}
+
+/// Handoff link for a `.bleedcat` saved to Downloads with `manifest.handoff`.
+pub fn handoff_url_catalog(token_hex: str) -> Option<str> {
+    if !is_valid_handoff_token(token_hex) { return .None }
+    .Some("bleed://open#catalog=$token_hex")
+}
+
+/// Handoff link for a live E2EE room (always includes `open` host, never `bleed://#room=`).
+pub fn handoff_url_room(room_id: str, key: str) -> Option<str> {
+    if !lm_is_safe_room_part(room_id) || !lm_is_safe_room_part(key) { return .None }
+    .Some("bleed://open#room=$room_id&key=$key")
+}
+
+// ---------------------------------------------------------------------------
+// Factual, competitor-free UI copy (all checked by the SPEED_CLAIMS test)
+// ---------------------------------------------------------------------------
+
+pub fn pill_label(reason: LimitReason, live_pct: u32, opfs_pct: u32) -> str {
+    match reason {
+        .ScratchDisk => "Using scratch disk",
+        .StorageQuota => "Storage ${opfs_pct}%",
+        _ => "Memory ${live_pct}%",
+    }
+}
+
+pub fn popover_hint(os: HostOs) -> str {
+    match os {
+        .MacArm => "The free macOS app can use all of this Mac's memory.",
+        .Windows => "The free Windows app can use all of this computer's memory.",
+        .Linux => "The free Linux app can use all of this computer's memory.",
+        _ => "",
+    }
+}
+
+pub fn banner_text(reason: LimitReason, depth_bits: u32 = 16u32, raw_mp: u32 = 50u32, op: str = "") -> str {
+    if reason is .SlowEdits && !op.is_empty() {
+        if find_speed_claim(op) is .Some(c) {
+            if format_speed_claim(c) is .Some(line) { return line }
+        }
+    }
+    match reason {
+        .Memory => "This file is using most of the memory a browser tab gets.",
+        .StorageQuota => "Browser storage is nearly full. The free desktop app works from your own folder.",
+        .DeepColor => {
+            let bits = if depth_bits >= 32u32 { 32u32 } else { 16u32 }
+            "${bits}-bit layers this size are close to the browser's memory limit."
+        }
+        .LargePhoto => "This is a ${raw_mp} MP RAW photo. The browser may be slow with it.",
+        .BasicGraphics => "This browser only offers basic graphics, so large photos are slow here.",
+        .SlowEdits => "Edits to this file are taking over a second here.",
+        .BatchHeavy => "This job may take over 2 minutes here. The free desktop app can run it in the background.",
+        _ => "",
+    }
+}
+
+pub fn guard_copy(reason: LimitReason, os: HostOs, desktop_supported: bool) -> (str, str) {
+    let app_name = "free ${os.display_name()} app"
+    match reason {
+        .FileTooBig => {
+            if desktop_supported {
+                ("This file is too big for the browser", "This file needs more memory than a browser tab gets. The $app_name can open it.")
+            } else if !os.has_desktop_build() {
+                ("This file is too big for the browser", "This file needs more memory than a browser tab gets. Open it on a supported computer with the free desktop app.")
+            } else {
+                ("This file is too big for the browser", NEITHER_CAN_OPEN_TEXT)
+            }
+        }
+        .StorageFull => {
+            if desktop_supported {
+                ("Not enough browser storage", "This file needs more storage than this browser allows. The $app_name works from your own folder.")
+            } else {
+                ("Not enough browser storage", "This file needs more storage than this browser allows. Free space or save a smaller copy.")
+            }
+        }
+        .MissingOsCodec => {
+            ("Can't open HEIC image", "This browser can't decode HEIC photos. Convert the file to JPEG or PNG and try again.")
+        }
+        .LiveFolder => {
+            ("This browser can't link folders", "You can import copies here. The free desktop app works on the folder itself.")
+        }
+        .MobileMemory => {
+            ("This file is too big for this device", "This file needs more memory than this device allows. Open it on a computer with the free desktop app.")
+        }
+        _ => ("", ""),
+    }
+}
+
+pub fn inline_note_text(reason: LimitReason) -> str {
+    match reason {
+        .LiveFolder => "To work on live folders, use the free desktop app.",
+        .PrinterProfile => "The free desktop app can read your printer's installed profiles.",
+        .BatchHeavy => "The free desktop app can run long jobs in the background.",
+        .HdrDisplay => "For full HDR display output, use the free desktop app.",
+        _ => "",
+    }
+}
+
+pub fn platform_extra_line(os: HostOs) -> str {
+    match os {
+        .MacArm => "Needs macOS 15 or later.",
+        .MacIntel => "There's no Intel Mac app yet.",
+        .Windows => "Windows may ask you to confirm. The app isn't signed yet.",
+        .Linux => "",
+        .Ios | .IpadOs | .Android | .ChromeOs => "Save the file, then move it to a computer.",
+        .Unknown => "",
+    }
+}
+
+/// Collects every user-facing limit and handoff string emitted by `pkg/limits`
+/// across all reasons, platforms, and sample workloads (used by the honesty gate).
+pub fn all_emitted_copy() -> Vec<str> {
+    let out: Vec<str> = [
+        SAFETY_LINE_TEXT,
+        SAFETY_ACTION_TEXT,
+        ALLOC_REFUSED_TEXT,
+        NEITHER_CAN_OPEN_TEXT,
+        HANDOFF_PRIVACY_TEXT,
+        HANDOFF_TITLE_TEXT,
+        PREF_TOGGLE_LABEL,
+        "Get free desktop app",
+        "Download free app",
+        "Download free desktop app",
+        "Open in desktop",
+        "Hide for this file",
+        "Open smaller preview",
+        "Opened in the desktop app? Changes there don't come back to this tab.",
+        "Nothing opened? Install the app, then double-click the saved file.",
+    ]
+    let reasons: [LimitReason; 16] = [
+        .None, .Memory, .ScratchDisk, .StorageQuota, .DeepColor, .LargePhoto,
+        .BasicGraphics, .SlowEdits, .BatchHeavy, .FileTooBig, .StorageFull,
+        .MissingOsCodec, .LiveFolder, .MobileMemory, .PrinterProfile, .HdrDisplay,
+    ]
+    let oses: [HostOs; 9] = [
+        .MacArm, .MacIntel, .Windows, .Linux, .Ios, .IpadOs, .Android, .ChromeOs, .Unknown,
+    ]
+    for r in reasons {
+        out.push(pill_label(r, 62u32, 80u32))
+        out.push(banner_text(r, 16u32, 61u32, ""))
+        out.push(banner_text(r, 32u32, 100u32, "Noise reduction"))
+        out.push(banner_text(r, 16u32, 50u32, "Panorama merge"))
+        out.push(inline_note_text(r))
+        for os in oses {
+            let (t1, b1) = guard_copy(r, os, true)
+            let (t2, b2) = guard_copy(r, os, false)
+            out.push(t1); out.push(b1); out.push(t2); out.push(b2)
+        }
+    }
+    for os in oses {
+        out.push(popover_hint(os))
+        out.push(platform_extra_line(os))
+        out.push(os.download_route())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "limits unified total-tab budgets match table including iOS 1.0 GiB and dm up to 32" {
+    let ios = compute_budgets(.Ios, true, 0u32, false)
+    assert ios.tab_budget == GIB
+    assert ios.ram_budget == 192u64 * MIB
+    assert ios.undo_ram == 32u64 * MIB
+    assert ios.gpu_vram == 192u64 * MIB
+    assert ios.worker_pool_sum == 256u64 * MIB
+    assert ios.max_workers_per_kind == 1u32
+
+    let ipad = compute_budgets(.IpadOs, false, 8u32, false)
+    assert ipad.tab_budget == GIB
+
+    let and_low = compute_budgets(.Android, true, 2u32, false)
+    assert and_low.tab_budget == 768u64 * MIB && and_low.ram_budget == 128u64 * MIB
+    let and_hi = compute_budgets(.Android, true, 8u32, false)
+    assert and_hi.tab_budget == 1_288_490_188u64 && and_hi.ram_budget == 256u64 * MIB
+    assert and_hi.undo_ram == 48u64 * MIB && and_hi.worker_pool_sum == 384u64 * MIB
+
+    let dm0 = compute_budgets(.MacArm, false, 0u32, false)
+    assert dm0.tab_budget == 2_560u64 * MIB && dm0.ram_budget == 768u64 * MIB
+    assert dm0.worker_pool_sum == 1_024u64 * MIB
+
+    let dm4 = compute_budgets(.Windows, false, 4u32, false)
+    assert dm4.tab_budget == 2u64 * GIB && dm4.ram_budget == 384u64 * MIB
+    assert dm4.worker_pool_sum == 512u64 * MIB
+
+    let dm8 = compute_budgets(.MacArm, false, 8u32, false)
+    assert dm8.tab_budget == 6u64 * GIB && dm8.module_ceiling == WASM32_CEILING_BYTES
+    assert dm8.ram_budget == 1_024u64 * MIB && dm8.worker_pool_sum == 1_536u64 * MIB
+
+    let dm16 = compute_budgets(.Linux, false, 16u32, false)
+    let dm32 = compute_budgets(.Linux, false, 32u32, false)
+    let dm64 = compute_budgets(.Linux, false, 64u32, false)
+    assert dm16.ram_budget == 1_536u64 * MIB
+    assert dm32 == dm16 && dm64 == dm32
+
+    let desk = compute_budgets(.MacArm, false, 0u32, true, 64u64 * GIB)
+    assert desk.shared_64bit
+    assert desk.ram_budget == lm_mul_div_floor(64u64 * GIB, 40u64, 100u64)
+    assert desk.gpu_vram == 16u64 * GIB
+    let desk_huge = compute_budgets(.MacArm, false, 0u32, true, 256u64 * GIB)
+    assert desk_huge.ram_budget == 32u64 * GIB && desk_huge.undo_ram == 8u64 * GIB
+
+    assert cli_budgets(0u64).tab_budget == 4u64 * GIB
+    assert cli_budgets(2048u64).tab_budget == 2u64 * GIB
+}
+
+test "limits live-bytes ledger ignores sticky committed except at 94% ceiling and tracks hysteresis" {
+    let p = LimitProfile.default()
+    // Sticky 3.5 GiB committed with tiny live bytes stays Calm.
+    let s = LimitSample {
+        os: .MacArm,
+        device_memory_gb: 8u32,
+        wasm_committed_bytes: 3_500u64 * MIB,
+        ledger: LiveLedger { resident_tiles: 100u64 * MIB, node_count: 1000u64 },
+    }
+    assert s.ledger.node_bytes() == 1_800_000u64
+    let v = assess(s, p, LimitVerdict.initial(), 1_000u64)
+    assert v.level is .Calm && !v.safety_active && !v.show_safety
+
+    // At 94% wasm32 ceiling (3.76 GiB), uncapped safety line turns on.
+    s.wasm_committed_bytes = WASM32_CEILING_BYTES
+    let vs = assess(s, p, v, 2_000u64)
+    assert vs.safety_active && vs.show_safety && !vs.show_download
+    assert should_refuse_alloc(vs, 65u64 * MIB)
+    assert !should_refuse_alloc(vs, 64u64 * MIB)
+
+    // Warm hysteresis: dm=4 -> 2 GiB tab budget (2048 MiB). 55% = 1126.4 MiB.
+    let sw = LimitSample {
+        os: .MacArm,
+        device_memory_gb: 4u32,
+        ledger: LiveLedger { resident_tiles: 1_200u64 * MIB }, // ~58%
+    }
+    let v1 = assess(sw, p, LimitVerdict.initial(), 10_000u64)
+    let v2 = assess(sw, p, v1, 12_000u64)
+    assert v1.level is .Calm && v2.level is .Calm
+    let v3 = assess(sw, p, v2, 14_000u64)
+    assert v3.level is .Warm && v3.reason is .Memory && v3.show_pill
+
+    // Dropping to 50% (between 48% and 55%) keeps Warm active.
+    sw.ledger.resident_tiles = 1_024u64 * MIB
+    let v4 = assess(sw, p, v3, 60_000u64)
+    assert v4.level is .Warm
+
+    // Dropping to 40% clears only after 30 s.
+    sw.ledger.resident_tiles = 800u64 * MIB
+    let v5 = assess(sw, p, v4, 100_000u64)
+    let v6 = assess(sw, p, v5, 129_999u64)
+    let v7 = assess(sw, p, v6, 130_000u64)
+    assert v5.level is .Warm && v6.level is .Warm && v7.level is .Calm && !v7.show_pill
+
+    // Limit hysteresis: >= 70% for 2 samples, clears < 60% for 30 s.
+    sw.ledger.resident_tiles = 1_500u64 * MIB // ~73%
+    let l1 = assess(sw, p, LimitVerdict.initial(), 1_000u64)
+    let l2 = assess(sw, p, l1, 3_000u64)
+    assert l1.level is .Calm
+    assert l2.level is .Limit && l2.show_banner
+    sw.ledger.resident_tiles = 1_100u64 * MIB // ~53% (< 60%)
+    let l3 = assess(sw, p, l2, 10_000u64)
+    let l4 = assess(sw, p, l3, 40_000u64)
+    assert l3.level is .Limit && !(l4.level is .Limit)
+
+    // Relative OPFS quota: 200 MiB / 500 MiB (40%, free < 1 GiB!) MUST stay Calm.
+    let so = LimitSample {
+        os: .MacArm, device_memory_gb: 8u32,
+        opfs_usage_bytes: 200u64 * MIB, opfs_quota_bytes: 500u64 * MIB,
+    }
+    assert assess(so, p, LimitVerdict.initial(), 1_000u64).level is .Calm
+    so.opfs_usage_bytes = 375u64 * MIB // 75%
+    assert assess(so, p, LimitVerdict.initial(), 2_000u64).level is .Warm
+    so.opfs_usage_bytes = 450u64 * MIB // 90%
+    assert assess(so, p, LimitVerdict.initial(), 3_000u64).level is .Limit
+
+    // DeepColor, BasicGraphics, SlowEdits, and BatchHeavy triggers.
+    let s_dc = LimitSample { os: .MacArm, doc_is_deep_color: true, doc_depth_bits: 16u32, deep_color_bytes: 1_700u64 * MIB }
+    let dc1 = assess(s_dc, p, LimitVerdict.initial(), 0u64)
+    assert dc1.level is .Limit && dc1.reason is .DeepColor
+    s_dc.deep_color_bytes = 1_400u64 * MIB // between 1.2 and 1.5 GiB stays active
+    assert assess(s_dc, p, dc1, 1_000u64).level is .Limit
+    s_dc.deep_color_bytes = 1_000u64 * MIB // below 1.2 GiB leaves
+    assert assess(s_dc, p, dc1, 2_000u64).level is .Calm
+
+    let s_gl = LimitSample { os: .MacArm, gpu_backend: .WebGl2, active_pixels: 16_000_000u64 }
+    assert assess(s_gl, p, LimitVerdict.initial(), 0u64).reason is .BasicGraphics
+    let s_fb = LimitSample { os: .MacArm, gpu_backend: .WebGpu, is_fallback_adapter: true }
+    assert assess(s_fb, p, LimitVerdict.initial(), 0u64).reason is .BasicGraphics
+    let s_bh = LimitSample { os: .MacArm, batch_est_ms: 120_001u64 }
+    assert assess(s_bh, p, LimitVerdict.initial(), 0u64).reason is .BatchHeavy
+
+    let tracker = SlowEditTracker.new()
+    assert !tracker.record(1_000u64, 900u64)
+    assert tracker.record(2_000u64, 1_200u64)
+    assert tracker.record(30_000u64, 1_500u64)
+    assert tracker.record(60_000u64, 2_000u64)
+    assert tracker.count_in_window(60_000u64) == 3u32
+    let s_se = LimitSample { os: .MacArm, slow_edits_in_2m: 3u32, last_slow_edit_ms: tracker.last_ms }
+    let se1 = assess(s_se, p, LimitVerdict.initial(), 60_000u64)
+    assert se1.level is .Limit && se1.reason is .SlowEdits
+    s_se.slow_edits_in_2m = 0u32
+    assert assess(s_se, p, se1, 300_000u64).level is .Limit
+    assert assess(s_se, p, se1, 360_000u64).level is .Calm
+
+    // Scratch hysteresis: > 256 MiB enters, 0 for 30 s leaves.
+    let sc = LimitSample { os: .MacArm, device_memory_gb: 8u32, scratch_bytes: 300u64 * MIB }
+    let sc1 = assess(sc, p, LimitVerdict.initial(), 0u64)
+    assert sc1.level is .Warm && sc1.reason is .ScratchDisk
+    sc.scratch_bytes = 0u64
+    let sc2 = assess(sc, p, sc1, 10_000u64)
+    let sc3 = assess(sc, p, sc2, 40_000u64)
+    assert sc2.level is .Warm && sc3.level is .Calm
+}
+
+test "limits estimate_open tiled RAW, ram-only block, OPFS headroom, and desktop_can_open" {
+    let s = LimitSample {
+        os: .MacArm,
+        device_memory_gb: 4u32, // 2 GiB budget, 90% = 1843.2 MiB
+        scratch_tier: .OpfsSync,
+        opfs_usage_bytes: 1u64 * GIB,
+        opfs_quota_bytes: 10u64 * GIB,
+    }
+    // 100 MP RAW uses ~260 MiB + 16 MiB preview cache, NOT 100M * 10 = 1 GB!
+    let raw_est = estimate_open(HeadFacts { kind: .Raw, w: 11_648u32, h: 8_736u32, depth: .U16 }, s)
+    assert raw_est.resident == RAW_TILED_WORKING_SET_BYTES + 16u64 * MIB
+    assert raw_est.resident < 300u64 * MIB
+    assert guard(raw_est, s) is .None
+    assert desktop_can_open(raw_est)
+
+    // Large layered file fits with OPFS paging, blocks on ram-only!
+    let layered = HeadFacts {
+        kind: .Layered, w: 8_000u32, h: 8_000u32, channels: 4u32,
+        depth: .U16, layers: 4u32, can_page: true,
+    }
+    let est_opfs = estimate_open(layered, s)
+    assert est_opfs.scratch > 0u64
+    assert guard(est_opfs, s) is .None
+
+    let s_ram = s
+    s_ram.scratch_tier = .RamOnly
+    let est_ram = estimate_open(layered, s_ram)
+    assert est_ram.scratch == 0u64 && !est_ram.can_page
+    assert guard(est_ram, s_ram) == .Some(.FileTooBig)
+    // Even passing an OPFS-computed estimate into a ram-only sample blocks.
+    assert guard(est_opfs, s_ram) == .Some(.FileTooBig)
+
+    // Mobile memory reason on iOS (1.0 GiB).
+    let s_ios = LimitSample { os: .Ios, mobile: true, scratch_tier: .RamOnly }
+    assert guard(est_ram, s_ios) == .Some(.MobileMemory)
+
+    // OPFS headroom: min(512 MiB, 0.1 * quota). For 2 GiB quota, headroom = 204.8 MiB.
+    assert available_scratch_bytes(0u64, 2u64 * GIB) == 2u64 * GIB - (2u64 * GIB) / 10u64
+    assert available_scratch_bytes(0u64, 100u64 * GIB) == 100u64 * GIB - 512u64 * MIB
+    let s_full = s
+    s_full.quota_exceeded = true
+    assert guard(raw_est, s_full) == .Some(.StorageFull)
+
+    // HEIC codec gate: desktop cannot decode HEIC on any OS, so Download stays hidden.
+    let heic = estimate_open(HeadFacts { kind: .Heic, w: 4000u32, h: 3000u32 }, s)
+    assert guard(heic, s) == .Some(.MissingOsCodec)
+    assert !desktop_can_open(heic)
+    assert !desktop_can_open_on(heic, .MacArm)
+    assert !desktop_can_open_on(heic, .MacIntel)
+    assert !desktop_can_open_on(heic, .Windows)
+    assert !desktop_can_open_on(heic, .Linux)
+    let heic_gd = guard_decision(heic, s, LimitProfile.default(), LimitPrefs.new())
+    assert heic_gd.blocked && heic_gd.show_dialog && !heic_gd.show_download
+
+    // Huge flat raster exceeding native 67.1 MP cap hides Download.
+    let huge = estimate_open(HeadFacts { kind: .FlatRaster, w: 20_000u32, h: 20_000u32 }, s_ram)
+    assert !desktop_can_open(huge)
+    let gd = guard_decision(huge, s_ram, LimitProfile.default(), LimitPrefs.new())
+    assert gd.blocked && gd.show_dialog && !gd.show_download
+    assert gd.body == NEITHER_CAN_OPEN_TEXT
+}
+
+test "limits frequency caps, 3-dismiss off, 200-doc eviction, JSON round-trip, and suppression" {
+    let prefs = LimitPrefs.new()
+    let t0 = 1_000_000_000u64
+    assert prefs.can_show_banner("doc1", .Memory, 0u32, t0)
+    // 1 banner/session.
+    assert !prefs.can_show_banner("doc1", .Memory, 1u32, t0)
+
+    prefs.record_banner_shown("doc1", .Memory, t0)
+    // Same doc, different reason blocked for 24 h, allowed after 24 h.
+    assert !prefs.can_show_banner("doc1", .SlowEdits, 0u32, t0 + 3_600_000u64)
+    assert prefs.can_show_banner("doc1", .SlowEdits, 0u32, t0 + DAY_MS)
+    // Same doc, same reason blocked for 14 d.
+    assert !prefs.can_show_banner("doc1", .Memory, 0u32, t0 + 13u64 * DAY_MS)
+    assert prefs.can_show_banner("doc1", .Memory, 0u32, t0 + 14u64 * DAY_MS)
+
+    // 2 banners per 7 days across any docs.
+    prefs.record_banner_shown("doc2", .LargePhoto, t0 + DAY_MS)
+    assert !prefs.can_show_banner("doc3", .Memory, 0u32, t0 + 2u64 * DAY_MS)
+    assert prefs.can_show_banner("doc3", .Memory, 0u32, t0 + 7u64 * DAY_MS)
+
+    // 30 d cooldown after Download/Save.
+    prefs.record_action("doc4", t0 + 10u64 * DAY_MS)
+    assert !prefs.can_show_banner("doc4", .Memory, 0u32, t0 + 39u64 * DAY_MS)
+    assert prefs.can_show_banner("doc4", .Memory, 0u32, t0 + 40u64 * DAY_MS)
+
+    // 3 total dismissals -> permanent off = true.
+    prefs.record_dismiss("doc1", .Memory, t0 + 50u64 * DAY_MS)
+    prefs.record_dismiss("doc2", .Memory, t0 + 51u64 * DAY_MS)
+    assert !prefs.off
+    prefs.record_dismiss("doc3", .Memory, t0 + 52u64 * DAY_MS)
+    assert prefs.off
+    assert !prefs.can_show_banner("doc99", .Memory, 0u32, t0 + 500u64 * DAY_MS)
+
+    // Safety line still shows when off = true (banner_cap_allowed = false),
+    // and pill still shows when banner is capped!
+    let s_oom = LimitSample {
+        os: .MacArm, device_memory_gb: 4u32,
+        ledger: LiveLedger { resident_tiles: 1_900u64 * MIB }, // ~92.7%
+    }
+    let p_capped = LimitProfile { banner_cap_allowed: false }
+    let vo = assess(s_oom, p_capped, LimitVerdict.initial(), t0)
+    assert vo.show_safety && !vo.show_banner && !vo.show_download && vo.should_reclaim
+
+    // is_desktop, qa_mode, and unsupported OS suppression.
+    let s_lim = LimitSample { os: .MacArm, device_memory_gb: 8u32, raw_in_develop: true, raw_pixels: 61_000_000u64 }
+    assert assess(s_lim, LimitProfile { is_desktop: true }, LimitVerdict.initial(), t0).level is .Calm
+    assert assess(s_lim, LimitProfile { qa_mode: true }, LimitVerdict.initial(), t0).level is .Calm
+    assert !assess(s_oom, LimitProfile { is_desktop: true }, LimitVerdict.initial(), t0).show_safety
+    assert !assess(s_oom, LimitProfile { qa_mode: true }, LimitVerdict.initial(), t0).show_safety
+    assert assess(s_lim, LimitProfile { session_age_ms: 30_000u64 }, LimitVerdict.initial(), t0).level is .Calm
+    let s_intel = s_lim
+    s_intel.os = .MacIntel
+    assert assess(s_intel, LimitProfile.default(), LimitVerdict.initial(), t0).level is .Calm
+    // HDR note suppressed until desktop_edr_ready.
+    assert !should_show_note(.HdrDisplay, s_lim, LimitProfile.default())
+    assert should_show_note(.HdrDisplay, s_lim, LimitProfile { desktop_edr_ready: true })
+
+    // LiveFolder shown once per reason.
+    let s_nolf = LimitSample { os: .MacArm, has_live_folder: false }
+    let lf = estimate_open(HeadFacts { kind: .LiveFolder }, s_nolf)
+    let gd1 = guard_decision(lf, s_nolf, LimitProfile { session_age_ms: 0u64 }, prefs)
+    assert gd1.blocked && gd1.show_dialog
+    prefs.record_blocked_shown(.LiveFolder)
+    let gd2 = guard_decision(lf, s_nolf, LimitProfile { session_age_ms: 0u64 }, prefs)
+    assert gd2.blocked && !gd2.show_dialog
+
+    // 200-doc cap + JSON round-trip.
+    for i in 0u64..220u64 {
+        prefs.record_action("d_$i", t0 + 100u64 * DAY_MS + i)
+    }
+    assert prefs.docs.len() == PREFS_MAX_DOCS
+    let js = encode_prefs_json(prefs)
+    let .Ok(rt) = decode_prefs_json(js) else { assert false; return }
+    assert rt.off && rt.dismiss_count == 3u32 && rt.docs.len() == PREFS_MAX_DOCS
+    assert rt.was_blocked_shown(.LiveFolder)
+}
+
+test "limits handoff URLs and SPEED_CLAIMS empty honesty gate" {
+    let tok = "0123456789abcdef0123456789abcdef"
+    assert handoff_url_open() == "bleed://open"
+    assert handoff_url_file(tok) == .Some("bleed://open#file=0123456789abcdef0123456789abcdef")
+    assert handoff_url_catalog(tok) == .Some("bleed://open#catalog=0123456789abcdef0123456789abcdef")
+    assert handoff_url_file("0123456789ABCDEF0123456789ABCDEF") is .None
+    assert handoff_url_file("short") is .None
+    assert handoff_url_room("rm_1", "k_2") == .Some("bleed://open#room=rm_1&key=k_2")
+    assert handoff_url_room("rm&1", "k") is .None
+
+    assert HostOs.from_probe("macos", "") is .MacArm
+    assert HostOs.from_probe("macos", "x86_64") is .MacIntel
+    assert HostOs.MacArm.download_route() == "/download/macos-arm64"
+    assert HostOs.Windows.download_route() == "/download/windows-x86_64"
+    assert HostOs.Linux.download_route() == "/download/linux-x86_64"
+    assert HostOs.MacIntel.download_route() == ""
+
+    // Detector sanity checks.
+    assert contains_speed_claim_wording("10x in desktop")
+    assert contains_speed_claim_wording("up to 3×")
+    assert contains_speed_claim_wording("much faster here")
+    assert !contains_speed_claim_wording("/download/windows-x86_64")
+    assert !contains_speed_claim_wording("x64 · .zip")
+    assert !contains_speed_claim_wording("32-bit layers")
+    assert !contains_speed_claim_wording("256×256 tile")
+
+    // While SPEED_CLAIMS is empty, zero emitted strings may contain "faster" or a multiplier.
+    assert SPEED_CLAIMS.len == 0u64
+    let fake = SpeedClaim { op: "Noise reduction", times: 5.0, bench: "B1", measured: "2026-12-30" }
+    assert find_speed_claim("Noise reduction") is .None
+    assert format_speed_claim(fake) is .None
+    let lines = all_emitted_copy()
+    for i in 0u64..lines.len() {
+        assert !contains_speed_claim_wording(lines[i])
+        assert !lines[i].contains("#drop=")
+    }
+}

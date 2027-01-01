@@ -1,0 +1,2098 @@
+/// Pure sans-I/O `RawWorker` engine over `worker_proto.ByteStore` and
+/// `worker_proto.JobSink` (zero FFI, shared by `apps/workers/raw` and `apps/server`).
+namespace worker_raw_core
+
+// ---------------------------------------------------------------------------
+// Constants, limits & error mapping
+// ---------------------------------------------------------------------------
+
+priv const RW_MAX_JOBS: u64 = 16u64
+priv const RW_CANCEL_RING: u64 = 16u64
+priv const RW_MAX_TILES_PER_STEP: u32 = 16u32
+
+priv fn rw_copy_vec(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 { b.push_bytes(src) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@inline
+priv fn rw_sf32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { if v == 0.0f32 { 0.0f32 } else { v } } else { 0.0f32 }
+}
+
+@inline
+priv fn rw_sf64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { if v == 0.0 { 0.0 } else { v } } else { 0.0 }
+}
+
+priv fn rw_emit_err(job_id: u32, status: u32, code: str, detail: str) needs { worker_proto.JobSink } {
+    let pl = worker_proto.encode_worker_err(status, code, detail)
+    let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_ERR, job_id, pl.view_of())
+}
+
+priv fn rw_emit_progress(job_id: u32, done: u32, total: u32) needs { worker_proto.JobSink } {
+    let t = if total == 0u32 { 1u32 } else { total }
+    let d = if done > t { t } else { done }
+    let pl = worker_proto.encode_progress(d, t)
+    let _ = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_PROGRESS, job_id, pl.view_of())
+}
+
+priv fn rw_map_err(e: raw.Error) -> (u32, str) {
+    if e.is_jxl_unsupported() {
+        return (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_JXL_UNSUPPORTED)
+    }
+    match e.kind {
+        .UnsupportedFormat => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_UNSUPPORTED_FORMAT),
+        .UnsupportedCompression => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_UNSUPPORTED_COMPRESSION),
+        .PatentGatedCodec => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_PATENT_GATED),
+        .EmbedForbidden => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_EMBED_FORBIDDEN),
+        .Truncated => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_TRUNCATED),
+        .Malformed => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_MALFORMED),
+        .CorruptStream => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_CORRUPT_STREAM),
+        .LimitExceeded => (worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED),
+        .UnknownRequiredOpcode => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_UNKNOWN_OPCODE),
+        .InvalidInput => (worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_INVALID_INPUT),
+        .Io => (worker_proto.WORKER_STATUS_IO, worker_proto.ERR_RAW_IO),
+    }
+}
+
+priv fn rw_emit_raw_err(job_id: u32, e: raw.Error) needs { worker_proto.JobSink } {
+    let (st, code) = rw_map_err(e)
+    rw_emit_err(job_id, st, code, e.message)
+}
+
+priv fn rw_emit_host_buf(job_id: u32, data: [u8]) -> Result<bool, (u32, str)> needs { worker_proto.JobSink } {
+    if data.len() > worker_proto.MAX_HOST_BUF_BYTES {
+        return .Err((worker_proto.WORKER_STATUS_TOO_LARGE, "host buffer exceeds 64 MiB limit"))
+    }
+    match worker_proto.JobSink.emit(worker_proto.BDW_EMIT_HOST_BUF_PUT, job_id, data) {
+        .Ok => .Ok(false),
+        // Backpressure means the frame was accepted; caller should yield BDW_STEP_MORE.
+        .Backpressure => .Ok(true),
+        .TooLarge => .Err((worker_proto.WORKER_STATUS_TOO_LARGE, "host sink reported host buffer too large")),
+        .Err => .Err((worker_proto.WORKER_STATUS_IO, "host sink rejected host buffer")),
+    }
+}
+
+priv fn rw_make_limits(max_heap: u64, req_pixels: u64, req_img_bytes: u64, req_tile_bytes: u64) -> raw.RawLimits {
+    let lim = raw.RawLimits.default()
+    if req_pixels > 0u64 && req_pixels < lim.max_pixels {
+        lim.max_pixels = req_pixels
+    }
+    if req_img_bytes > 0u64 && req_img_bytes < lim.max_image_bytes {
+        lim.max_image_bytes = req_img_bytes
+    }
+    if req_tile_bytes > 0u64 && req_tile_bytes < lim.max_tile_bytes {
+        lim.max_tile_bytes = req_tile_bytes
+    }
+    if max_heap > 0u64 {
+        let half = max_heap / 2u64
+        if half < lim.max_image_bytes { lim.max_image_bytes = half }
+        let q = max_heap / 4u64
+        if q < lim.max_tile_bytes { lim.max_tile_bytes = q }
+    }
+    lim
+}
+
+// ---------------------------------------------------------------------------
+// Wire <-> `pkg/raw` conversions
+// ---------------------------------------------------------------------------
+
+priv fn rw_sfmt_to_u8(f: raw.SampleFmt) -> u8 {
+    match f {
+        .U8 => worker_proto.RAW_SFMT_U8,
+        .U16 => worker_proto.RAW_SFMT_U16,
+        .U32 => worker_proto.RAW_SFMT_U32,
+        .F16 => worker_proto.RAW_SFMT_F16,
+        .F32 => worker_proto.RAW_SFMT_F32,
+    }
+}
+
+priv fn rw_table_kind_to_u8(k: raw.TableKind) -> u8 {
+    match k {
+        .None => worker_proto.W3_HBUF_NONE,
+        .LinearizationU16 => worker_proto.W3_HBUF_LIN_U16,
+        .BlackDeltaHF32 => worker_proto.W3_HBUF_BLACK_DELTA_H_F32,
+        .BlackDeltaVF32 => worker_proto.W3_HBUF_BLACK_DELTA_V_F32,
+        .MaskedAreasU32 => worker_proto.W3_HBUF_MASKED_AREAS_U32,
+        .HueSatMap1F32 => worker_proto.W3_HBUF_HSM1_F32,
+        .HueSatMap2F32 => worker_proto.W3_HBUF_HSM2_F32,
+        .HueSatMap3F32 => worker_proto.W3_HBUF_HSM3_F32,
+        .LookTableF32 => worker_proto.W3_HBUF_LOOK_F32,
+        .ToneCurveF32 => worker_proto.W3_HBUF_TONE_CURVE_F32,
+        .GainTableMapF32 => worker_proto.W3_HBUF_GAIN_TABLE_F32,
+        .OpcodeList1 => worker_proto.W3_HBUF_OPCODES1,
+        .OpcodeList2 => worker_proto.W3_HBUF_OPCODES2,
+        .OpcodeList3 => worker_proto.W3_HBUF_OPCODES3,
+    }
+}
+
+priv fn rw_cfa_to_wire(c: raw.CfaPattern) -> worker_proto.RawCfaWire {
+    let kind: u8 = match c.kind {
+        .None => worker_proto.RAW_CFA_NONE,
+        .Bayer => worker_proto.RAW_CFA_BAYER,
+        .XTrans6 => worker_proto.RAW_CFA_XTRANS6,
+        .Linear3 => worker_proto.RAW_CFA_LINEAR3,
+        .Linear4 => worker_proto.RAW_CFA_LINEAR4,
+        .Mono => worker_proto.RAW_CFA_MONO,
+    }
+    worker_proto.RawCfaWire {
+        kind,
+        w: if c.w > 6u8 { 0u8 } else { c.w },
+        h: if c.h > 6u8 { 0u8 } else { c.h },
+        layout: c.layout,
+        cells: c.cells,
+    }
+}
+
+priv fn rw_cfa_from_wire(c: worker_proto.RawCfaWire) -> raw.CfaPattern {
+    let kind: raw.CfaKind = match c.kind {
+        1u8 => .Bayer,
+        2u8 => .XTrans6,
+        3u8 => .Linear3,
+        4u8 => .Linear4,
+        5u8 => .Mono,
+        _ => .None,
+    }
+    raw.CfaPattern { kind, w: c.w, h: c.h, cells: c.cells, layout: c.layout }
+}
+
+priv fn rw_preview_to_wire(p: raw.PreviewSpan) -> worker_proto.RawPreviewWire {
+    let kind: u8 = match p.kind {
+        .Jpeg => worker_proto.RAW_PREVIEW_JPEG,
+        .Rgb8 => worker_proto.RAW_PREVIEW_RGB8,
+        .YCbCr8 => worker_proto.RAW_PREVIEW_YCBCR8,
+    }
+    worker_proto.RawPreviewWire {
+        offset: p.offset, len: p.len, width: p.width, height: p.height, kind, orientation: p.orientation,
+    }
+}
+
+priv fn rw_best_preview(previews: [raw.PreviewSpan]) -> Option<worker_proto.RawPreviewWire> {
+    let best_jpg: Option<raw.PreviewSpan> = .None
+    let best_jpg_area = 0u64
+    let best_any: Option<raw.PreviewSpan> = .None
+    let best_any_area = 0u64
+    for i in 0u64..previews.len() {
+        let sp = previews[i]
+        let a = sp.area()
+        if (best_any is .None) || a >= best_any_area {
+            best_any = .Some(sp)
+            best_any_area = a
+        }
+        if (sp.kind is .Jpeg) && ((best_jpg is .None) || a >= best_jpg_area) {
+            best_jpg = .Some(sp)
+            best_jpg_area = a
+        }
+    }
+    if best_jpg is .Some(p) { return .Some(rw_preview_to_wire(p)) }
+    if best_any is .Some(p) { return .Some(rw_preview_to_wire(p)) }
+    .None
+}
+
+priv fn rw_exif_to_wire(e: raw.ExifInfo) -> worker_proto.RawExifWire {
+    worker_proto.RawExifWire {
+        iso: e.iso,
+        shutter_s: rw_sf64(e.shutter_s),
+        f_number: rw_sf64(e.f_number),
+        focal_mm: rw_sf64(e.focal_mm),
+        focal_35_mm: e.focal_35_mm,
+        focus_dist_m: rw_sf64(e.focus_dist_m),
+        pixel_x_dim: e.pixel_x_dim,
+        pixel_y_dim: e.pixel_y_dim,
+        has_gps: e.has_gps,
+        gps_lat: rw_sf64(e.gps_lat),
+        gps_lon: rw_sf64(e.gps_lon),
+        gps_alt_m: rw_sf64(e.gps_alt_m),
+        timestamp: worker_proto.w3_trunc_utf8(e.timestamp, 64u64),
+    }
+}
+
+priv fn rw_smat3(m: raw.Mat3d) -> [f64; 9] {
+    let out: [f64; 9] = [0.0; 9]
+    for k in 0u64..9u64 { out[k] = rw_sf64(m.m[k]) }
+    out
+}
+
+priv fn rw_dcp_meta_to_wire(p: raw.DcpProfileMeta, str_cap: u64) -> worker_proto.RawDcpWire {
+    let ic = if p.illum_count > 3u8 { 3u8 } else { p.illum_count }
+    let ixy: [[f64; 2]; 3] = [
+        [rw_sf64(p.illum_xy[0u64][0u64]), rw_sf64(p.illum_xy[0u64][1u64])],
+        [rw_sf64(p.illum_xy[1u64][0u64]), rw_sf64(p.illum_xy[1u64][1u64])],
+        [rw_sf64(p.illum_xy[2u64][0u64]), rw_sf64(p.illum_xy[2u64][1u64])],
+    ]
+    worker_proto.RawDcpWire {
+        embed_policy: p.embed_policy,
+        illum_count: ic,
+        illum_codes: p.illum_codes,
+        illum_xy: ixy,
+        color_matrix: [rw_smat3(p.color_matrix[0u64]), rw_smat3(p.color_matrix[1u64]), rw_smat3(p.color_matrix[2u64])],
+        forward_matrix: [rw_smat3(p.forward_matrix[0u64]), rw_smat3(p.forward_matrix[1u64]), rw_smat3(p.forward_matrix[2u64])],
+        has_forward: p.has_forward,
+        cam_calib: [rw_smat3(p.cam_calib[0u64]), rw_smat3(p.cam_calib[1u64]), rw_smat3(p.cam_calib[2u64])],
+        hsm_dims: p.hsm_dims,
+        hsm_encoding: if p.hsm_encoding > 1u8 { 0u8 } else { p.hsm_encoding },
+        look_dims: p.look_dims,
+        look_encoding: if p.look_encoding > 1u8 { 0u8 } else { p.look_encoding },
+        tone_method: p.tone_method.to_u8(),
+        baseline_ev_offset: rw_sf64(p.baseline_ev_offset),
+        default_black_render: p.default_black_render,
+        is_hdr: p.is_hdr,
+        is_estimated: p.is_estimated,
+        hdr_max_hint: rw_sf32(p.hdr_max_hint),
+        name: worker_proto.w3_trunc_utf8(p.name, str_cap),
+        group: worker_proto.w3_trunc_utf8(p.group, str_cap),
+        copyright: worker_proto.w3_trunc_utf8(p.copyright, str_cap),
+        unique_model: worker_proto.w3_trunc_utf8(p.unique_model, str_cap),
+        calibration_sig: worker_proto.w3_trunc_utf8(p.calibration_sig, str_cap),
+    }
+}
+
+priv fn rw_dcp_from_wire(w: worker_proto.RawDcpWire) -> raw.DcpProfile {
+    let p = raw.DcpProfile.empty()
+    p.embed_policy = w.embed_policy
+    p.illum_count = w.illum_count
+    p.illum_codes = w.illum_codes
+    p.illum_xy = w.illum_xy
+    p.color_matrix = [
+        raw.Mat3d.from_array(w.color_matrix[0u64]),
+        raw.Mat3d.from_array(w.color_matrix[1u64]),
+        raw.Mat3d.from_array(w.color_matrix[2u64]),
+    ]
+    p.forward_matrix = [
+        raw.Mat3d.from_array(w.forward_matrix[0u64]),
+        raw.Mat3d.from_array(w.forward_matrix[1u64]),
+        raw.Mat3d.from_array(w.forward_matrix[2u64]),
+    ]
+    p.has_forward = w.has_forward
+    p.cam_calib = [
+        raw.Mat3d.from_array(w.cam_calib[0u64]),
+        raw.Mat3d.from_array(w.cam_calib[1u64]),
+        raw.Mat3d.from_array(w.cam_calib[2u64]),
+    ]
+    p.hsm_dims = w.hsm_dims
+    p.hsm_encoding = w.hsm_encoding
+    p.look_dims = w.look_dims
+    p.look_encoding = w.look_encoding
+    p.tone_method = raw.ProfileToneMethod.from_u32(w.tone_method.to_u32())
+    p.baseline_ev_offset = w.baseline_ev_offset
+    p.default_black_render = w.default_black_render
+    p.is_hdr = w.is_hdr
+    p.is_estimated = w.is_estimated
+    p.hdr_max_hint = w.hdr_max_hint
+    p.name = w.name.clone()
+    p.group = w.group.clone()
+    p.copyright = w.copyright.clone()
+    p.unique_model = w.unique_model.clone()
+    p.calibration_sig = w.calibration_sig.clone()
+    p
+}
+
+priv fn rw_wb_to_wire(r: raw.DcpWbResult) -> Option<worker_proto.RawWbRes> {
+    if !std.f64.is_finite(r.cct) || !std.f64.is_finite(r.tint) { return .None }
+    if !std.f64.is_finite(r.xy[0u64]) || !std.f64.is_finite(r.xy[1u64]) { return .None }
+    for k in 0u64..3u64 {
+        if !std.f64.is_finite(r.neutral[k]) || !std.f64.is_finite(r.weights[k]) { return .None }
+    }
+    if !r.cam_to_xyz_d50.is_finite() || !r.cam_to_romm.is_finite() { return .None }
+    let gains = raw.wb_gains_from_neutral(r.neutral)
+    let pre = raw.fold_pre_wb(r.cam_to_romm, gains)
+    if !pre.is_finite() { return .None }
+    .Some(worker_proto.RawWbRes {
+        cct: r.cct,
+        tint: r.tint,
+        xy: r.xy,
+        neutral: r.neutral,
+        weights: r.weights,
+        wb_gains: gains,
+        cam_to_xyz_d50: r.cam_to_xyz_d50.m,
+        cam_to_romm: r.cam_to_romm.m,
+        cam_to_romm_pre_wb: pre.m,
+    })
+}
+
+priv fn rw_solve_as_shot(d: raw.DngDoc, ab: [f64; 3]) -> Result<Option<worker_proto.RawWbRes>, raw.Error> {
+    if d.profile.illum_count == 0u8 { return .Ok(.None) }
+    if d.meta.has_as_shot_neutral {
+        let n3: [f64; 3] = if d.meta.as_shot_neutral_len >= 4u8 {
+            raw.reduce_rgbg_to_rgb(d.meta.as_shot_neutral)
+        } else {
+            [d.meta.as_shot_neutral[0u64], d.meta.as_shot_neutral[1u64], d.meta.as_shot_neutral[2u64]]
+        }
+        let r = raw.solve_dcp_wb(d.profile, ab, n3)?
+        return .Ok(rw_wb_to_wire(r))
+    }
+    if d.meta.as_shot_xy is .Some(xy) {
+        let r = raw.dcp_matrix_for_xy(d.profile, ab, xy)?
+        return .Ok(rw_wb_to_wire(r))
+    }
+    .Ok(.None)
+}
+
+priv fn rw_area_fits(area: raw.OpcodeArea, planes: u32) -> bool {
+    std.u64.saturating_add(area.plane.to_u64(), area.planes.to_u64()) <= planes.to_u64()
+}
+
+/// Checks whether `OpcodeList3` can run directly on `norm.image` before
+/// demosaicing. For Linear DNG / multi-plane images it always runs; for 1-plane
+/// CFA mosaics, multi-plane opcodes or phase-shifting `TrimBounds` are deferred
+/// until after demosaic (warps are always deferred via `defer_warps: true`).
+priv fn rw_can_apply_op3_now(d: raw.DngDoc, img_planes: u32) -> bool {
+    if d.photometric != raw.PHOTO_CFA || img_planes >= 3u32 { return true }
+    let cw = if d.meta.cfa.w == 0u8 { 1u32 } else { d.meta.cfa.w.to_u32() }
+    let ch = if d.meta.cfa.h == 0u8 { 1u32 } else { d.meta.cfa.h.to_u32() }
+    for i in 0u64..d.opcodes3.len() {
+        let ok = match d.opcodes3[i].op {
+            .WarpRectilinear { .. } | .WarpFisheye { .. } | .WarpRectilinear2 { .. } => true,
+            .FixVignetteRadial { .. } | .FixBadPixelsConstant { .. } | .FixBadPixelsList { .. } => true,
+            .TrimBounds { top, left, .. } => (top % ch == 0u32) && (left % cw == 0u32),
+            .MapTable { area, .. } | .MapPolynomial { area, .. } | .GainMap { area, .. }
+            | .DeltaPerRow { area, .. } | .DeltaPerColumn { area, .. }
+            | .ScalePerRow { area, .. } | .ScalePerColumn { area, .. } => rw_area_fits(area, img_planes),
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn rw_blit_tile(
+    d: raw.DngDoc,
+    tile: raw.RawBuffer,
+    dx: u32,
+    dy: u32,
+    plane: u8,
+    mut dst: Vec<u8>,
+    elem: u64,
+) -> Result<(), raw.Error> {
+    let fw = d.meta.full_w
+    let fh = d.meta.full_h
+    let need_src = raw.checked_mul4(tile.width.to_u64(), tile.height.to_u64(), tile.planes.to_u64(), elem)?
+    if tile.data.len() < need_src {
+        return .Err(raw.raw_err(.Malformed, 0u64, "decoded tile buffer shorter than dimensions"))
+    }
+    if d.planar_config == 2u16 {
+        let sl = dst.slice_mut(0u64, dst.len())
+        return raw.blit_plane_into_chunky(
+            tile.data.view_of(), tile.width, tile.height,
+            mut sl, fw, fh, d.meta.planes, plane, dx, dy, elem,
+        )
+    }
+    if tile.planes != d.meta.planes {
+        return .Err(raw.raw_err(.Malformed, 0u64, "decoded tile plane count mismatch"))
+    }
+    if dx >= fw || dy >= fh { return .Ok(()) }
+    let cw = if tile.width < fw - dx { tile.width } else { fw - dx }
+    let ch = if tile.height < fh - dy { tile.height } else { fh - dy }
+    let px_b = d.meta.planes.to_u64() * elem
+    let copy_b = cw.to_u64() * px_b
+    let s_stride = tile.width.to_u64() * px_b
+    let d_stride = fw.to_u64() * px_b
+    let src_v = tile.data.view_of()
+    for y in 0u64..ch.to_u64() {
+        let so = y * s_stride
+        let doff = (dy.to_u64() + y) * d_stride + dx.to_u64() * px_b
+        let dsl = dst.slice_mut(doff, doff + copy_b)
+        let _ = std.slice.copy_bytes(mut dsl, src_v[so..so + copy_b])
+    }
+    .Ok(())
+}
+
+priv fn rw_build_open_res(
+    d: raw.DngDoc,
+    os: RwOpenState,
+    wb: Option<worker_proto.RawWbRes>,
+    wb_failed: bool,
+    str_cap: u64,
+    include_preview_list: bool,
+) -> worker_proto.RawOpenRes {
+    let m = d.meta
+    let fl: u32 = 0u32
+    if m.decode_supported { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_DECODE_SUPPORTED }
+    if os.decoded { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_DECODED }
+    if d.is_bigtiff { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_BIGTIFF }
+    if d.is_tiled { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_TILED }
+    if m.has_black_level { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_HAS_BLACK_LEVEL }
+    if os.used_masked_black { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_USED_MASKED_BLACK }
+    if m.has_as_shot_neutral { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_HAS_AS_SHOT_NEUTRAL }
+    if m.rejected_scene_gain_map { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_REJECTED_SCENE_GM }
+    if os.padded_rgba { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_PADDED_RGBA }
+    if os.op3_deferred { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_OP3_DEFERRED }
+    if wb_failed { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_WB_FAILED }
+    let as_xy: [f64; 2] = match m.as_shot_xy {
+        .Some(xy) => {
+            fl = fl | worker_proto.RAW_OPEN_RES_FLAG_HAS_AS_SHOT_XY
+            [rw_sf64(xy[0u64]), rw_sf64(xy[1u64])]
+        }
+        .None => [0.0; 2],
+    }
+    let blc = if m.black_level.len() < worker_proto.W3_MAX_RAW_BLACK_CELLS { m.black_level.len() } else { worker_proto.W3_MAX_RAW_BLACK_CELLS }
+    let bl: Vec<f32> = Vec.with_capacity(blc)
+    for i in 0u64..blc { bl.push(rw_sf32(m.black_level[i])) }
+
+    let gtm_local = 0u32
+    let gtm_wire: Option<worker_proto.RawGainTableWire> = match m.gain_table {
+        .Some(g) => {
+            fl = fl | worker_proto.RAW_OPEN_RES_FLAG_HAS_GAIN_TABLE
+            gtm_local = g.samples_ref.host_buf_id
+            .Some(worker_proto.RawGainTableWire {
+                version: g.version, data_type: g.data_type,
+                points_v: g.points_v, points_h: g.points_h, points_n: g.points_n,
+                spacing_v: rw_sf64(g.spacing_v), spacing_h: rw_sf64(g.spacing_h),
+                origin_v: rw_sf64(g.origin_v), origin_h: rw_sf64(g.origin_h),
+                weights: [rw_sf32(g.weights[0u64]), rw_sf32(g.weights[1u64]), rw_sf32(g.weights[2u64]), rw_sf32(g.weights[3u64]), rw_sf32(g.weights[4u64])],
+                gamma: rw_sf32(g.gamma), gain_min: rw_sf32(g.gain_min), gain_max: rw_sf32(g.gain_max),
+            })
+        }
+        .None => .None,
+    }
+    let best_p = rw_best_preview(m.previews.view_of())
+    if best_p is .Some(_) { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_HAS_BEST_PREVIEW }
+    if wb is .Some(_) { fl = fl | worker_proto.RAW_OPEN_RES_FLAG_HAS_WB }
+
+    let plist: Vec<worker_proto.RawPreviewWire> = []
+    if include_preview_list && !m.previews.is_empty() {
+        let cap = worker_proto.W3_MAX_RAW_OPEN_PREVIEWS
+        let start = if m.previews.len() > cap { m.previews.len() - cap } else { 0u64 }
+        for i in start..m.previews.len() {
+            plist.push(rw_preview_to_wire(m.previews[i]))
+        }
+    }
+
+    let trefs = worker_proto.RawTableRefsWire {
+        lin_table: m.lin_table_ref.host_buf_id,
+        black_delta_h: m.black_delta_h_ref.host_buf_id,
+        black_delta_v: m.black_delta_v_ref.host_buf_id,
+        masked_areas: m.masked_areas_ref.host_buf_id,
+        hsm: [
+            m.profile.hsm_data_refs[0u64].host_buf_id,
+            m.profile.hsm_data_refs[1u64].host_buf_id,
+            m.profile.hsm_data_refs[2u64].host_buf_id,
+        ],
+        look: m.profile.look_data_ref.host_buf_id,
+        tone_curve: m.profile.tone_curve_ref.host_buf_id,
+        gain_table: gtm_local,
+        opcodes1: m.opcodes1_ref.host_buf_id,
+        opcodes2: m.opcodes2_ref.host_buf_id,
+        opcodes3: m.opcodes3_ref.host_buf_id,
+    }
+    let np: [[f64; 2]; 4] = [
+        [rw_sf64(m.noise_profile[0u64][0u64]), rw_sf64(m.noise_profile[0u64][1u64])],
+        [rw_sf64(m.noise_profile[1u64][0u64]), rw_sf64(m.noise_profile[1u64][1u64])],
+        [rw_sf64(m.noise_profile[2u64][0u64]), rw_sf64(m.noise_profile[2u64][1u64])],
+        [rw_sf64(m.noise_profile[3u64][0u64]), rw_sf64(m.noise_profile[3u64][1u64])],
+    ]
+    let tpc = if m.previews.len() > 65_535u64 { 65_535u16 } else { m.previews.len().to_u16() }
+    let axc = if m.aux.len() > 65_535u64 { 65_535u16 } else { m.aux.len().to_u16() }
+    let aa = if os.decoded { os.active_area } else { m.active_area }
+    worker_proto.RawOpenRes {
+        flags: fl,
+        dng_version: m.dng_version,
+        dng_backward_version: m.dng_backward_version,
+        full_w: m.full_w,
+        full_h: m.full_h,
+        bits: m.bits,
+        planes: m.planes,
+        sample_fmt: rw_sfmt_to_u8(m.sample_fmt),
+        orientation: m.orientation,
+        compression: m.compression,
+        photometric: m.photometric,
+        colorimetric_ref: m.colorimetric_ref.to_u16(),
+        active_area: aa,
+        default_crop: [rw_sf64(m.default_crop[0u64]), rw_sf64(m.default_crop[1u64]), rw_sf64(m.default_crop[2u64]), rw_sf64(m.default_crop[3u64])],
+        user_crop: [rw_sf64(m.user_crop[0u64]), rw_sf64(m.user_crop[1u64]), rw_sf64(m.user_crop[2u64]), rw_sf64(m.user_crop[3u64])],
+        default_scale: [rw_sf64(m.default_scale[0u64]), rw_sf64(m.default_scale[1u64])],
+        cfa: rw_cfa_to_wire(m.cfa),
+        cfa_plane_color: m.cfa_plane_color,
+        cfa_plane_count: m.cfa_plane_count,
+        cfa_origin: os.cfa_origin,
+        black_dim: m.black_dim,
+        black_level: move bl,
+        white_level: [rw_sf32(m.white_level[0u64]), rw_sf32(m.white_level[1u64]), rw_sf32(m.white_level[2u64]), rw_sf32(m.white_level[3u64])],
+        linear_limit: rw_sf32(m.linear_limit),
+        clip_threshold: if os.decoded { rw_sf32(os.clip_threshold) } else { rw_sf32(m.linear_limit) },
+        analog_balance: [rw_sf64(m.analog_balance[0u64]), rw_sf64(m.analog_balance[1u64]), rw_sf64(m.analog_balance[2u64]), rw_sf64(m.analog_balance[3u64])],
+        as_shot_neutral_len: m.as_shot_neutral_len,
+        as_shot_neutral: [rw_sf64(m.as_shot_neutral[0u64]), rw_sf64(m.as_shot_neutral[1u64]), rw_sf64(m.as_shot_neutral[2u64]), rw_sf64(m.as_shot_neutral[3u64])],
+        as_shot_xy: as_xy,
+        baseline_ev: rw_sf64(m.baseline_ev),
+        noise_profile: np,
+        tile_w: m.tile_w,
+        tile_h: m.tile_h,
+        tile_count: m.tile_count,
+        opcode_counts: m.opcode_counts,
+        op3_applied: os.op3_stats.applied,
+        op3_skipped_preview: os.op3_stats.skipped_preview,
+        op3_skipped_fallback: os.op3_stats.skipped_fallback,
+        op3_deferred_warps: os.op3_stats.deferred_warps,
+        out_w: os.out_w,
+        out_h: os.out_h,
+        out_planes: os.out_planes,
+        out_sample_fmt: worker_proto.RAW_SFMT_F32,
+        total_preview_count: tpc,
+        aux_count: axc,
+        table_refs: trefs,
+        exif: rw_exif_to_wire(m.exif),
+        profile: rw_dcp_meta_to_wire(m.profile, str_cap),
+        gain_table: gtm_wire,
+        wb,
+        best_preview: best_p,
+        previews: move plist,
+        host_bufs: os.slots.clone(),
+        make: worker_proto.w3_trunc_utf8(m.make, str_cap),
+        model: worker_proto.w3_trunc_utf8(m.model, str_cap),
+        unique_model: worker_proto.w3_trunc_utf8(m.unique_model, str_cap),
+        lens_model: worker_proto.w3_trunc_utf8(m.lens_model, str_cap),
+        software: worker_proto.w3_trunc_utf8(m.software, str_cap),
+        copyright: worker_proto.w3_trunc_utf8(m.copyright, str_cap),
+        preview_only_reason: worker_proto.w3_trunc_utf8(m.preview_only_reason, str_cap),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cooperative job state machine (`RawWorker`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum RwOpenPhase {
+    Open
+    EmitTables
+    DecodeTiles
+    Prepare
+    EmitPlane
+    EmitClip
+    Finish
+}
+
+priv struct RwOpenState {
+    req: worker_proto.RawOpenReq
+    limits: raw.RawLimits
+    phase: RwOpenPhase = .Open
+    dng: Option<raw.DngDoc> = .None
+    table_idx: u64 = 0u64
+    tile_idx: u32 = 0u32
+    raw_buf: Vec<u8> = []
+    norm_img: Option<raw.F32Image> = .None
+    clipped: Vec<u8> = []
+    clip_threshold: f32 = 1.0f32
+    cfa_origin: [u8; 2] = [0u8; 2]
+    active_area: [u32; 4] = [0u32; 4]
+    used_masked_black: bool = false
+    op3_stats: raw.OpcodeStats = raw.OpcodeStats {}
+    op3_deferred: bool = false
+    decoded: bool = false
+    padded_rgba: bool = false
+    out_w: u32 = 0u32
+    out_h: u32 = 0u32
+    out_planes: u8 = 0u8
+    src_planes: u32 = 0u32
+    band_y: u32 = 0u32
+    band_idx: u32 = 0u32
+    next_emit_seq: u32 = 0u32
+    slots: Vec<worker_proto.W3HostBufSlot> = []
+    total_steps: u32 = 4u32
+    done_steps: u32 = 0u32
+}
+
+priv enum RwJobKind {
+    Probe(worker_proto.RawProbeReq)
+    Open(RwOpenState)
+    DecodeTile(worker_proto.RawDecodeTileReq)
+    SolveWb(worker_proto.RawSolveWbReq)
+    Write(worker_proto.RawWriteReq)
+}
+
+priv struct RwJob {
+    job_id: u32
+    payload_bytes: u64
+    scratch_failed: bool = false
+    kind: RwJobKind
+}
+
+/// Stateful, sans-I/O `raw` worker engine (`mod_id = 2`).
+pub struct RawWorker {
+    priv shell: worker_proto.WorkerShell
+    priv shell_ids: Vec<u32> = []
+    priv jobs: Vec<RwJob> = []
+    priv recent_cancelled: [u32; 16] = [0u32; 16]
+    priv cancel_cursor: u64 = 0u64
+}
+
+pub fn RawWorker.new(cfg: worker_proto.BdwInitCfg) -> RawWorker {
+    RawWorker { shell: worker_proto.WorkerShell.new(.Raw, cfg) }
+}
+
+priv fn rw_job_live_bytes(j: RwJob) -> u64 {
+    match j.kind {
+        .Open(os) => {
+            let acc = std.u64.saturating_add(j.payload_bytes, os.raw_buf.len())
+            acc = std.u64.saturating_add(acc, os.clipped.len())
+            if os.norm_img is .Some(im) {
+                acc = std.u64.saturating_add(acc, std.u64.saturating_mul(im.data.len(), 4u64))
+            }
+            if os.dng is .Some(d) {
+                acc = std.u64.saturating_add(acc, d.tables.total_bytes)
+            }
+            acc
+        }
+        _ => j.payload_bytes,
+    }
+}
+
+pub fn RawWorker.live_bytes(w: RawWorker) -> u64 {
+    let acc = w.shell.live_bytes()
+    for i in 0u64..w.jobs.len() {
+        acc = std.u64.saturating_add(acc, rw_job_live_bytes(w.jobs[i]))
+    }
+    acc
+}
+
+pub fn RawWorker.active_jobs(w: RawWorker) -> u64 {
+    w.shell.active_jobs() + w.jobs.len()
+}
+
+priv fn rw_find_job(w: RawWorker, job_id: u32) -> Option<u64> {
+    for i in 0u64..w.jobs.len() {
+        if w.jobs[i].job_id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rw_has_shell_id(w: RawWorker, job_id: u32) -> bool {
+    for i in 0u64..w.shell_ids.len() {
+        if w.shell_ids[i] == job_id { return true }
+    }
+    false
+}
+
+priv fn rw_drop_shell_id(mut w: RawWorker, job_id: u32) {
+    for i in 0u64..w.shell_ids.len() {
+        if w.shell_ids[i] == job_id {
+            let _ = w.shell_ids.swap_remove(i) catch { _ => 0u32 }
+            return
+        }
+    }
+}
+
+priv fn rw_clear_cancelled(mut w: RawWorker, job_id: u32) -> bool {
+    let found = false
+    for i in 0u64..RW_CANCEL_RING {
+        if w.recent_cancelled[i] == job_id {
+            w.recent_cancelled[i] = 0u32
+            found = true
+        }
+    }
+    found
+}
+
+priv fn rw_record_cancelled(mut w: RawWorker, job_id: u32) {
+    w.recent_cancelled[w.cancel_cursor] = job_id
+    w.cancel_cursor = (w.cancel_cursor + 1u64) % RW_CANCEL_RING
+}
+
+pub fn RawWorker.submit(
+    mut w: RawWorker,
+    job_id: u32,
+    op: u32,
+    flags: u32,
+    payload: [u8],
+) -> u32 needs { worker_proto.JobSink } {
+    if !worker_proto.is_raw_w3_op(op) {
+        if rw_find_job(w, job_id) is .Some(_) {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "duplicate job_id")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        let rc = w.shell.submit(job_id, op, flags, payload)
+        if rc == worker_proto.WORKER_STATUS_OK {
+            let _ = rw_clear_cancelled(mut w, job_id)
+            w.shell_ids.push(job_id)
+        }
+        return rc
+    }
+    if job_id == 0u32 {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "invalid job_id 0")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ worker_proto.BDWK_FLAG_MASK.to_u32())) != 0u32 {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "unknown submit flags")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if payload.len() > worker_proto.W3_MAX_FRAME_PAYLOAD_BYTES {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_WORKER_TOO_LARGE, "submit payload exceeds frame limit")
+        return worker_proto.WORKER_STATUS_TOO_LARGE
+    }
+    if (rw_find_job(w, job_id) is .Some(_)) || rw_has_shell_id(w, job_id) {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "duplicate job_id")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    if w.jobs.len() >= RW_MAX_JOBS {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "raw job queue full")
+        return worker_proto.WORKER_STATUS_OOM
+    }
+    let max_heap = w.shell.cfg.max_heap_bytes
+    if max_heap > 0u64 && std.u64.saturating_add(w.live_bytes(), payload.len()) > max_heap {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "raw memory budget exceeded")
+        return worker_proto.WORKER_STATUS_OOM
+    }
+
+    let kind: RwJobKind = if op == worker_proto.OP_RAW_PROBE {
+        let .Ok(req) = worker_proto.decode_raw_probe_req(payload) else {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed RawProbeReq payload")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        .Probe(move req)
+    } else if op == worker_proto.OP_RAW_OPEN_DNG {
+        let .Ok(req) = worker_proto.decode_raw_open_req(payload) else {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed RawOpenReq payload")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        let lim = rw_make_limits(max_heap, req.max_pixels, req.max_image_bytes, 0u64)
+        .Open(RwOpenState { req, limits: lim })
+    } else if op == worker_proto.OP_RAW_DECODE_TILE {
+        let .Ok(req) = worker_proto.decode_raw_decode_tile_req(payload) else {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed RawDecodeTileReq payload")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        .DecodeTile(req)
+    } else if op == worker_proto.OP_RAW_SOLVE_WB {
+        let .Ok(req) = worker_proto.decode_raw_solve_wb_req(payload) else {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed RawSolveWbReq payload")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        .SolveWb(move req)
+    } else {
+        let .Ok(req) = worker_proto.decode_raw_write_req(payload) else {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed RawWriteReq payload")
+            return worker_proto.WORKER_STATUS_BAD_ARG
+        }
+        .Write(move req)
+    }
+
+    let _ = rw_clear_cancelled(mut w, job_id)
+    w.jobs.push(RwJob { job_id, payload_bytes: payload.len(), kind: move kind })
+    worker_proto.WORKER_STATUS_OK
+}
+
+priv fn rw_run_probe(job_id: u32, req: worker_proto.RawProbeReq, max_heap: u64) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let lim = rw_make_limits(max_heap, 0u64, 0u64, 0u64)
+    let p = match raw.probe_store(req.in_file_id, req.ext_hint, lim) {
+        .Ok(v) => v,
+        .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+    }
+    let fl: u32 = 0u32
+    if p.is_bigtiff { fl = fl | worker_proto.RAW_PROBE_FLAG_BIGTIFF }
+    if p.is_linear { fl = fl | worker_proto.RAW_PROBE_FLAG_LINEAR }
+    if p.decode_supported { fl = fl | worker_proto.RAW_PROBE_FLAG_DECODE_SUPPORTED }
+    let rdo = 0u64
+    let rdl = 0u64
+    if p.raw_data_span is .Some(sp) {
+        fl = fl | worker_proto.RAW_PROBE_FLAG_HAS_RAW_SPAN
+        rdo = sp.offset
+        rdl = sp.len
+    }
+    let bp: Option<worker_proto.RawPreviewWire> = match p.best_preview() {
+        .Some(sp) => { fl = fl | worker_proto.RAW_PROBE_FLAG_HAS_BEST_PREVIEW; .Some(rw_preview_to_wire(sp)) }
+        .None => .None,
+    }
+    let pc = if p.previews.len() < worker_proto.W3_MAX_RAW_PREVIEWS { p.previews.len() } else { worker_proto.W3_MAX_RAW_PREVIEWS }
+    let previews: Vec<worker_proto.RawPreviewWire> = Vec.with_capacity(pc)
+    for i in 0u64..pc { previews.push(rw_preview_to_wire(p.previews[i])) }
+    let sc = worker_proto.W3_MAX_RAW_STR_BYTES
+    let res = worker_proto.RawProbeRes {
+        flags: fl,
+        format_ext: worker_proto.w3_trunc_utf8(p.format.ext(), 16u64),
+        width: p.width,
+        height: p.height,
+        bits: p.bits,
+        planes: p.planes,
+        orientation: p.orientation,
+        compression: p.compression,
+        dng_version: p.dng_version,
+        cfa: rw_cfa_to_wire(p.cfa),
+        raw_ifd_offset: p.raw_ifd_offset,
+        raw_data_offset: rdo,
+        raw_data_len: rdl,
+        bytes_read: p.bytes_read,
+        best_preview: bp,
+        previews: move previews,
+        exif: rw_exif_to_wire(p.exif),
+        make: worker_proto.w3_trunc_utf8(p.make, sc),
+        model: worker_proto.w3_trunc_utf8(p.model, sc),
+        lens_model: worker_proto.w3_trunc_utf8(p.lens_model, sc),
+        software: worker_proto.w3_trunc_utf8(p.software, sc),
+        preview_only_reason: worker_proto.w3_trunc_utf8(p.preview_only_reason, sc),
+    }
+    let .Ok(enc) = worker_proto.encode_raw_probe_res(res) else {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED, "encoded RawProbeRes exceeds cap")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+priv fn rw_finish_open(job_id: u32, mut os: RwOpenState) -> u32 needs { worker_proto.JobSink } {
+    let .Some(d) = std.mem.replace(mut os.dng, .None) else {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_RAW_IO, "missing opened DNG state")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let ab: [f64; 3] = [d.meta.analog_balance[0u64], d.meta.analog_balance[1u64], d.meta.analog_balance[2u64]]
+    let wb_failed = false
+    let wb: Option<worker_proto.RawWbRes> = match rw_solve_as_shot(d, ab) {
+        .Ok(v) => v,
+        .Err(_) => { wb_failed = true; .None }
+    }
+    let res = rw_build_open_res(d, os, wb, wb_failed, worker_proto.W3_RAW_META_STR_MAX, true)
+    let .Ok(enc) = worker_proto.encode_raw_open_res(res) else {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED, "encoded RawOpenRes exceeds cap")
+        return worker_proto.BDW_STEP_ERR
+    }
+    // Keep typical DngDoc.meta strictly < 4 KiB even when metadata strings are verbose.
+    if enc.len() >= worker_proto.W3_RAW_META_TARGET_BYTES && os.slots.len() <= 16u64 {
+        let tight = rw_build_open_res(d, os, wb, wb_failed, 32u64, false)
+        if worker_proto.encode_raw_open_res(tight) is .Ok(tenc) {
+            enc = move tenc
+        }
+    }
+    rw_emit_progress(job_id, os.total_steps, os.total_steps)
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+priv fn rw_step_open(
+    job_id: u32,
+    mut os: RwOpenState,
+    budget_ms: u32,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let meta_only = (os.req.flags & worker_proto.RAW_OPEN_FLAG_META_ONLY) != 0u32
+    let is_preview = (os.req.flags & worker_proto.RAW_OPEN_FLAG_IS_PREVIEW) != 0u32
+    let skip_tables = (os.req.flags & worker_proto.RAW_OPEN_FLAG_SKIP_TABLES) != 0u32
+    let skip_op3 = (os.req.flags & worker_proto.RAW_OPEN_FLAG_SKIP_OPCODES3) != 0u32
+    let emit_clip = (os.req.flags & worker_proto.RAW_OPEN_FLAG_EMIT_CLIP_MASK) != 0u32
+    let pad_rgba = (os.req.flags & worker_proto.RAW_OPEN_FLAG_PAD_RGBA) != 0u32
+    let t0 = worker_proto.JobSink.now_ms()
+
+    match os.phase {
+        .Open => {
+            let d = match raw.open_dng_store(os.req.in_file_id, os.limits) {
+                .Ok(v) => v,
+                .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+            if !meta_only {
+                if d.compression == raw.COMP_JXL {
+                    rw_emit_raw_err(job_id, raw.raw_err_code(
+                        .UnsupportedCompression, 0u64, raw.COMP_JXL,
+                        "JPEG XL compression (52546) is not supported; use embedded preview",
+                    ))
+                    return worker_proto.BDW_STEP_ERR
+                }
+                if !d.meta.decode_supported {
+                    let msg = if d.meta.preview_only_reason.is_empty() { "unsupported DNG compression" } else { d.meta.preview_only_reason }
+                    rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_UNSUPPORTED_COMPRESSION, msg)
+                    return worker_proto.BDW_STEP_ERR
+                }
+                if d.meta.full_w == 0u32 || d.meta.full_h == 0u32 || d.meta.planes == 0u8 || d.meta.tile_count == 0u32 {
+                    rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_MALFORMED, "DNG has empty dimensions or zero tiles")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                if d.tile_offsets.len() < d.meta.tile_count.to_u64() || d.tile_byte_counts.len() < d.meta.tile_count.to_u64() {
+                    rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_MALFORMED, "DNG tile index shorter than tile_count")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                let elem = d.meta.sample_fmt.byte_size()
+                let total_b = match raw.checked_mul4(d.meta.full_w.to_u64(), d.meta.full_h.to_u64(), d.meta.planes.to_u64(), elem) {
+                    .Ok(v) => v,
+                    .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+                }
+                let norm_b = match raw.checked_mul4(d.meta.full_w.to_u64(), d.meta.full_h.to_u64(), d.meta.planes.to_u64(), 4u64) {
+                    .Ok(v) => v,
+                    .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+                }
+                if total_b > os.limits.max_image_bytes || norm_b > os.limits.max_image_bytes {
+                    rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED, "decoded DNG exceeds max_image_bytes")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                if max_heap > 0u64 && std.u64.saturating_add(d.tables.total_bytes, std.u64.saturating_add(total_b, norm_b)) > max_heap {
+                    rw_emit_err(job_id, worker_proto.WORKER_STATUS_OOM, worker_proto.ERR_WORKER_OOM, "decoded DNG exceeds worker heap budget")
+                    return worker_proto.BDW_STEP_ERR
+                }
+            }
+            let tbl_cnt = if skip_tables { 0u64 } else { d.tables.blobs.len() }
+            let dec_cnt = if meta_only { 0u64 } else { d.meta.tile_count.to_u64() + 2u64 }
+            let tot = std.u64.saturating_add(1u64, std.u64.saturating_add(tbl_cnt, dec_cnt))
+            os.total_steps = if tot > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { tot.to_u32() }
+            os.done_steps = 1u32
+            os.phase = if !skip_tables && !d.tables.blobs.is_empty() {
+                .EmitTables
+            } else if !meta_only {
+                .DecodeTiles
+            } else {
+                .Finish
+            }
+            os.dng = .Some(move d)
+            rw_emit_progress(job_id, os.done_steps, os.total_steps)
+            if os.phase is .Finish {
+                return rw_finish_open(job_id, mut os)
+            }
+            worker_proto.BDW_STEP_MORE
+        }
+        .EmitTables => {
+            let .Some(d) = std.mem.replace(mut os.dng, .None) else {
+                rw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_RAW_IO, "missing DNG state")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let n = d.tables.blobs.len()
+            let paused = false
+            while os.table_idx < n {
+                if worker_proto.JobSink.is_cancelled(job_id) { return worker_proto.BDW_STEP_CANCELLED }
+                let i = os.table_idx
+                let blen = d.tables.blobs[i].bytes.len()
+                if blen > 0u64 {
+                    if os.slots.len() >= worker_proto.W3_MAX_RAW_HOST_BUFS {
+                        rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED, "too many host buffer slots")
+                        return worker_proto.BDW_STEP_ERR
+                    }
+                    let bp = match rw_emit_host_buf(job_id, d.tables.blobs[i].bytes.view_of()) {
+                        .Ok(v) => v,
+                        .Err((st, msg)) => {
+                            rw_emit_err(job_id, st, worker_proto.ERR_WORKER_SINK_FAILED, msg)
+                            return worker_proto.BDW_STEP_ERR
+                        }
+                    }
+                    os.slots.push(worker_proto.W3HostBufSlot {
+                        emit_seq: os.next_emit_seq,
+                        local_id: d.tables.blobs[i].host_buf_id,
+                        kind: rw_table_kind_to_u8(d.tables.blobs[i].kind),
+                        elem_count: d.tables.blobs[i].elem_count,
+                        byte_len: blen,
+                        y0: 0u32,
+                        row_count: 0u32,
+                    })
+                    os.next_emit_seq += 1u32
+                    if bp { paused = true }
+                }
+                os.table_idx = i + 1u64
+                os.done_steps = std.u32.saturating_add(os.done_steps, 1u32)
+                if paused { break }
+            }
+            if os.table_idx >= n {
+                os.phase = if meta_only { .Finish } else { .DecodeTiles }
+            }
+            os.dng = .Some(move d)
+            rw_emit_progress(job_id, os.done_steps, os.total_steps)
+            if (os.phase is .Finish) && !paused {
+                return rw_finish_open(job_id, mut os)
+            }
+            worker_proto.BDW_STEP_MORE
+        }
+        .DecodeTiles => {
+            let .Some(d) = std.mem.replace(mut os.dng, .None) else {
+                rw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_RAW_IO, "missing DNG state")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let elem = d.meta.sample_fmt.byte_size()
+            if os.raw_buf.is_empty() {
+                let total_b = d.meta.full_w.to_u64() * d.meta.full_h.to_u64() * d.meta.planes.to_u64() * elem
+                os.raw_buf = raw.zeroed_u8(total_b)
+            }
+            let max_this = if budget_ms <= 1u32 { 1u32 } else { RW_MAX_TILES_PER_STEP }
+            let done_this = 0u32
+            while os.tile_idx < d.meta.tile_count {
+                if worker_proto.JobSink.is_cancelled(job_id) { return worker_proto.BDW_STEP_CANCELLED }
+                let ti = os.tile_idx
+                let off = d.tile_offsets[ti.to_u64()]
+                let len = d.tile_byte_counts[ti.to_u64()]
+                if len > os.limits.max_tile_bytes {
+                    rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED, "compressed DNG tile exceeds max_tile_bytes")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                let tbuf = raw.zeroed_u8(len)
+                if len > 0u64 {
+                    let sl = tbuf.slice_mut(0u64, len)
+                    if worker_proto.read_exact_at(os.req.in_file_id, off, mut sl) is .Err(ie) {
+                        rw_emit_raw_err(job_id, raw.raw_from_io_err(ie, off))
+                        return worker_proto.BDW_STEP_ERR
+                    }
+                }
+                let (dx, dy, _tw, _th, plane) = match d.tile_geom(ti) {
+                    .Ok(g) => g,
+                    .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+                }
+                let tile = match raw.decode_dng_tile_bytes(d, ti, tbuf.view_of(), os.limits) {
+                    .Ok(tb) => tb,
+                    .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+                }
+                if tile.sample_fmt != d.meta.sample_fmt {
+                    rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_MALFORMED, "decoded tile sample format mismatch")
+                    return worker_proto.BDW_STEP_ERR
+                }
+                if rw_blit_tile(d, tile, dx, dy, plane, mut os.raw_buf, elem) is .Err(e) {
+                    rw_emit_raw_err(job_id, e)
+                    return worker_proto.BDW_STEP_ERR
+                }
+                os.tile_idx = ti + 1u32
+                done_this += 1u32
+                os.done_steps = std.u32.saturating_add(os.done_steps, 1u32)
+                if done_this >= max_this { break }
+                if worker_proto.JobSink.now_ms() - t0 >= budget_ms.to_f64() { break }
+            }
+            if os.tile_idx >= d.meta.tile_count {
+                os.phase = .Prepare
+            }
+            os.dng = .Some(move d)
+            rw_emit_progress(job_id, os.done_steps, os.total_steps)
+            worker_proto.BDW_STEP_MORE
+        }
+        .Prepare => {
+            let .Some(d) = std.mem.replace(mut os.dng, .None) else {
+                rw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_RAW_IO, "missing DNG state")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let rdata = std.mem.replace(mut os.raw_buf, [])
+            let rbuf = raw.RawBuffer {
+                width: d.meta.full_w,
+                height: d.meta.full_h,
+                planes: d.meta.planes,
+                bits: d.meta.bits,
+                sample_fmt: d.meta.sample_fmt,
+                data: move rdata,
+            }
+            let norm = match raw.prepare_dng_linear(d, rbuf, is_preview, os.limits) {
+                .Ok(n) => n,
+                .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+            // Drop raw sensor buffer and already-emitted table bytes to reclaim RAM.
+            rbuf.data = []
+            d.tables.blobs = []
+            d.tables.total_bytes = 0u64
+
+            if !skip_op3 && !d.opcodes3.is_empty() {
+                if rw_can_apply_op3_now(d, norm.image.planes) {
+                    match raw.apply_dng_opcodes3(d, mut norm.image, is_preview, true, os.limits) {
+                        .Ok(st) => { os.op3_stats = st }
+                        .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+                    }
+                } else {
+                    os.op3_deferred = true
+                }
+            }
+            if norm.image.planes == 0u32 || norm.image.planes > 255u32 {
+                rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_MALFORMED, "invalid normalized plane count")
+                return worker_proto.BDW_STEP_ERR
+            }
+            os.clip_threshold = norm.clip_threshold
+            os.cfa_origin = norm.cfa_origin
+            os.active_area = norm.active_area
+            os.used_masked_black = norm.used_masked_black
+            os.out_w = norm.image.width
+            os.out_h = norm.image.height
+            os.src_planes = norm.image.planes
+            os.padded_rgba = pad_rgba && norm.image.planes == 3u32
+            os.out_planes = if os.padded_rgba { 4u8 } else { norm.image.planes.to_u8() }
+            if emit_clip {
+                if norm.clipped.len() == norm.image.data.len() {
+                    os.clipped = std.mem.replace(mut norm.clipped, [])
+                } else {
+                    // TrimBounds in OpcodeList3 changed image dimensions; rebuild mask.
+                    let cm = raw.zeroed_u8(norm.image.data.len())
+                    let thr = norm.clip_threshold
+                    for i in 0u64..norm.image.data.len() {
+                        if norm.image.data[i] >= thr { cm[i] = 1u8 }
+                    }
+                    os.clipped = move cm
+                }
+            }
+            os.norm_img = .Some(std.mem.replace(mut norm.image, raw.F32Image { width: 0u32, height: 0u32, planes: 0u32, data: [] }))
+            os.decoded = true
+            os.band_y = 0u32
+            os.band_idx = 0u32
+            os.phase = .EmitPlane
+            os.done_steps = std.u32.saturating_add(os.done_steps, 1u32)
+            os.dng = .Some(move d)
+            rw_emit_progress(job_id, os.done_steps, os.total_steps)
+            worker_proto.BDW_STEP_MORE
+        }
+        .EmitPlane => {
+            let .Some(im) = std.mem.replace(mut os.norm_img, .None) else {
+                rw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_RAW_IO, "missing normalized image")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let w64 = im.width.to_u64()
+            let sp = im.planes.to_u64()
+            let dp = os.out_planes.to_u64()
+            let row_bytes = std.u64.saturating_mul(std.u64.saturating_mul(w64, dp), 4u64)
+            if row_bytes == 0u64 || row_bytes > worker_proto.MAX_HOST_BUF_BYTES {
+                rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED, "single RAW row exceeds 64 MiB host buffer cap")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let band_cap = if row_bytes > worker_proto.RAW_PLANE_BAND_MAX_BYTES { row_bytes } else { worker_proto.RAW_PLANE_BAND_MAX_BYTES }
+            let max_rows = band_cap / row_bytes
+            let rem_rows = (im.height - os.band_y).to_u64()
+            let rows = if rem_rows < max_rows { rem_rows } else { max_rows }
+            if os.slots.len() >= worker_proto.W3_MAX_RAW_HOST_BUFS {
+                rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED, "too many RAW plane host buffer bands")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let blen = rows * row_bytes
+            let buf = std.bytes.Bytes.with_capacity(blen)
+            let y0 = os.band_y
+            let one_bits = std.f32.to_bits(1.0f32)
+            if os.padded_rgba {
+                let s_row = w64 * 3u64
+                for ry in 0u64..rows {
+                    let base = (y0.to_u64() + ry) * s_row
+                    for x in 0u64..w64 {
+                        let p = base + x * 3u64
+                        buf.push_u32_le(std.f32.to_bits(rw_sf32(im.data[p])))
+                        buf.push_u32_le(std.f32.to_bits(rw_sf32(im.data[p + 1u64])))
+                        buf.push_u32_le(std.f32.to_bits(rw_sf32(im.data[p + 2u64])))
+                        buf.push_u32_le(one_bits)
+                    }
+                }
+            } else {
+                let start = y0.to_u64() * w64 * sp
+                let cnt = rows * w64 * sp
+                for i in start..(start + cnt) {
+                    buf.push_u32_le(std.f32.to_bits(rw_sf32(im.data[i])))
+                }
+            }
+            let bp = match rw_emit_host_buf(job_id, buf.view_of()) {
+                .Ok(v) => v,
+                .Err((st, msg)) => {
+                    rw_emit_err(job_id, st, worker_proto.ERR_WORKER_SINK_FAILED, msg)
+                    return worker_proto.BDW_STEP_ERR
+                }
+            }
+            let rows_u32 = rows.to_u32()
+            os.slots.push(worker_proto.W3HostBufSlot {
+                emit_seq: os.next_emit_seq,
+                local_id: worker_proto.RAW_LOCAL_ID_PLANE_BASE + os.band_idx,
+                kind: worker_proto.W3_HBUF_RAW_PLANE_F32,
+                elem_count: rows * w64 * dp,
+                byte_len: blen,
+                y0,
+                row_count: rows_u32,
+            })
+            os.next_emit_seq += 1u32
+            os.band_idx += 1u32
+            os.band_y = y0 + rows_u32
+            if os.band_y < im.height {
+                os.norm_img = .Some(move im)
+                return worker_proto.BDW_STEP_MORE
+            }
+            // Release normalized float buffer.
+            os.band_y = 0u32
+            os.band_idx = 0u32
+            if emit_clip && !os.clipped.is_empty() {
+                os.phase = .EmitClip
+                return worker_proto.BDW_STEP_MORE
+            }
+            os.phase = .Finish
+            if bp { return worker_proto.BDW_STEP_MORE }
+            rw_finish_open(job_id, mut os)
+        }
+        .EmitClip => {
+            let w64 = os.out_w.to_u64()
+            let sp = os.src_planes.to_u64()
+            let row_bytes = std.u64.saturating_mul(w64, sp)
+            if row_bytes == 0u64 || row_bytes > worker_proto.MAX_HOST_BUF_BYTES {
+                os.clipped = []
+                os.phase = .Finish
+                return rw_finish_open(job_id, mut os)
+            }
+            let band_cap = if row_bytes > worker_proto.RAW_PLANE_BAND_MAX_BYTES { row_bytes } else { worker_proto.RAW_PLANE_BAND_MAX_BYTES }
+            let max_rows = band_cap / row_bytes
+            let rem_rows = (os.out_h - os.band_y).to_u64()
+            let rows = if rem_rows < max_rows { rem_rows } else { max_rows }
+            if os.slots.len() >= worker_proto.W3_MAX_RAW_HOST_BUFS {
+                rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED, "too many clip mask host buffer bands")
+                return worker_proto.BDW_STEP_ERR
+            }
+            let y0 = os.band_y
+            let start = y0.to_u64() * row_bytes
+            let blen = rows * row_bytes
+            let bp = match rw_emit_host_buf(job_id, os.clipped.view_of()[start..start + blen]) {
+                .Ok(v) => v,
+                .Err((st, msg)) => {
+                    rw_emit_err(job_id, st, worker_proto.ERR_WORKER_SINK_FAILED, msg)
+                    return worker_proto.BDW_STEP_ERR
+                }
+            }
+            let rows_u32 = rows.to_u32()
+            os.slots.push(worker_proto.W3HostBufSlot {
+                emit_seq: os.next_emit_seq,
+                local_id: worker_proto.RAW_LOCAL_ID_CLIP_BASE + os.band_idx,
+                kind: worker_proto.W3_HBUF_RAW_CLIP_U8,
+                elem_count: blen,
+                byte_len: blen,
+                y0,
+                row_count: rows_u32,
+            })
+            os.next_emit_seq += 1u32
+            os.band_idx += 1u32
+            os.band_y = y0 + rows_u32
+            if os.band_y < os.out_h {
+                return worker_proto.BDW_STEP_MORE
+            }
+            os.clipped = []
+            os.phase = .Finish
+            if bp { return worker_proto.BDW_STEP_MORE }
+            rw_finish_open(job_id, mut os)
+        }
+        .Finish => rw_finish_open(job_id, mut os),
+    }
+}
+
+priv fn rw_run_decode_tile(
+    job_id: u32,
+    req: worker_proto.RawDecodeTileReq,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let tcap = if req.max_tile_bytes == 0u64 || req.max_tile_bytes > worker_proto.MAX_HOST_BUF_BYTES {
+        worker_proto.MAX_HOST_BUF_BYTES
+    } else {
+        req.max_tile_bytes
+    }
+    let lim = rw_make_limits(max_heap, 0u64, 0u64, tcap)
+    let d = match raw.open_dng_store(req.in_file_id, lim) {
+        .Ok(v) => v,
+        .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+    }
+    if d.compression == raw.COMP_JXL {
+        rw_emit_raw_err(job_id, raw.raw_err_code(
+            .UnsupportedCompression, 0u64, raw.COMP_JXL,
+            "JPEG XL compression (52546) is not supported; use embedded preview",
+        ))
+        return worker_proto.BDW_STEP_ERR
+    }
+    let (dx, dy, _tw, _th, plane) = match d.tile_geom(req.tile_idx) {
+        .Ok(g) => g,
+        .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+    }
+    let ti = req.tile_idx.to_u64()
+    if ti >= d.tile_offsets.len() || ti >= d.tile_byte_counts.len() {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_MALFORMED, "tile index out of bounds")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let off = d.tile_offsets[ti]
+    let len = d.tile_byte_counts[ti]
+    if len > lim.max_tile_bytes {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED, "compressed tile exceeds max_tile_bytes")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let tbuf = raw.zeroed_u8(len)
+    if len > 0u64 {
+        let sl = tbuf.slice_mut(0u64, len)
+        if worker_proto.read_exact_at(req.in_file_id, off, mut sl) is .Err(ie) {
+            rw_emit_raw_err(job_id, raw.raw_from_io_err(ie, off))
+            return worker_proto.BDW_STEP_ERR
+        }
+    }
+    let tile = match raw.decode_dng_tile_bytes(d, req.tile_idx, tbuf.view_of(), lim) {
+        .Ok(tb) => tb,
+        .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+    }
+    let blen = tile.data.len()
+    if rw_emit_host_buf(job_id, tile.data.view_of()) is .Err((st, msg)) {
+        rw_emit_err(job_id, st, worker_proto.ERR_WORKER_SINK_FAILED, msg)
+        return worker_proto.BDW_STEP_ERR
+    }
+    let slot = worker_proto.W3HostBufSlot {
+        emit_seq: 0u32,
+        local_id: worker_proto.RAW_LOCAL_ID_TILE,
+        kind: worker_proto.W3_HBUF_RAW_TILE,
+        elem_count: tile.sample_count(),
+        byte_len: blen,
+        y0: dy,
+        row_count: tile.height,
+    }
+    let res = worker_proto.RawDecodeTileRes {
+        tile_idx: req.tile_idx,
+        dst_x: dx,
+        dst_y: dy,
+        width: tile.width,
+        height: tile.height,
+        plane_idx: plane,
+        planes: tile.planes,
+        bits: tile.bits,
+        sample_fmt: rw_sfmt_to_u8(tile.sample_fmt),
+        slot,
+    }
+    let .Ok(enc) = worker_proto.encode_raw_decode_tile_res(res) else {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_RAW_IO, "failed encoding RawDecodeTileRes")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+priv fn rw_run_solve_wb(
+    job_id: u32,
+    req: worker_proto.RawSolveWbReq,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    let lim = rw_make_limits(max_heap, 0u64, 0u64, 0u64)
+    let file_is_dcp = (req.flags & worker_proto.RAW_WB_FLAG_FILE_IS_DCP) != 0u8
+    let use_req_ab = (req.flags & worker_proto.RAW_WB_FLAG_USE_REQ_AB) != 0u8
+    let ab = req.analog_balance
+
+    if req.mode == worker_proto.RAW_WB_MODE_AS_SHOT {
+        if req.in_file_id == 0u32 || file_is_dcp {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_INVALID_INPUT, "AS_SHOT mode requires a DNG in_file_id")
+            return worker_proto.BDW_STEP_ERR
+        }
+        let d = match raw.open_dng_store(req.in_file_id, lim) {
+            .Ok(v) => v,
+            .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+        }
+        if !use_req_ab {
+            ab = [d.meta.analog_balance[0u64], d.meta.analog_balance[1u64], d.meta.analog_balance[2u64]]
+        }
+        if req.profile is .Some(pw) {
+            d.profile = rw_dcp_from_wire(pw)
+        }
+        let wb_opt = match rw_solve_as_shot(d, ab) {
+            .Ok(v) => v,
+            .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+        }
+        let .Some(wb) = wb_opt else {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_INVALID_INPUT, "DNG lacks as-shot white balance or valid DCP illuminants")
+            return worker_proto.BDW_STEP_ERR
+        }
+        let .Ok(enc) = worker_proto.encode_raw_wb_res(wb) else {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_MALFORMED, "non-finite WB result")
+            return worker_proto.BDW_STEP_ERR
+        }
+        let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+        return if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+    }
+
+    let prof: raw.DcpProfile = if req.profile is .Some(pw) {
+        rw_dcp_from_wire(pw)
+    } else if file_is_dcp {
+        match raw.parse_dcp_store(req.in_file_id, lim) {
+            .Ok(p) => p,
+            .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+        }
+    } else {
+        let d = match raw.open_dng_store(req.in_file_id, lim) {
+            .Ok(v) => v,
+            .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+        }
+        if !use_req_ab {
+            ab = [d.meta.analog_balance[0u64], d.meta.analog_balance[1u64], d.meta.analog_balance[2u64]]
+        }
+        move d.profile
+    }
+    if prof.illum_count == 0u8 {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_INVALID_INPUT, "DCP profile has zero illuminants")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let solved = if req.mode == worker_proto.RAW_WB_MODE_NEUTRAL {
+        raw.solve_dcp_wb(prof, ab, req.neutral)
+    } else if req.mode == worker_proto.RAW_WB_MODE_XY {
+        raw.dcp_matrix_for_xy(prof, ab, req.xy)
+    } else {
+        raw.dcp_matrix_for_cct(prof, ab, req.cct, req.tint)
+    }
+    let r = match solved {
+        .Ok(v) => v,
+        .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+    }
+    let .Some(wb) = rw_wb_to_wire(r) else {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_MALFORMED, "non-finite WB result")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let .Ok(enc) = worker_proto.encode_raw_wb_res(wb) else {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_MALFORMED, "failed encoding RawWbRes")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+priv fn rw_run_write_dng(
+    job_id: u32,
+    req: worker_proto.RawWriteReq,
+    max_heap: u64,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    // 1. Refuse overwriting any input file_id.
+    if (req.pixel_file_id != 0u32 && req.out_file_id == req.pixel_file_id)
+        || (req.src_dng_file_id != 0u32 && req.out_file_id == req.src_dng_file_id)
+        || (req.dcp_file_id != 0u32 && req.out_file_id == req.dcp_file_id)
+    {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_INVALID_INPUT, "refusing to overwrite input RAW/pixel/DCP file")
+        return worker_proto.BDW_STEP_ERR
+    }
+    // 2. Enforce EmbedPolicy.EmbedNever (2) immediately on inline profile BEFORE any I/O.
+    if req.profile is .Some(pw) {
+        if !pw.embed_policy.can_embed_when_used() {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_EMBED_FORBIDDEN, "profile EmbedPolicy is EmbedNever (2); cannot embed in DNG")
+            return worker_proto.BDW_STEP_ERR
+        }
+    }
+    let lim = rw_make_limits(max_heap, 0u64, req.max_image_bytes, 0u64)
+    let copy_src_prof = (req.flags & worker_proto.RAW_WRITE_FLAG_COPY_SRC_PROFILE) != 0u32
+    let need_src_doc = req.pixel_file_id == 0u32 || (copy_src_prof && (req.profile is .None) && req.dcp_file_id == 0u32)
+    let src_doc: Option<raw.DngDoc> = if need_src_doc {
+        if req.src_dng_file_id == 0u32 {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_INVALID_INPUT, "missing src_dng_file_id")
+            return worker_proto.BDW_STEP_ERR
+        }
+        match raw.open_dng_store(req.src_dng_file_id, lim) {
+            .Ok(d) => .Some(move d),
+            .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+        }
+    } else {
+        .None
+    }
+
+    // 3. Resolve profile & strictly enforce EmbedPolicy.EmbedNever (2).
+    let prof_opt: Option<raw.DcpProfile> = if req.profile is .Some(pw) {
+        .Some(rw_dcp_from_wire(pw))
+    } else if req.dcp_file_id != 0u32 {
+        match raw.parse_dcp_store(req.dcp_file_id, lim) {
+            .Ok(p) => .Some(move p),
+            .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+        }
+    } else if copy_src_prof {
+        match src_doc {
+            .Some(sd) => .Some(sd.profile.clone_profile()),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if prof_opt is .Some(p) {
+        if !p.can_embed() {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_EMBED_FORBIDDEN, "profile EmbedPolicy is EmbedNever (2); cannot embed in DNG")
+            return worker_proto.BDW_STEP_ERR
+        }
+    }
+
+    // 4. Verify destination is writable before allocating pixel buffers.
+    let rw = match worker_proto.ByteStore.is_writable(req.out_file_id) {
+        .Ok(v) => v,
+        .Err(ie) => {
+            rw_emit_err(job_id, ie.to_worker_status(), worker_proto.ERR_RAW_IO, "checking destination DNG writability")
+            return worker_proto.BDW_STEP_ERR
+        }
+    }
+    if !rw {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_RAW_INVALID_INPUT, "destination file is not writable")
+        return worker_proto.BDW_STEP_ERR
+    }
+
+    // 5. Load or decode pixel bytes.
+    let w = req.width
+    let h = req.height
+    let planes = req.planes
+    let bits = req.bits
+    let is_float = (req.flags & worker_proto.RAW_WRITE_FLAG_IS_FLOAT) != 0u32
+    let cfa = rw_cfa_from_wire(req.cfa)
+    let pixels: Vec<u8> = if req.pixel_file_id != 0u32 {
+        let fsz = match worker_proto.ByteStore.size(req.pixel_file_id) {
+            .Ok(s) => s,
+            .Err(ie) => { rw_emit_raw_err(job_id, raw.raw_from_io_err(ie, 0u64)); return worker_proto.BDW_STEP_ERR }
+        }
+        if req.pixel_offset > fsz {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_TRUNCATED, "pixel_offset past end of file")
+            return worker_proto.BDW_STEP_ERR
+        }
+        let plen = if req.pixel_len == 0u64 { fsz - req.pixel_offset } else { req.pixel_len }
+        if plen > fsz - req.pixel_offset {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_TRUNCATED, "pixel_len extends past end of file")
+            return worker_proto.BDW_STEP_ERR
+        }
+        if plen > lim.max_image_bytes {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_TOO_LARGE, worker_proto.ERR_RAW_LIMIT_EXCEEDED, "pixel buffer exceeds max_image_bytes")
+            return worker_proto.BDW_STEP_ERR
+        }
+        let buf = raw.zeroed_u8(plen)
+        if plen > 0u64 {
+            let sl = buf.slice_mut(0u64, plen)
+            if worker_proto.read_exact_at(req.pixel_file_id, req.pixel_offset, mut sl) is .Err(ie) {
+                rw_emit_raw_err(job_id, raw.raw_from_io_err(ie, req.pixel_offset))
+                return worker_proto.BDW_STEP_ERR
+            }
+        }
+        move buf
+    } else {
+        let .Some(sd) = src_doc else {
+            rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_RAW_INVALID_INPUT, "missing source DNG")
+            return worker_proto.BDW_STEP_ERR
+        }
+        let rbuf = match raw.decode_dng_raw_store(sd, req.src_dng_file_id, lim) {
+            .Ok(b) => b,
+            .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+        }
+        if (req.flags & worker_proto.RAW_WRITE_FLAG_LINEAR_FROM_SRC) != 0u32 {
+            let norm = match raw.prepare_dng_linear(sd, rbuf, false, lim) {
+                .Ok(n) => n,
+                .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+            }
+            w = norm.image.width
+            h = norm.image.height
+            planes = norm.image.planes.to_u8()
+            is_float = true
+            if bits != 16u8 && bits != 24u8 && bits != 32u8 { bits = 32u8 }
+            let bb = std.bytes.Bytes.with_capacity(norm.image.data.len() * 4u64)
+            for i in 0u64..norm.image.data.len() {
+                bb.push_u32_le(std.f32.to_bits(rw_sf32(norm.image.data[i])))
+            }
+            if cfa.kind is .None { cfa = sd.meta.cfa }
+            std.bytes.Bytes.into_vec(move bb)
+        } else {
+            w = rbuf.width
+            h = rbuf.height
+            planes = rbuf.planes
+            bits = rbuf.bits
+            is_float = rbuf.sample_fmt.is_float()
+            if cfa.kind is .None { cfa = sd.meta.cfa }
+            if rbuf.sample_fmt is .F16 {
+                // write_dng expects f32 LE when is_float == true.
+                let cnt = rbuf.sample_count()
+                let bb = std.bytes.Bytes.with_capacity(cnt * 4u64)
+                for i in 0u64..cnt {
+                    bb.push_u32_le(std.f32.to_bits(rw_sf32(rbuf.sample_f64(i).to_f32())))
+                }
+                std.bytes.Bytes.into_vec(move bb)
+            } else {
+                move rbuf.data
+            }
+        }
+    }
+
+    let comp: raw.DngCompression = match req.compression {
+        1u8 => .Deflate,
+        2u8 => .LosslessJpeg,
+        _ => .Uncompressed,
+    }
+    let cref: raw.ColorimetricRef = match raw.ColorimetricRef.from_u16(req.colorimetric_ref) {
+        .Some(c) => c,
+        .None => .SceneReferred,
+    }
+    let order: tiff_ifd.ByteOrder = if (req.flags & worker_proto.RAW_WRITE_FLAG_BIG_ENDIAN) != 0u32 { .Big } else { .Little }
+    let force_bt = (req.flags & worker_proto.RAW_WRITE_FLAG_FORCE_BIGTIFF) != 0u32
+    let has_prof = prof_opt is .Some(_)
+    let spec = raw.DngWriteSpec {
+        width: w,
+        height: h,
+        planes,
+        bits,
+        is_float,
+        compression: comp,
+        deflate_level: req.deflate_level,
+        deflate_predictor: req.deflate_predictor,
+        ljpeg_predictor: req.ljpeg_predictor,
+        tile_w: req.tile_w,
+        tile_h: req.tile_h,
+        force_bigtiff: force_bt,
+        order,
+        dng_version: req.dng_version,
+        make: req.make.clone(),
+        model: req.model.clone(),
+        unique_model: req.unique_model.clone(),
+        software: req.software.clone(),
+        copyright: req.copyright.clone(),
+        orientation: raw.sanitize_orientation(req.orientation.to_u64()),
+        cfa,
+        colorimetric_ref: cref,
+        active_area: if (req.flags & worker_proto.RAW_WRITE_FLAG_HAS_ACTIVE_AREA) != 0u32 { .Some(req.active_area) } else { .None },
+        default_crop: if (req.flags & worker_proto.RAW_WRITE_FLAG_HAS_DEFAULT_CROP) != 0u32 { .Some(req.default_crop) } else { .None },
+        default_scale: req.default_scale,
+        black_dim: req.black_dim,
+        black_level: req.black_level.clone(),
+        white_level: req.white_level.clone(),
+        linear_limit: req.linear_limit,
+        analog_balance: req.analog_balance,
+        as_shot_neutral: if (req.flags & worker_proto.RAW_WRITE_FLAG_HAS_AS_SHOT_NEUTRAL) != 0u32 { .Some(req.as_shot_neutral) } else { .None },
+        as_shot_xy: if (req.flags & worker_proto.RAW_WRITE_FLAG_HAS_AS_SHOT_XY) != 0u32 { .Some(req.as_shot_xy) } else { .None },
+        baseline_ev: req.baseline_ev,
+        profile: move prof_opt,
+    }
+    let guard: Option<u32> = if req.src_dng_file_id != 0u32 {
+        .Some(req.src_dng_file_id)
+    } else if req.pixel_file_id != 0u32 {
+        .Some(req.pixel_file_id)
+    } else {
+        .None
+    }
+    let written = match raw.write_dng_to_store(spec, pixels.view_of(), req.out_file_id, guard) {
+        .Ok(n) => n,
+        .Err(e) => { rw_emit_raw_err(job_id, e); return worker_proto.BDW_STEP_ERR }
+    }
+    let rfl: u8 = (if force_bt || written > 0xFFFF_FFFFu64 { worker_proto.RAW_WRITE_RES_FLAG_BIGTIFF } else { 0u8 })
+        | (if has_prof { worker_proto.RAW_WRITE_RES_FLAG_HAS_PROFILE } else { 0u8 })
+    let res = worker_proto.RawWriteRes { bytes_written: written, width: w, height: h, planes, bits, flags: rfl }
+    let .Ok(enc) = worker_proto.encode_raw_write_res(res) else {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_ERR, worker_proto.ERR_RAW_IO, "failed encoding RawWriteRes")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let st = worker_proto.JobSink.emit(worker_proto.BDW_EMIT_DONE, job_id, enc.view_of())
+    if st.is_ok_or_bp() { worker_proto.BDW_STEP_DONE } else { worker_proto.BDW_STEP_ERR }
+}
+
+pub fn RawWorker.step(
+    mut w: RawWorker,
+    job_id: u32,
+    budget_ms: u32,
+) -> u32 needs { worker_proto.ByteStore, worker_proto.JobSink } {
+    if rw_clear_cancelled(mut w, job_id) {
+        return worker_proto.BDW_STEP_CANCELLED
+    }
+    let .Some(idx) = rw_find_job(w, job_id) else {
+        let rc = w.shell.step(job_id, budget_ms)
+        if rc == worker_proto.BDW_STEP_DONE || rc == worker_proto.BDW_STEP_ERR || rc == worker_proto.BDW_STEP_CANCELLED {
+            rw_drop_shell_id(mut w, job_id)
+        }
+        return rc
+    }
+    let job = w.jobs.swap_remove(idx) catch { _ => return worker_proto.BDW_STEP_ERR }
+    if worker_proto.JobSink.is_cancelled(job_id) {
+        return worker_proto.BDW_STEP_CANCELLED
+    }
+    if job.scratch_failed {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_IO, worker_proto.ERR_WORKER_SCRATCH_FAILED, "scratch operation failed")
+        return worker_proto.BDW_STEP_ERR
+    }
+    let max_heap = w.shell.cfg.max_heap_bytes
+    let pbytes = job.payload_bytes
+    match move job.kind {
+        .Probe(req) => rw_run_probe(job_id, req, max_heap),
+        .Open(os) => {
+            let rc = rw_step_open(job_id, mut os, budget_ms, max_heap)
+            if rc == worker_proto.BDW_STEP_MORE {
+                w.jobs.push(RwJob { job_id, payload_bytes: pbytes, kind: .Open(move os) })
+            }
+            rc
+        }
+        .DecodeTile(req) => rw_run_decode_tile(job_id, req, max_heap),
+        .SolveWb(req) => rw_run_solve_wb(job_id, req, max_heap),
+        .Write(req) => rw_run_write_dng(job_id, req, max_heap),
+    }
+}
+
+pub fn RawWorker.feed(
+    mut w: RawWorker,
+    job_id: u32,
+    kind: u32,
+    payload: [u8],
+) -> u32 needs { worker_proto.JobSink } {
+    if worker_proto.validate_bdw_feed(kind, payload) is .Err(_) {
+        rw_emit_err(job_id, worker_proto.WORKER_STATUS_BAD_ARG, worker_proto.ERR_WORKER_BAD_ARG, "malformed bdw_feed payload")
+        return worker_proto.WORKER_STATUS_BAD_ARG
+    }
+    let .Some(idx) = rw_find_job(w, job_id) else {
+        return w.shell.feed(job_id, kind, payload)
+    }
+    if kind == worker_proto.BDW_FEED_SCRATCH_FAIL {
+        w.jobs[idx].scratch_failed = true
+    }
+    worker_proto.WORKER_STATUS_OK
+}
+
+pub fn RawWorker.cancel(mut w: RawWorker, job_id: u32) -> u32 {
+    if rw_find_job(w, job_id) is .Some(idx) {
+        let _ = w.jobs.swap_remove(idx) catch { _ => return worker_proto.WORKER_STATUS_NOT_FOUND }
+        rw_record_cancelled(mut w, job_id)
+        return worker_proto.WORKER_STATUS_OK
+    }
+    let rc = w.shell.cancel(job_id)
+    if rc == worker_proto.WORKER_STATUS_OK {
+        rw_drop_shell_id(mut w, job_id)
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv struct RwTestEvt {
+    kind: u32
+    job_id: u32
+    payload: Vec<u8>
+}
+
+priv struct RwTestSink {
+    now: f64 = 10.0
+    bp_remaining: u32 = 0u32
+    events: Vec<RwTestEvt> = []
+}
+
+priv layer RwTestSinkLayer(h: u64): worker_proto.JobSink {
+    fn now_ms() -> f64 {
+        let .Some(s) = std.hot.try_box_take<RwTestSink>(h) else { return 0.0 }
+        let t = s.now
+        s.now = t + 0.5
+        let _ = std.hot.try_box_put<RwTestSink>(h, move s)
+        t
+    }
+    fn rand_u64() -> u64 { 0x1234_5678_9ABC_DEF0u64 }
+    fn is_cancelled(_job_id: u32) -> bool { false }
+    fn emit(kind: u32, job_id: u32, payload: [u8]) -> worker_proto.EmitStatus {
+        let .Some(s) = std.hot.try_box_take<RwTestSink>(h) else { return .Err }
+        s.events.push(RwTestEvt { kind, job_id, payload: rw_copy_vec(payload) })
+        let st: worker_proto.EmitStatus = if kind == worker_proto.BDW_EMIT_HOST_BUF_PUT && s.bp_remaining > 0u32 {
+            s.bp_remaining -= 1u32
+            .Backpressure
+        } else {
+            .Ok
+        }
+        let _ = std.hot.try_box_put<RwTestSink>(h, move s)
+        st
+    }
+}
+
+priv fn rw_test_take(h: u64) -> Vec<RwTestEvt> {
+    let .Some(s) = std.hot.try_box_take<RwTestSink>(h) else { return [] }
+    let out = std.mem.replace(mut s.events, [])
+    let _ = std.hot.try_box_put<RwTestSink>(h, move s)
+    out
+}
+
+priv fn rw_test_patch_short_tag(mut dng: Vec<u8>, tag: u16, new_val: u16) -> bool {
+    let cnt = std.bytes.load_u16_le(dng.view_of(), 8u64).to_u64()
+    for i in 0u64..cnt {
+        let at = 10u64 + i * 12u64
+        if std.bytes.load_u16_le(dng.view_of(), at) == tag {
+            let sl = dng.slice_mut(at + 8u64, at + 10u64)
+            std.bytes.store_u16_le_slice(mut sl, 0u64, new_val)
+            return true
+        }
+    }
+    false
+}
+
+test "worker_raw.dng: common ops, probe, open+tables+op3+WB (<4KiB), decode_tile, solve_wb, write_dng+EmbedNever, JXL, cancel, malformed" {
+    // Build a 4x4 RGGB 16-bit DNG with tone curve table, WarpRectilinear in OpcodeList3, and as-shot neutral.
+    let px = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u32..16u32 { px.push_u16_le((1000u32 + i * 100u32).to_u16()) }
+    let px_vec = std.bytes.Bytes.into_vec(move px)
+
+    let prof = raw.DcpProfile.empty()
+    prof.name = "TestProfile"
+    prof.copyright = "Copyright Test"
+    prof.embed_policy = .EmbedIfUsed
+    prof.illum_count = 1u8
+    prof.illum_codes = [21u16, 0u16, 0u16]
+    prof.color_matrix[0u64] = raw.Mat3d.from_array([0.7, -0.2, -0.1, -0.4, 1.2, 0.2, -0.1, 0.2, 0.7])
+    prof.tone_curve = [0.0f32, 0.0f32, 0.5f32, 0.55f32, 1.0f32, 1.0f32]
+
+    let warp = raw.OpcodeEntry {
+        id: raw.OP_WARP_RECTILINEAR,
+        dng_version: 0x0103_0000u32,
+        flags: 0u32,
+        op: .WarpRectilinear { planes: 1u32, coeffs: [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], cx: 0.5, cy: 0.5 },
+    }
+    let spec = raw.DngWriteSpec {
+        width: 4u32, height: 4u32, planes: 1u8, bits: 16u8,
+        make: "BleedCam", model: "B1",
+        cfa: raw.CfaPattern.rggb(),
+        black_level: [100.0f32],
+        white_level: [4095u32],
+        as_shot_neutral: .Some([0.5, 1.0, 0.75]),
+        profile: .Some(move prof),
+        opcodes3: [move warp],
+    }
+    let .Ok(dng_bytes) = raw.write_dng(spec, px_vec.view_of()) else { assert false; return }
+
+    // Patch a copy to JXL compression (52546 = 0xCD42).
+    let jxl_bytes = rw_copy_vec(dng_bytes.view_of())
+    assert rw_test_patch_short_tag(mut jxl_bytes, 259u16, 52546u16)
+
+    // Standalone .dcp with EmbedNever (2).
+    let p_never = raw.DcpProfile.empty()
+    p_never.embed_policy = .EmbedNever
+    p_never.illum_count = 1u8
+    p_never.illum_codes = [21u16, 0u16, 0u16]
+    let .Ok(dcp_never) = raw.write_dcp(p_never) else { assert false; return }
+
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_ro(1u32, dng_bytes.view_of()) is .Ok(())
+    assert bs.put_ro(2u32, px_vec.view_of()) is .Ok(())
+    assert bs.put_rw(3u32, []) is .Ok(())
+    assert bs.put_ro(4u32, jxl_bytes.view_of()) is .Ok(())
+    assert bs.put_ro(5u32, dcp_never.view_of()) is .Ok(())
+    assert bs.put_ro(9u32, "garbage bytes") is .Ok(())
+
+    let sh = std.hot.box_new<RwTestSink>(RwTestSink {})
+    let wk = RawWorker.new(worker_proto.BdwInitCfg {})
+
+    provide { worker_proto.MemByteStoreLayer(bs), RwTestSinkLayer(sh) } {
+        // 1. Common op (OP_NOOP).
+        assert wk.submit(1u32, worker_proto.OP_NOOP, 0u32, []) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(1u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let _ = rw_test_take(sh)
+
+        // 2. OP_RAW_PROBE.
+        let .Ok(preq) = worker_proto.encode_raw_probe_req(worker_proto.RawProbeReq { in_file_id: 1u32, ext_hint: "dng" }) else { assert false; return }
+        assert wk.submit(2u32, worker_proto.OP_RAW_PROBE, 0u32, preq.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(2u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let pevs = rw_test_take(sh)
+        assert pevs.len() == 1u64 && pevs[0u64].kind == worker_proto.BDW_EMIT_DONE
+        let .Ok(pres) = worker_proto.decode_raw_probe_res(pevs[0u64].payload.view_of()) else { assert false; return }
+        assert pres.format_ext == "dng" && pres.width == 4u32 && pres.height == 4u32
+        assert (pres.flags & worker_proto.RAW_PROBE_FLAG_DECODE_SUPPORTED) != 0u32
+
+        // 3. OP_RAW_OPEN_DNG with backpressure on first HOST_BUF_PUT.
+        if std.hot.try_box_take<RwTestSink>(sh) is .Some(st) {
+            st.bp_remaining = 1u32
+            let _ = std.hot.try_box_put<RwTestSink>(sh, move st)
+        }
+        let .Ok(oreq) = worker_proto.encode_raw_open_req(worker_proto.RawOpenReq { in_file_id: 1u32 }) else { assert false; return }
+        assert wk.submit(3u32, worker_proto.OP_RAW_OPEN_DNG, 0u32, oreq.view_of()) == worker_proto.WORKER_STATUS_OK
+        let steps = 0u32
+        let rc = worker_proto.BDW_STEP_MORE
+        while rc == worker_proto.BDW_STEP_MORE && steps < 32u32 {
+            rc = wk.step(3u32, 40u32)
+            steps += 1u32
+        }
+        assert rc == worker_proto.BDW_STEP_DONE && steps >= 4u32
+        let oevs = rw_test_take(sh)
+        let ready: Vec<worker_proto.HostBufReady> = []
+        let hbuf_data: Vec<Vec<u8>> = []
+        let done_pl: Vec<u8> = []
+        for i in 0u64..oevs.len() {
+            if oevs[i].kind == worker_proto.BDW_EMIT_HOST_BUF_PUT {
+                let id = (ready.len() + 10u64).to_u32()
+                ready.push(worker_proto.HostBufReady { host_buf_id: id, byte_len: oevs[i].payload.len() })
+                hbuf_data.push(rw_copy_vec(oevs[i].payload.view_of()))
+            } else if oevs[i].kind == worker_proto.BDW_EMIT_DONE {
+                done_pl = rw_copy_vec(oevs[i].payload.view_of())
+            }
+        }
+        assert done_pl.len() > 0u64 && done_pl.len() < worker_proto.W3_RAW_META_TARGET_BYTES
+        let .Ok(ores) = worker_proto.decode_raw_open_res(done_pl.view_of()) else { assert false; return }
+        assert ores.out_w == 4u32 && ores.out_h == 4u32 && ores.out_planes == 1u8
+        assert ores.op3_deferred_warps == 1u32
+        assert ores.wb is .Some(_)
+        assert ores.table_refs.tone_curve != 0u32
+        assert worker_proto.resolve_host_buf_id(ores.host_bufs.view_of(), ready.view_of(), ores.table_refs.tone_curve) is .Some(_)
+        assert worker_proto.resolve_host_buf_id(ores.host_bufs.view_of(), ready.view_of(), worker_proto.RAW_LOCAL_ID_PLANE_BASE) is .Some(_)
+        // Verify emitted plane has 16 f32 = 64 bytes and normalized pixel 0 == (1000-100)/(4095-100).
+        let last_hb = hbuf_data.len() - 1u64
+        assert hbuf_data[last_hb].len() == 64u64
+        let p0 = std.f32.from_bits(std.bytes.load_u32_le(hbuf_data[last_hb].view_of(), 0u64))
+        assert p0 > 0.22f32 && p0 < 0.23f32
+
+        // 4. OP_RAW_DECODE_TILE.
+        let .Ok(treq) = worker_proto.encode_raw_decode_tile_req(worker_proto.RawDecodeTileReq { in_file_id: 1u32, tile_idx: 0u32 }) else { assert false; return }
+        assert wk.submit(4u32, worker_proto.OP_RAW_DECODE_TILE, 0u32, treq.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(4u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let tevs = rw_test_take(sh)
+        assert tevs.len() == 2u64 && tevs[0u64].kind == worker_proto.BDW_EMIT_HOST_BUF_PUT && tevs[0u64].payload.len() == 32u64
+        let .Ok(tres) = worker_proto.decode_raw_decode_tile_res(tevs[1u64].payload.view_of()) else { assert false; return }
+        assert tres.width == 4u32 && tres.height == 4u32 && tres.slot.byte_len == 32u64
+
+        // 5. OP_RAW_SOLVE_WB (as-shot from file + CCT/tint from inline profile).
+        let .Ok(wreq1) = worker_proto.encode_raw_solve_wb_req(worker_proto.RawSolveWbReq { in_file_id: 1u32, mode: worker_proto.RAW_WB_MODE_AS_SHOT }) else { assert false; return }
+        assert wk.submit(5u32, worker_proto.OP_RAW_SOLVE_WB, 0u32, wreq1.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(5u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let wevs1 = rw_test_take(sh)
+        let .Ok(wb1) = worker_proto.decode_raw_wb_res(wevs1[0u64].payload.view_of()) else { assert false; return }
+        assert wb1.cct > 1500.0 && wb1.cct < 50000.0
+
+        // 6. OP_RAW_WRITE_DNG: EmbedNever refused (both inline and .dcp file), AllowCopying succeeds.
+        let bad_p = worker_proto.RawDcpWire.empty()
+        bad_p.embed_policy = .EmbedNever
+        bad_p.illum_count = 1u8
+        bad_p.illum_codes = [21u16, 0u16, 0u16]
+        let .Ok(wr_bad) = worker_proto.encode_raw_write_req(worker_proto.RawWriteReq {
+            pixel_file_id: 2u32, out_file_id: 3u32, width: 4u32, height: 4u32, planes: 1u8, bits: 16u8,
+            cfa: rw_cfa_to_wire(raw.CfaPattern.rggb()), profile: .Some(move bad_p),
+        }) else { assert false; return }
+        assert wk.submit(6u32, worker_proto.OP_RAW_WRITE_DNG, 0u32, wr_bad.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(6u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let e6 = rw_test_take(sh)
+        let .Ok(we6) = worker_proto.decode_worker_err(e6[0u64].payload.view_of()) else { assert false; return }
+        assert we6.code == worker_proto.ERR_RAW_EMBED_FORBIDDEN
+
+        let .Ok(wr_bad_dcp) = worker_proto.encode_raw_write_req(worker_proto.RawWriteReq {
+            pixel_file_id: 2u32, out_file_id: 3u32, dcp_file_id: 5u32,
+            width: 4u32, height: 4u32, planes: 1u8, bits: 16u8,
+            cfa: rw_cfa_to_wire(raw.CfaPattern.rggb()),
+        }) else { assert false; return }
+        assert wk.submit(7u32, worker_proto.OP_RAW_WRITE_DNG, 0u32, wr_bad_dcp.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(7u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let e7 = rw_test_take(sh)
+        let .Ok(we7) = worker_proto.decode_worker_err(e7[0u64].payload.view_of()) else { assert false; return }
+        assert we7.code == worker_proto.ERR_RAW_EMBED_FORBIDDEN
+
+        let .Ok(wr_ok) = worker_proto.encode_raw_write_req(worker_proto.RawWriteReq {
+            pixel_file_id: 2u32, out_file_id: 3u32,
+            width: 4u32, height: 4u32, planes: 1u8, bits: 16u8,
+            cfa: rw_cfa_to_wire(raw.CfaPattern.rggb()),
+        }) else { assert false; return }
+        assert wk.submit(8u32, worker_proto.OP_RAW_WRITE_DNG, 0u32, wr_ok.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(8u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let e8 = rw_test_take(sh)
+        let .Ok(wres) = worker_proto.decode_raw_write_res(e8[0u64].payload.view_of()) else { assert false; return }
+        assert wres.bytes_written > 32u64
+
+        // 7. JXL DNG -> raw.jxl_unsupported on decode, succeeds with META_ONLY.
+        let .Ok(jreq) = worker_proto.encode_raw_open_req(worker_proto.RawOpenReq { in_file_id: 4u32 }) else { assert false; return }
+        assert wk.submit(9u32, worker_proto.OP_RAW_OPEN_DNG, 0u32, jreq.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(9u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let e9 = rw_test_take(sh)
+        let .Ok(we9) = worker_proto.decode_worker_err(e9[0u64].payload.view_of()) else { assert false; return }
+        assert we9.code == worker_proto.ERR_RAW_JXL_UNSUPPORTED
+
+        let .Ok(jmeta) = worker_proto.encode_raw_open_req(worker_proto.RawOpenReq { in_file_id: 4u32, flags: worker_proto.RAW_OPEN_FLAG_META_ONLY | worker_proto.RAW_OPEN_FLAG_SKIP_TABLES }) else { assert false; return }
+        assert wk.submit(10u32, worker_proto.OP_RAW_OPEN_DNG, 0u32, jmeta.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(10u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let _ = rw_test_take(sh)
+
+        // 8. Cancel between steps + malformed bytes -> BDW_EMIT_ERR, 0 traps.
+        assert wk.submit(11u32, worker_proto.OP_RAW_OPEN_DNG, 0u32, oreq.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(11u32, 40u32) == worker_proto.BDW_STEP_MORE
+        assert wk.cancel(11u32) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(11u32, 40u32) == worker_proto.BDW_STEP_CANCELLED
+        let _ = rw_test_take(sh)
+
+        let .Ok(greq) = worker_proto.encode_raw_open_req(worker_proto.RawOpenReq { in_file_id: 9u32 }) else { assert false; return }
+        assert wk.submit(12u32, worker_proto.OP_RAW_OPEN_DNG, 0u32, greq.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(12u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let e12 = rw_test_take(sh)
+        assert e12.len() == 1u64 && e12[0u64].kind == worker_proto.BDW_EMIT_ERR
+
+        assert wk.active_jobs() == 0u64 && wk.live_bytes() == 0u64
+    }
+    assert std.hot.try_box_drop<RwTestSink>(sh)
+    assert bs.close()
+}
+
+priv fn rw_test_patch_long_tag(mut dng: Vec<u8>, tag: u16, new_val: u32) -> bool {
+    let cnt = std.bytes.load_u16_le(dng.view_of(), 8u64).to_u64()
+    for i in 0u64..cnt {
+        let at = 10u64 + i * 12u64
+        if std.bytes.load_u16_le(dng.view_of(), at) == tag {
+            let sl = dng.slice_mut(at + 8u64, at + 12u64)
+            std.bytes.store_u32_le_slice(mut sl, 0u64, new_val)
+            return true
+        }
+    }
+    false
+}
+
+test "worker_raw.edge: PAD_RGBA, clip mask, inline WB modes, CFA 3-plane op3 defer, COPY_SRC_PROFILE EmbedNever, overwrite guard" {
+    // 2x2 3-plane linear f32 DNG.
+    let lpx = std.bytes.Bytes.with_capacity(48u64)
+    for i in 0u32..12u32 {
+        let v: f32 = if i == 0u32 { 1.0f32 } else { 0.25f32 }
+        lpx.push_u32_le(std.f32.to_bits(v))
+    }
+    let lpx_v = std.bytes.Bytes.into_vec(move lpx)
+    let prof = raw.DcpProfile.empty()
+    prof.embed_policy = .AllowCopying
+    prof.illum_count = 1u8
+    prof.illum_codes = [21u16, 0u16, 0u16]
+    prof.color_matrix[0u64] = raw.Mat3d.from_array([0.7, -0.2, -0.1, -0.4, 1.2, 0.2, -0.1, 0.2, 0.7])
+    let lspec = raw.DngWriteSpec {
+        width: 2u32, height: 2u32, planes: 3u8, bits: 32u8, is_float: true,
+        cfa: raw.CfaPattern.linear3(),
+        profile: .Some(move prof),
+    }
+    let .Ok(ldng) = raw.write_dng(lspec, lpx_v.view_of()) else { assert false; return }
+
+    // Patch ProfileEmbedPolicy (0xC6FD) to 2 (EmbedNever) on a copy.
+    let ldng_never = rw_copy_vec(ldng.view_of())
+    assert rw_test_patch_long_tag(mut ldng_never, 0xC6FDu16, 2u32)
+
+    // 2x2 1-plane CFA DNG carrying a 3-plane OpcodeList3 ScalePerRow (must defer, not fail).
+    let cpx = std.bytes.Bytes.with_capacity(8u64)
+    for _ in 0u32..4u32 { cpx.push_u16_le(2000u16) }
+    let cpx_v = std.bytes.Bytes.into_vec(move cpx)
+    let op3 = raw.OpcodeEntry {
+        id: raw.OP_SCALE_PER_ROW, dng_version: 0x0103_0000u32, flags: 0u32,
+        op: .ScalePerRow {
+            area: raw.OpcodeArea { top: 0u32, left: 0u32, bottom: 2u32, right: 2u32, plane: 0u32, planes: 3u32, row_pitch: 1u32, col_pitch: 1u32 },
+            vals: [1.0f32, 1.0f32],
+        },
+    }
+    let cspec = raw.DngWriteSpec {
+        width: 2u32, height: 2u32, planes: 1u8, bits: 16u8,
+        cfa: raw.CfaPattern.rggb(), opcodes3: [move op3],
+    }
+    let .Ok(cdng) = raw.write_dng(cspec, cpx_v.view_of()) else { assert false; return }
+
+    let bs = worker_proto.MemByteStore.new()
+    assert bs.put_ro(1u32, ldng.view_of()) is .Ok(())
+    assert bs.put_ro(2u32, ldng_never.view_of()) is .Ok(())
+    assert bs.put_ro(3u32, cdng.view_of()) is .Ok(())
+    assert bs.put_rw(4u32, []) is .Ok(())
+
+    let sh = std.hot.box_new<RwTestSink>(RwTestSink {})
+    let wk = RawWorker.new(worker_proto.BdwInitCfg {})
+    provide { worker_proto.MemByteStoreLayer(bs), RwTestSinkLayer(sh) } {
+        // 1. PAD_RGBA + EMIT_CLIP_MASK on 2x2 3-plane linear DNG.
+        let .Ok(oreq) = worker_proto.encode_raw_open_req(worker_proto.RawOpenReq {
+            in_file_id: 1u32,
+            flags: worker_proto.RAW_OPEN_FLAG_PAD_RGBA | worker_proto.RAW_OPEN_FLAG_EMIT_CLIP_MASK,
+        }) else { assert false; return }
+        assert wk.submit(1u32, worker_proto.OP_RAW_OPEN_DNG, 0u32, oreq.view_of()) == worker_proto.WORKER_STATUS_OK
+        let rc = worker_proto.BDW_STEP_MORE
+        let n = 0u32
+        while rc == worker_proto.BDW_STEP_MORE && n < 16u32 { rc = wk.step(1u32, 40u32); n += 1u32 }
+        assert rc == worker_proto.BDW_STEP_DONE
+        let evs = rw_test_take(sh)
+        let hbs: Vec<Vec<u8>> = []
+        let done: Vec<u8> = []
+        for i in 0u64..evs.len() {
+            if evs[i].kind == worker_proto.BDW_EMIT_HOST_BUF_PUT { hbs.push(rw_copy_vec(evs[i].payload.view_of())) }
+            if evs[i].kind == worker_proto.BDW_EMIT_DONE { done = rw_copy_vec(evs[i].payload.view_of()) }
+        }
+        let .Ok(ores) = worker_proto.decode_raw_open_res(done.view_of()) else { assert false; return }
+        assert ores.out_planes == 4u8 && (ores.flags & worker_proto.RAW_OPEN_RES_FLAG_PADDED_RGBA) != 0u32
+        assert hbs.len() == 2u64 && hbs[0u64].len() == 64u64 && hbs[1u64].len() == 12u64
+        // Alpha of pixel 0 is 1.0f32.
+        assert std.f32.from_bits(std.bytes.load_u32_le(hbs[0u64].view_of(), 12u64)) == 1.0f32
+        // Clip mask sample 0 is 1, sample 1 is 0.
+        assert hbs[1u64][0u64] == 1u8 && hbs[1u64][1u64] == 0u8
+
+        // 2. Inline OP_RAW_SOLVE_WB (CCT_TINT, zero file I/O).
+        let dp = std.mem.replace(mut ores.profile, worker_proto.RawDcpWire.empty())
+        let .Ok(wbreq) = worker_proto.encode_raw_solve_wb_req(worker_proto.RawSolveWbReq {
+            mode: worker_proto.RAW_WB_MODE_CCT_TINT, cct: 6500.0, tint: 0.0, profile: .Some(move dp),
+        }) else { assert false; return }
+        assert wk.submit(2u32, worker_proto.OP_RAW_SOLVE_WB, 0u32, wbreq.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(2u32, 40u32) == worker_proto.BDW_STEP_DONE
+        let we = rw_test_take(sh)
+        let .Ok(wbr) = worker_proto.decode_raw_wb_res(we[0u64].payload.view_of()) else { assert false; return }
+        assert wbr.cct > 6000.0 && wbr.cct < 7000.0
+
+        // 3. CFA 3-plane OpcodeList3 deferred cleanly.
+        let .Ok(creq) = worker_proto.encode_raw_open_req(worker_proto.RawOpenReq { in_file_id: 3u32 }) else { assert false; return }
+        assert wk.submit(3u32, worker_proto.OP_RAW_OPEN_DNG, 0u32, creq.view_of()) == worker_proto.WORKER_STATUS_OK
+        rc = worker_proto.BDW_STEP_MORE; n = 0u32
+        while rc == worker_proto.BDW_STEP_MORE && n < 16u32 { rc = wk.step(3u32, 40u32); n += 1u32 }
+        assert rc == worker_proto.BDW_STEP_DONE
+        let ce = rw_test_take(sh)
+        let cdone: Vec<u8> = []
+        for i in 0u64..ce.len() { if ce[i].kind == worker_proto.BDW_EMIT_DONE { cdone = rw_copy_vec(ce[i].payload.view_of()) } }
+        let .Ok(cres) = worker_proto.decode_raw_open_res(cdone.view_of()) else { assert false; return }
+        assert (cres.flags & worker_proto.RAW_OPEN_RES_FLAG_OP3_DEFERRED) != 0u32
+
+        // 4. COPY_SRC_PROFILE from EmbedNever DNG refused + overwrite guard refused.
+        let .Ok(cp_bad) = worker_proto.encode_raw_write_req(worker_proto.RawWriteReq {
+            src_dng_file_id: 2u32, out_file_id: 4u32, flags: worker_proto.RAW_WRITE_FLAG_COPY_SRC_PROFILE,
+        }) else { assert false; return }
+        assert wk.submit(4u32, worker_proto.OP_RAW_WRITE_DNG, 0u32, cp_bad.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(4u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let e4 = rw_test_take(sh)
+        let .Ok(we4) = worker_proto.decode_worker_err(e4[0u64].payload.view_of()) else { assert false; return }
+        assert we4.code == worker_proto.ERR_RAW_EMBED_FORBIDDEN
+
+        let .Ok(ow_bad) = worker_proto.encode_raw_write_req(worker_proto.RawWriteReq {
+            src_dng_file_id: 1u32, out_file_id: 1u32,
+        }) else { assert false; return }
+        assert wk.submit(5u32, worker_proto.OP_RAW_WRITE_DNG, 0u32, ow_bad.view_of()) == worker_proto.WORKER_STATUS_OK
+        assert wk.step(5u32, 40u32) == worker_proto.BDW_STEP_ERR
+        let _ = rw_test_take(sh)
+
+        assert wk.active_jobs() == 0u64 && wk.live_bytes() == 0u64
+    }
+    assert std.hot.try_box_drop<RwTestSink>(sh)
+    assert bs.close()
+}

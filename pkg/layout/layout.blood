@@ -1,0 +1,4682 @@
+/// 1/64 px-accurate CSS Flexbox, Grid, and constraint layout engine:
+/// - Text auto-resize (`WidthAndHeight`, `Height`, `Fixed`, `Truncate`) + proportional heuristic
+/// - Auto Layout / Flexbox (`Horizontal`, `Vertical`, `Wrap`) with exact CSS/Blink freeze-and-redistribute `Fill`
+/// - CSS Grid (`Fixed`, `Fr`, `Auto`, `MinMax`) with §8.5 auto-placement and spanning-item track sizing
+/// - 5x5 resize constraints (`ConstraintH` x `ConstraintV`) for `Free` and `abs_in_flow` children
+/// - `wrap_in_auto_layout` (`Shift+A`), `remove_auto_layout`, `clamp_node_size`, `auto_layout_insert_index`
+namespace layout
+
+// ---------------------------------------------------------------------------
+// 1/64 px fixed-point LayoutUnit helpers (exact in IEEE-754 f64)
+// ---------------------------------------------------------------------------
+
+priv const LU_SCALE: f64 = 64.0
+priv const LU_INV: f64 = 0.015625
+priv const LU_MAX: i64 = 64_000_000_000i64
+priv const LU_MIN: i64 = -64_000_000_000i64
+priv const LU_UNBOUNDED: i64 = 1_000_000_000_000i64
+priv const MAX_DEPTH: u32 = 128u32
+priv const MAX_GRID_LINE: u64 = 1024u64
+priv const CHANGE_EPS: f64 = 1.0e-9
+
+@inline
+priv fn imax(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@inline
+priv fn imin(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+@inline
+priv fn umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@inline
+priv fn umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+priv fn iclamp(v: i64, lo: i64, hi: i64) -> i64 {
+    let top = if hi < lo { lo } else { hi }
+    if v < lo { lo } else if v > top { top } else { v }
+}
+
+@inline
+priv fn to_lu(v: f64) -> i64 {
+    if !std.f64.is_finite(v) { return 0i64 }
+    let s = std.f64.round(v * LU_SCALE)
+    if s >= 64_000_000_000.0 { return LU_MAX }
+    if s <= -64_000_000_000.0 { return LU_MIN }
+    s.to_i64()
+}
+
+@inline
+priv fn to_lu_ceil(v: f64) -> i64 {
+    if !std.f64.is_finite(v) { return 0i64 }
+    let s = std.f64.ceil(v * LU_SCALE - 1.0e-9)
+    if s >= 64_000_000_000.0 { return LU_MAX }
+    if s <= -64_000_000_000.0 { return LU_MIN }
+    s.to_i64()
+}
+
+@inline
+priv fn to_lu_nonneg(v: f64) -> i64 {
+    let u = to_lu(v)
+    if u < 0i64 { 0i64 } else { u }
+}
+
+@inline
+priv fn from_lu(u: i64) -> f64 {
+    if u == 0i64 { 0.0 } else { u.to_f64() * LU_INV }
+}
+
+@inline
+priv fn snap64(v: f64) -> f64 {
+    from_lu(to_lu(v))
+}
+
+@inline
+priv fn ceil64(v: f64) -> f64 {
+    from_lu(to_lu_ceil(v))
+}
+
+@inline
+priv fn lu_mul_count(a: i64, n: u64) -> i64 {
+    if n == 0u64 || a == 0i64 { return 0i64 }
+    let ca = iclamp(a, LU_MIN, LU_MAX)
+    if n <= 1_000_000u64 {
+        return ca * n.to_i64()
+    }
+    let prod = ca.to_f64() * n.to_f64()
+    if prod >= 1.0e15 { 1_000_000_000_000_000i64 }
+    else if prod <= -1.0e15 { -1_000_000_000_000_000i64 }
+    else { prod.to_i64() }
+}
+
+@inline
+priv fn lu_round_frac(total: i64, num: u64, den: u64) -> i64 {
+    if den == 0u64 || total == 0i64 || num == 0u64 { return 0i64 }
+    if num == den { return total }
+    let v = (total.to_f64() * num.to_f64()) / den.to_f64()
+    let r = std.f64.round(v)
+    if r >= 1.0e15 { 1_000_000_000_000_000i64 }
+    else if r <= -1.0e15 { -1_000_000_000_000_000i64 }
+    else { r.to_i64() }
+}
+
+// ---------------------------------------------------------------------------
+// Min/max clamping & effective padding
+// ---------------------------------------------------------------------------
+
+/// Clamps `(w, h)` to non-negative finite values obeying `lp`'s enabled `min`/`max` bounds.
+/// Following CSS, `min` wins when `min > max`.
+pub fn clamp_node_size(lp: doc.LayoutProps, w: f64, h: f64) -> (f64, f64) {
+    let cw = geom.max_f64(0.0, geom.finite_or(w, 0.0))
+    let ch = geom.max_f64(0.0, geom.finite_or(h, 0.0))
+    if lp.has_max_w && std.f64.is_finite(lp.max_w) {
+        cw = geom.min_f64(cw, geom.max_f64(0.0, lp.max_w))
+    }
+    if lp.has_min_w && std.f64.is_finite(lp.min_w) {
+        cw = geom.max_f64(cw, geom.max_f64(0.0, lp.min_w))
+    }
+    if lp.has_max_h && std.f64.is_finite(lp.max_h) {
+        ch = geom.min_f64(ch, geom.max_f64(0.0, lp.max_h))
+    }
+    if lp.has_min_h && std.f64.is_finite(lp.min_h) {
+        ch = geom.max_f64(ch, geom.max_f64(0.0, lp.min_h))
+    }
+    (cw, ch)
+}
+
+@inline
+priv fn bounds_w_lu(lp: doc.LayoutProps) -> (i64, i64) {
+    let mn = if lp.has_min_w && std.f64.is_finite(lp.min_w) { to_lu_nonneg(lp.min_w) } else { 0i64 }
+    let mx = if lp.has_max_w && std.f64.is_finite(lp.max_w) { to_lu_nonneg(lp.max_w) } else { LU_UNBOUNDED }
+    (mn, imax(mn, mx))
+}
+
+@inline
+priv fn bounds_h_lu(lp: doc.LayoutProps) -> (i64, i64) {
+    let mn = if lp.has_min_h && std.f64.is_finite(lp.min_h) { to_lu_nonneg(lp.min_h) } else { 0i64 }
+    let mx = if lp.has_max_h && std.f64.is_finite(lp.max_h) { to_lu_nonneg(lp.max_h) } else { LU_UNBOUNDED }
+    (mn, imax(mn, mx))
+}
+
+@derive(Copy)
+priv struct PadLu {
+    top: i64
+    right: i64
+    bottom: i64
+    left: i64
+}
+
+priv fn effective_pad_lu(n: doc.Node) -> PadLu {
+    let pt = geom.max_f64(0.0, geom.finite_or(n.layout.pad.top, 0.0))
+    let pr = geom.max_f64(0.0, geom.finite_or(n.layout.pad.right, 0.0))
+    let pb = geom.max_f64(0.0, geom.finite_or(n.layout.pad.bottom, 0.0))
+    let pl = geom.max_f64(0.0, geom.finite_or(n.layout.pad.left, 0.0))
+    if n.layout.strokes_included {
+        let st_t = 0.0f64
+        let st_r = 0.0f64
+        let st_b = 0.0f64
+        let st_l = 0.0f64
+        for s in 0u64..n.strokes.len() {
+            if !n.strokes[s].paint.visible { continue }
+            let factor = match n.strokes[s].align {
+                .Inside => 1.0f64,
+                .Center => 0.5f64,
+                .Outside => 0.0f64,
+            }
+            if factor <= 0.0 { continue }
+            if n.strokes[s].per_side {
+                let sd = n.strokes[s].sides
+                st_t = geom.max_f64(st_t, geom.max_f64(0.0, geom.finite_or(sd.top, 0.0)) * factor)
+                st_r = geom.max_f64(st_r, geom.max_f64(0.0, geom.finite_or(sd.right, 0.0)) * factor)
+                st_b = geom.max_f64(st_b, geom.max_f64(0.0, geom.finite_or(sd.bottom, 0.0)) * factor)
+                st_l = geom.max_f64(st_l, geom.max_f64(0.0, geom.finite_or(sd.left, 0.0)) * factor)
+            } else {
+                let w = geom.max_f64(0.0, geom.finite_or(n.strokes[s].weight, 0.0)) * factor
+                st_t = geom.max_f64(st_t, w)
+                st_r = geom.max_f64(st_r, w)
+                st_b = geom.max_f64(st_b, w)
+                st_l = geom.max_f64(st_l, w)
+            }
+        }
+        pt = pt + st_t
+        pr = pr + st_r
+        pb = pb + st_b
+        pl = pl + st_l
+    }
+    PadLu {
+        top: to_lu_nonneg(pt),
+        right: to_lu_nonneg(pr),
+        bottom: to_lu_nonneg(pb),
+        left: to_lu_nonneg(pl),
+    }
+}
+
+@inline
+priv fn is_layout_container(kind: doc.NodeKind, mode: doc.LayoutMode) -> bool {
+    !(mode is .Free) && kind.is_container() && !(kind is .Page) && !(kind is .Boolean)
+}
+
+@inline
+priv fn needs_intrinsic_w(n: doc.Node) -> bool {
+    n.kind is .Text || n.kind is .Group
+        || (is_layout_container(n.kind, n.layout.mode) && n.layout.sizing_w is .Hug)
+}
+
+@inline
+priv fn set_node_pos(mut d: doc.Doc, idx: u64, x: f64, y: f64) -> bool {
+    let changed = false
+    if std.f64.abs(d.nodes[idx].x - x) > CHANGE_EPS {
+        d.nodes[idx].x = x
+        changed = true
+    }
+    if std.f64.abs(d.nodes[idx].y - y) > CHANGE_EPS {
+        d.nodes[idx].y = y
+        changed = true
+    }
+    if changed {
+        d.nodes[idx].rev += 1u64
+    }
+    changed
+}
+
+priv fn scale_vector_pts_in_place(mut d: doc.Doc, idx: u64, sx: f64, sy: f64) {
+    if d.nodes[idx].vector is .Some(vd_orig) {
+        let vd = vd_orig.clone()
+        for k in 0u64..vd.pts.len() {
+            let p = vd.pts[k]
+            vd.pts[k] = geom.Pt.new(p.x * sx, p.y * sy)
+        }
+        d.nodes[idx].vector = .Some(move vd)
+    }
+}
+
+priv fn scale_boolean_children_rec(mut d: doc.Doc, parent_idx: u64, sx: f64, sy: f64, depth: u32) {
+    if depth > 32u32 { return }
+    let kids = d.nodes[parent_idx].children.clone()
+    let rs = geom.min_f64(sx, sy)
+    for k in 0u64..kids.len() {
+        let .Some(ci) = d.idx_of(kids[k]) else { continue }
+        if d.nodes[ci].deleted { continue }
+        d.nodes[ci].x = d.nodes[ci].x * sx
+        d.nodes[ci].y = d.nodes[ci].y * sy
+        d.nodes[ci].w = d.nodes[ci].w * sx
+        d.nodes[ci].h = d.nodes[ci].h * sy
+        let r = d.nodes[ci].radii
+        if !r.is_zero() {
+            d.nodes[ci].radii = geom.Radii {
+                tl: r.tl * rs, tr: r.tr * rs, br: r.br * rs, bl: r.bl * rs, smoothing: r.smoothing,
+            }
+        }
+        scale_vector_pts_in_place(mut d, ci, sx, sy)
+        d.nodes[ci].rev += 1u64
+        if !d.nodes[ci].children.is_empty() {
+            scale_boolean_children_rec(mut d, ci, sx, sy, depth + 1u32)
+        }
+    }
+}
+
+priv fn scale_vector_idx_for_resize(mut d: doc.Doc, idx: u64, old_w: f64, old_h: f64, new_w: f64, new_h: f64) {
+    let kind = d.nodes[idx].kind
+    if !(kind is .Vector) && !(kind is .Boolean) { return }
+    let sx = if old_w > 1.0e-6 && new_w > 0.0 && std.f64.abs(new_w - old_w) > CHANGE_EPS { new_w / old_w } else { 1.0 }
+    let sy = if old_h > 1.0e-6 && new_h > 0.0 && std.f64.abs(new_h - old_h) > CHANGE_EPS { new_h / old_h } else { 1.0 }
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) { return }
+    if sx == 1.0 && sy == 1.0 { return }
+    scale_vector_pts_in_place(mut d, idx, sx, sy)
+    if kind is .Boolean && !d.nodes[idx].children.is_empty() {
+        scale_boolean_children_rec(mut d, idx, sx, sy, 0u32)
+    }
+}
+
+/// Scales a `.Vector` or `.Boolean` node's cached path points (and, for `.Boolean`, its nested
+/// operand children recursively) to match a resize from `(old_w, old_h)` to `(new_w, new_h)`.
+pub fn scale_vector_for_resize(mut d: doc.Doc, id: geom.NodeId, old_w: f64, old_h: f64, new_w: f64, new_h: f64) {
+    let .Some(idx) = d.idx_of(id) else { return }
+    if d.nodes[idx].deleted { return }
+    scale_vector_idx_for_resize(mut d, idx, old_w, old_h, new_w, new_h)
+}
+
+@inline
+priv fn set_node_size(mut d: doc.Doc, idx: u64, w: f64, h: f64) -> bool {
+    let old_w = d.nodes[idx].w
+    let old_h = d.nodes[idx].h
+    let changed = false
+    if std.f64.abs(old_w - w) > CHANGE_EPS {
+        d.nodes[idx].w = w
+        changed = true
+    }
+    if std.f64.abs(old_h - h) > CHANGE_EPS {
+        d.nodes[idx].h = h
+        changed = true
+    }
+    if changed {
+        scale_vector_idx_for_resize(mut d, idx, old_w, old_h, d.nodes[idx].w, d.nodes[idx].h)
+        d.nodes[idx].rev += 1u64
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Text proportional-width heuristic & auto-resize
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RunMetrics {
+    fs: f64
+    lh: f64
+    asc: f64
+    ls: f64
+    weight_mul: f64
+    width_scale: f64
+    mono: bool
+    tnum: bool
+    text_case: doc.TextCase
+    para_spacing: f64
+    para_indent: f64
+    has_list: bool
+}
+
+priv fn is_mono_family(fam: str) -> bool {
+    if fam.is_empty() { return false }
+    let lo = std.text.ascii_lower_str(fam.trim())
+    lo.contains("mono") || lo.contains("code")
+        || lo.contains("courier") || lo.contains("consolas") || lo.contains("menlo")
+}
+
+/// Pre-render/headless glyph-width multiplier relative to `estimate_text_size`'s Inter-like
+/// sans baseline. Matches `rpc_font_width_scale` for condensed, narrow, expanded, wide, and
+/// display families; real browser metrics overwrite these once the webfont is loaded.
+pub fn font_width_scale(family: str) -> f64 {
+    let lo = std.text.ascii_lower_str(family.trim())
+    if lo.is_empty() { return 1.0 }
+    if lo.contains("mono") || lo.contains("code") || lo.contains("courier")
+        || lo.contains("consolas") || lo.contains("menlo") {
+        return 1.0
+    }
+    if lo.contains("inconsolata") { return 0.90 }
+    if lo == "six caps" || lo.contains("six caps") { return 0.38 }
+    if lo.contains("big shoulders") { return 0.48 }
+    if lo.contains("league gothic") || lo.contains("pathway gothic") || lo == "antonio"
+        || lo.contains("stint ultra condensed") || lo.contains("tulpen one") {
+        return 0.50
+    }
+    if lo.contains("ultra condensed") || lo.contains("ultracondensed")
+        || lo.contains("extra condensed") || lo.contains("extracondensed")
+        || lo.contains("compressed") {
+        return 0.55
+    }
+    if lo.contains("bebas") { return 0.58 }
+    if lo.contains("teko") || lo.contains("staatliches") || lo.contains("yanone kaffeesatz") { return 0.60 }
+    if lo == "anton" || lo.starts_with("anton ") { return 0.63 }
+    if lo.contains("semi condensed") || lo.contains("semicondensed") { return 0.84 }
+    if lo.contains("oswald") || lo.contains("fjalla") || lo.contains("barlow condensed")
+        || lo.contains("saira condensed") || lo.contains("roboto condensed")
+        || lo.contains("impact") || lo.contains("din condensed") || lo.contains("condensed") {
+        return 0.68
+    }
+    if lo.contains("narrow") || lo.contains("instrument serif") { return 0.76 }
+    if lo.contains("league spartan") || lo == "jost" || lo.contains("futura")
+        || lo.contains("cormorant") {
+        return 0.88
+    }
+    if lo.contains("syncopate") || lo.contains("special gothic expanded")
+        || lo.contains("climate crisis") || lo.contains("dela gothic") {
+        return 1.38
+    }
+    if lo.contains("unbounded") || lo.contains("michroma") || lo.contains("monument extended")
+        || lo.contains("druk wide") || lo.contains("bungee") {
+        return 1.28
+    }
+    if lo.contains("ultra expanded") || lo.contains("extra expanded")
+        || lo.contains("expanded") || lo.contains("extended") || lo.contains(" wide") {
+        return 1.25
+    }
+    if lo == "syne" || lo.starts_with("syne ") { return 1.20 }
+    if lo.contains("archivo black") || lo.contains("alfa slab") || lo.contains("black ops")
+        || lo.contains("bowlby") || lo.contains("titan one") || lo == "ultra" {
+        return 1.15
+    }
+    1.0
+}
+
+priv fn strip_ot_quotes(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != '"' && b != '\'' { out.push_byte(b) }
+    }
+    out
+}
+
+priv fn has_tabular_nums(open_type: str) -> bool {
+    if open_type.is_empty() { return false }
+    let lo = std.text.ascii_lower_str(open_type)
+    if !lo.contains("tnum") { return false }
+    let on = false
+    let segs = lo.split(",")
+    for i in 0u64..segs.len() {
+        let seg = strip_ot_quotes(segs[i].trim())
+        if seg.is_empty() { continue }
+        let parts = seg.split(" ")
+        let words: Vec<str> = []
+        for j in 0u64..parts.len() {
+            let w = parts[j].trim()
+            if !w.is_empty() { words.push(w.clone()) }
+        }
+        if words.len() == 2u64 && (words[0u64] == "tnum" || words[0u64] == "pnum")
+            && (words[1u64] == "0" || words[1u64] == "1" || words[1u64] == "on" || words[1u64] == "off") {
+            let en = words[1u64] != "0" && words[1u64] != "off"
+            if words[0u64] == "tnum" { on = en }
+            else if en { on = false }
+            continue
+        }
+        for j in 0u64..words.len() {
+            let tok = words[j]
+            if tok == "tnum" || tok == "+tnum" || tok == "tnum=1" || tok == "tnum=on" {
+                on = true
+            } else if tok == "-tnum" || tok == "tnum=0" || tok == "tnum=off"
+                || tok == "pnum" || tok == "+pnum" || tok == "pnum=1" || tok == "pnum=on" {
+                on = false
+            }
+        }
+    }
+    on
+}
+
+priv fn metrics_of_style(st: doc.TextStyle, fallback_fs: f64) -> RunMetrics {
+    let raw_fs = if st.font_size > 0.0 && std.f64.is_finite(st.font_size) { st.font_size } else { fallback_fs }
+    let fs = geom.max_f64(1.0, geom.finite_or(raw_fs, 14.0))
+    let lh = if st.line_height_auto || !std.f64.is_finite(st.line_height) || st.line_height <= 0.0 {
+        fs * 1.2
+    } else if st.line_height_pct {
+        geom.max_f64(0.0, fs * (st.line_height * 0.01))
+    } else {
+        geom.max_f64(0.0, st.line_height)
+    }
+    let asc = geom.max_f64(0.0, (lh - fs) * 0.5 + fs * 0.80)
+    let ls = if !std.f64.is_finite(st.letter_spacing) {
+        0.0f64
+    } else if st.letter_spacing_pct {
+        fs * (st.letter_spacing * 0.01)
+    } else {
+        st.letter_spacing
+    }
+    let wt = geom.clamp_f64(st.font_weight.to_f64(), 100.0, 900.0)
+    let weight_mul = 1.0 + ((wt - 400.0) / 500.0) * 0.08
+    let ps = geom.max_f64(0.0, geom.finite_or(st.para_spacing, 0.0))
+    let pi = geom.max_f64(0.0, geom.finite_or(st.para_indent, 0.0))
+    RunMetrics {
+        fs,
+        lh,
+        asc,
+        ls,
+        weight_mul,
+        width_scale: font_width_scale(st.font_family),
+        mono: is_mono_family(st.font_family),
+        tnum: has_tabular_nums(st.open_type),
+        text_case: st.text_case,
+        para_spacing: ps,
+        para_indent: pi,
+        has_list: !(st.list is .None),
+    }
+}
+
+priv fn metrics_at(td: doc.TextData, base: RunMetrics, byte_pos: u64) -> RunMetrics {
+    let n = td.spans.len()
+    if n == 0u64 { return base }
+    let matched: Option<u64> = .None
+    for i in 0u64..n {
+        let a = td.spans[i].start.to_u64()
+        let b = td.spans[i].end.to_u64()
+        if byte_pos >= a && byte_pos < b {
+            matched = .Some(i)
+        }
+    }
+    if matched is .Some(si) {
+        metrics_of_style(td.spans[si].style, base.fs)
+    } else {
+        base
+    }
+}
+
+/// Decodes one UTF-8 scalar at `pos`, returning `(codepoint, byte_len)`.
+priv fn decode_utf8(s: str, pos: u64) -> (u32, u64) {
+    let len = s.len()
+    let b0 = s.byte(pos)
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < len {
+        let b1 = s.byte(pos + 1u64)
+        let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < len {
+        let b1 = s.byte(pos + 1u64)
+        let b2 = s.byte(pos + 2u64)
+        let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((b1 & 0x3Fu8).to_u32() << 6u32)
+            | (b2 & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < len {
+        let b1 = s.byte(pos + 1u64)
+        let b2 = s.byte(pos + 2u64)
+        let b3 = s.byte(pos + 3u64)
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b1 & 0x3Fu8).to_u32() << 12u32)
+            | ((b2 & 0x3Fu8).to_u32() << 6u32)
+            | (b3 & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+@inline
+priv fn is_wide_cp(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE10u32 && cp <= 0xFE6Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x2FFFFu32)
+}
+
+@inline
+priv fn is_combining_cp(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+}
+
+priv fn ascii_factor(b: u8) -> f64 {
+    if b == ' ' { return 0.28 }
+    if b == '\t' { return 1.12 }
+    if b == 'i' || b == 'l' || b == '!' || b == '|' || b == '\''
+        || b == '.' || b == ',' || b == ':' || b == ';' || b == '`' {
+        return 0.26
+    }
+    if b == 'f' || b == 'j' || b == 'r' || b == 't' || b == 'I'
+        || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+        || b == '"' || b == '-' || b == '/' || b == '\\' {
+        return 0.36
+    }
+    if b == 'm' || b == 'w' { return 0.82 }
+    if b == 'M' || b == 'W' || b == '@' || b == '%' { return 0.90 }
+    if b >= 'A' && b <= 'Z' {
+        if b == 'J' { return 0.50 }
+        if b == 'L' { return 0.54 }
+        if b == 'O' || b == 'Q' || b == 'G' || b == 'D' || b == 'H' || b == 'N' || b == 'U' {
+            return 0.72
+        }
+        return 0.66
+    }
+    if b == '1' { return 0.39 }
+    if b >= '0' && b <= '9' { return 0.58 }
+    if b >= 'a' && b <= 'z' {
+        if b == 'c' || b == 'e' || b == 's' || b == 'v' || b == 'x' || b == 'z' {
+            return 0.50
+        }
+        return 0.56
+    }
+    0.56
+}
+
+/// Slight upward calibration (+5%) so proportional estimates do not under-measure rendered Inter.
+priv const PROP_WIDTH_SCALE: f64 = 1.05
+
+priv fn glyph_base_width(cp: u32, m: RunMetrics) -> f64 {
+    if is_combining_cp(cp) { return 0.0 }
+    if is_wide_cp(cp) { return m.fs }
+    if m.mono {
+        if cp == 9u32 { return m.fs * 2.4 }
+        return m.fs * 0.60
+    }
+    if cp < 128u32 {
+        let b = cp.to_u8()
+        let scale = 1.0f64
+        if m.text_case is .Upper && b >= 'a' && b <= 'z' {
+            b = b - 32u8
+        } else if m.text_case is .Lower && b >= 'A' && b <= 'Z' {
+            b = b + 32u8
+        } else if m.text_case is .SmallCaps && b >= 'a' && b <= 'z' {
+            b = b - 32u8
+            scale = 0.84
+        }
+        let fac = if m.tnum && b >= '0' && b <= '9' { 0.618 } else { ascii_factor(b) }
+        return m.fs * fac * PROP_WIDTH_SCALE * scale * m.weight_mul * m.width_scale
+    }
+    m.fs * 0.58 * PROP_WIDTH_SCALE * m.weight_mul * m.width_scale
+}
+
+@derive(Copy)
+priv struct LineAcc {
+    max_w: f64
+    total_h: f64
+    first_baseline: f64
+    line_count: u32
+    max_lines: u32
+    stopped: bool
+}
+
+priv fn flush_line(mut acc: LineAcc, w: f64, lh: f64, asc: f64, extra_before: f64) {
+    if acc.stopped { return }
+    if acc.max_lines > 0u32 && acc.line_count >= acc.max_lines {
+        acc.stopped = true
+        return
+    }
+    if acc.line_count == 0u32 {
+        acc.first_baseline = asc
+    } else {
+        acc.total_h = acc.total_h + extra_before
+    }
+    acc.total_h = acc.total_h + lh
+    if w > acc.max_w { acc.max_w = w }
+    acc.line_count += 1u32
+    if acc.max_lines > 0u32 && acc.line_count >= acc.max_lines {
+        acc.stopped = true
+    }
+}
+
+/// Estimates `(width, height, first_line_baseline)` for `td` using a proportional glyph-width
+/// heuristic. Pass `max_w <= 0.0` (or non-finite) for unconstrained single-line-per-paragraph sizing.
+/// Respects `\n`, multi-span styles, line-height (auto/px/%), letter-spacing (px/%),
+/// paragraph spacing/indent, list prefixes, `max_lines`, and word/character wrapping.
+pub fn estimate_text_size(td: doc.TextData, max_w: f64) -> (f64, f64, f64) {
+    let base = metrics_of_style(td.style, 14.0)
+    let s_len = td.content.len()
+    if s_len == 0u64 {
+        return (0.0f64, ceil64(base.lh), snap64(base.asc))
+    }
+    let wrap = std.f64.is_finite(max_w) && max_w > 0.0
+    let limit = if wrap { max_w } else { 0.0f64 }
+    let acc = LineAcc {
+        max_w: 0.0,
+        total_h: 0.0,
+        first_baseline: base.asc,
+        line_count: 0u32,
+        max_lines: td.max_lines,
+        stopped: false,
+    }
+
+    let pos: u64 = 0u64
+    let para_idx: u64 = 0u64
+    let prev_para_space = 0.0f64
+
+    while !acc.stopped {
+        // Find end of current paragraph (next '\n' or EOF).
+        let p_start = pos
+        let p_end = pos
+        while p_end < s_len && td.content.byte(p_end) != '\n' {
+            p_end += 1u64
+        }
+        let has_nl = p_end < s_len
+        let p_meta = metrics_at(td, base, p_start)
+        let indent = p_meta.para_indent + (if p_meta.has_list { p_meta.fs * 1.2 } else { 0.0f64 })
+        let para_gap = if para_idx > 0u64 { prev_para_space } else { 0.0f64 }
+        let first_in_para = true
+
+        let line_w = indent
+        let line_has_glyph = false
+        let line_last_ls = 0.0f64
+        let line_lh = p_meta.lh
+        let line_asc = p_meta.asc
+        let line_has_style = false
+
+        let pend_ws_w = 0.0f64
+        let pend_ws_any = false
+        let pend_ws_last_ls = 0.0f64
+
+        let cur = p_start
+        while cur < p_end && !acc.stopped {
+            let (cp0, blen0) = decode_utf8(td.content, cur)
+            if cp0 == 13u32 {
+                cur += blen0
+                continue
+            }
+            if cp0 == 32u32 || cp0 == 9u32 {
+                let m = metrics_at(td, base, cur)
+                let gw = glyph_base_width(cp0, m)
+                if !wrap {
+                    if line_has_glyph {
+                        line_w = geom.max_f64(0.0, line_w + line_last_ls)
+                    }
+                    line_w = line_w + gw
+                    line_last_ls = m.ls
+                    line_has_glyph = true
+                    if !line_has_style || m.lh > line_lh { line_lh = m.lh }
+                    if !line_has_style || m.asc > line_asc { line_asc = m.asc }
+                    line_has_style = true
+                } else if line_has_glyph {
+                    let gap_ls = if pend_ws_any { pend_ws_last_ls } else { line_last_ls }
+                    pend_ws_w = geom.max_f64(0.0, pend_ws_w + gap_ls) + gw
+                    pend_ws_last_ls = m.ls
+                    pend_ws_any = true
+                } else {
+                    // Leading whitespace on a wrapped line.
+                    line_w = line_w + gw
+                    line_last_ls = m.ls
+                    line_has_glyph = true
+                }
+                cur += blen0
+                continue
+            }
+
+            // Scan one unbreakable word (or a single wide CJK/emoji scalar).
+            let w_start = cur
+            let w_end = cur
+            let word_w = 0.0f64
+            let word_last_ls = 0.0f64
+            let word_has_glyph = false
+            let word_lh = 0.0f64
+            let word_asc = 0.0f64
+            let first_wide = is_wide_cp(cp0)
+            while w_end < p_end {
+                let (cp, blen) = decode_utf8(td.content, w_end)
+                if cp == 32u32 || cp == 9u32 || cp == 13u32 { break }
+                if w_end > w_start && (first_wide || is_wide_cp(cp)) { break }
+                let m = metrics_at(td, base, w_end)
+                let gw = glyph_base_width(cp, m)
+                if !is_combining_cp(cp) {
+                    if word_has_glyph {
+                        word_w = geom.max_f64(0.0, word_w + word_last_ls)
+                    }
+                    word_w = word_w + gw
+                    word_last_ls = m.ls
+                    word_has_glyph = true
+                }
+                if m.lh > word_lh { word_lh = m.lh }
+                if m.asc > word_asc { word_asc = m.asc }
+                w_end += blen
+            }
+            if w_end == w_start {
+                cur += blen0
+                continue
+            }
+
+            if !wrap {
+                if line_has_glyph && word_has_glyph {
+                    line_w = geom.max_f64(0.0, line_w + line_last_ls)
+                }
+                line_w = line_w + word_w
+                if word_has_glyph {
+                    line_last_ls = word_last_ls
+                    line_has_glyph = true
+                }
+                if !line_has_style || word_lh > line_lh { line_lh = word_lh }
+                if !line_has_style || word_asc > line_asc { line_asc = word_asc }
+                line_has_style = true
+                cur = w_end
+                continue
+            }
+
+            // Wrapped placement.
+            let join_w = if line_has_glyph {
+                if pend_ws_any {
+                    geom.max_f64(0.0, pend_ws_w + (if word_has_glyph { pend_ws_last_ls } else { 0.0f64 }))
+                } else if word_has_glyph {
+                    line_last_ls
+                } else {
+                    0.0f64
+                }
+            } else {
+                0.0f64
+            }
+            let cand = geom.max_f64(0.0, line_w + join_w) + word_w
+            if !line_has_glyph && cand <= limit + 1.0e-6 {
+                line_w = cand
+                line_has_glyph = word_has_glyph
+                line_last_ls = word_last_ls
+                line_lh = if line_has_style { geom.max_f64(line_lh, word_lh) } else { word_lh }
+                line_asc = if line_has_style { geom.max_f64(line_asc, word_asc) } else { word_asc }
+                line_has_style = true
+                pend_ws_w = 0.0
+                pend_ws_any = false
+            } else if line_has_glyph && cand <= limit + 1.0e-6 {
+                line_w = cand
+                if word_has_glyph { line_last_ls = word_last_ls }
+                line_lh = if line_has_style { geom.max_f64(line_lh, word_lh) } else { word_lh }
+                line_asc = if line_has_style { geom.max_f64(line_asc, word_asc) } else { word_asc }
+                line_has_style = true
+                pend_ws_w = 0.0
+                pend_ws_any = false
+            } else {
+                // Flush existing line if it holds content, dropping trailing whitespace.
+                if line_has_glyph {
+                    let eb = if first_in_para { para_gap } else { 0.0f64 }
+                    flush_line(mut acc, line_w, line_lh, line_asc, eb)
+                    first_in_para = false
+                    line_w = 0.0
+                    line_has_glyph = false
+                    line_last_ls = 0.0
+                    line_lh = p_meta.lh
+                    line_asc = p_meta.asc
+                    line_has_style = false
+                    pend_ws_w = 0.0
+                    pend_ws_any = false
+                    if acc.stopped { break }
+                }
+                if line_w + word_w <= limit + 1.0e-6 {
+                    line_w = line_w + word_w
+                    line_has_glyph = word_has_glyph
+                    line_last_ls = word_last_ls
+                    line_lh = word_lh
+                    line_asc = word_asc
+                    line_has_style = true
+                } else {
+                    // Break an oversized word glyph-by-glyph (at least 1 glyph per line).
+                    let gc = w_start
+                    while gc < w_end && !acc.stopped {
+                        let (cp, blen) = decode_utf8(td.content, gc)
+                        let m = metrics_at(td, base, gc)
+                        let gw = glyph_base_width(cp, m)
+                        if is_combining_cp(cp) {
+                            gc += blen
+                            continue
+                        }
+                        let g_cand = if line_has_glyph {
+                            geom.max_f64(0.0, line_w + line_last_ls) + gw
+                        } else {
+                            line_w + gw
+                        }
+                        if line_has_glyph && g_cand > limit + 1.0e-6 {
+                            let eb = if first_in_para { para_gap } else { 0.0f64 }
+                            flush_line(mut acc, line_w, line_lh, line_asc, eb)
+                            first_in_para = false
+                            if acc.stopped { break }
+                            line_w = gw
+                            line_last_ls = m.ls
+                            line_has_glyph = true
+                            line_lh = m.lh
+                            line_asc = m.asc
+                            line_has_style = true
+                        } else {
+                            line_w = g_cand
+                            line_last_ls = m.ls
+                            line_has_glyph = true
+                            if !line_has_style || m.lh > line_lh { line_lh = m.lh }
+                            if !line_has_style || m.asc > line_asc { line_asc = m.asc }
+                            line_has_style = true
+                        }
+                        gc += blen
+                    }
+                }
+            }
+            cur = w_end
+        }
+
+        if !acc.stopped {
+            let eb = if first_in_para { para_gap } else { 0.0f64 }
+            let out_w = if line_has_glyph { line_w } else { 0.0f64 }
+            flush_line(mut acc, out_w, line_lh, line_asc, eb)
+        }
+
+        prev_para_space = if p_meta.para_spacing > 0.0 { p_meta.para_spacing } else { base.para_spacing }
+        para_idx += 1u64
+        if !has_nl { break }
+        pos = p_end + 1u64
+    }
+
+    (ceil64(acc.max_w), ceil64(acc.total_h), snap64(acc.first_baseline))
+}
+
+priv fn layout_text_node(mut d: doc.Doc, idx: u64, forced_w: bool, forced_h: bool, _w_changed: bool) -> bool {
+    let .Some(td_ref) = d.nodes[idx].text else { return false }
+    let ar = td_ref.auto_resize
+    let mw = td_ref.measured_w
+    let mh = td_ref.measured_h
+    let mfw = td_ref.measured_for_w
+    let has_real = mh > 0.0 && mfw >= 0.0 && std.f64.is_finite(mfw)
+    let cur_w = geom.max_f64(0.0, geom.finite_or(d.nodes[idx].w, 0.0))
+    let cur_h = geom.max_f64(0.0, geom.finite_or(d.nodes[idx].h, 0.0))
+    let (mn_w, mx_w) = bounds_w_lu(d.nodes[idx].layout)
+    let (mn_h, mx_h) = bounds_h_lu(d.nodes[idx].layout)
+    let has_mx_w = d.nodes[idx].layout.has_max_w
+
+    let new_w = cur_w
+    let new_h = cur_h
+    let refresh_metrics = false
+    let ref_w = mw
+    let ref_h = mh
+    let ref_bl = td_ref.baseline
+
+    match ar {
+        .WidthAndHeight => {
+            if !forced_w {
+                let real_unconstrained = has_real && mfw == 0.0
+                // Never reuse a wrapped measurement (`mfw > 0.0`) as an unconstrained single-line width.
+                let cached_unconstrained = mfw <= 0.0 && mw > 0.0 && mh > 0.0
+                let multi_para = td_ref.content.contains("\n")
+                let (ew, eh, ebl) = if real_unconstrained || (cached_unconstrained && !multi_para) {
+                    (mw, mh, td_ref.baseline)
+                } else {
+                    estimate_text_size(td_ref, 0.0)
+                }
+                let raw_w = if real_unconstrained {
+                    geom.max_f64(0.0, geom.finite_or(mw, 0.0))
+                } else if mfw <= 0.0 && mw > 0.0 {
+                    mw
+                } else {
+                    ew
+                }
+                let clamped_w = from_lu(iclamp(to_lu_ceil(raw_w), mn_w, mx_w))
+                new_w = clamped_w
+                if !forced_h {
+                    if has_mx_w && clamped_w + 0.01 < raw_w {
+                        if has_real && std.f32.to_bits(mfw.to_f32()) == std.f32.to_bits(clamped_w.to_f32()) {
+                            new_h = from_lu(iclamp(to_lu_ceil(mh), mn_h, mx_h))
+                        } else {
+                            let (_ww, wh, wbl) = estimate_text_size(td_ref, clamped_w)
+                            new_h = from_lu(iclamp(to_lu_ceil(wh), mn_h, mx_h))
+                            if mw > 0.0 || mh > 0.0 {
+                                // Clear `measured_w` so a wrapped width is never mistaken for unconstrained later.
+                                refresh_metrics = true; ref_w = 0.0; ref_h = wh; ref_bl = wbl
+                            }
+                        }
+                    } else {
+                        let raw_h = if real_unconstrained || (cached_unconstrained && !multi_para) { mh } else { eh }
+                        new_h = from_lu(iclamp(to_lu_ceil(raw_h), mn_h, mx_h))
+                        if !real_unconstrained && ((multi_para && mh > 0.0 && std.f64.abs(mh - eh) > CHANGE_EPS) || mfw > 0.0) {
+                            refresh_metrics = true; ref_w = raw_w; ref_h = eh; ref_bl = ebl
+                        }
+                    }
+                }
+            } else if !forced_h {
+                if has_real && std.f32.to_bits(mfw.to_f32()) == std.f32.to_bits(cur_w.to_f32()) {
+                    new_h = from_lu(iclamp(to_lu_ceil(mh), mn_h, mx_h))
+                } else {
+                    // Width was forced by a Fill/Stretch parent: recompute wrapped height
+                    // at `cur_w` when no matching real host measurement exists so stale cached
+                    // `measured_h` cannot survive narrowing, widening, or repeated layout passes.
+                    let (_ew, wh, ebl) = estimate_text_size(td_ref, cur_w)
+                    new_h = from_lu(iclamp(to_lu_ceil(wh), mn_h, mx_h))
+                    if mw > 0.0 || mh > 0.0 {
+                        // Clear `measured_w` so switching the parent frame back to Hug restores the full line width.
+                        refresh_metrics = true; ref_w = 0.0; ref_h = wh; ref_bl = ebl
+                    }
+                }
+            }
+        }
+        .Height => {
+            if !forced_w && (d.nodes[idx].layout.has_min_w || d.nodes[idx].layout.has_max_w) {
+                new_w = from_lu(iclamp(to_lu_nonneg(cur_w), mn_w, mx_w))
+            }
+            if !forced_h {
+                if has_real && std.f32.to_bits(mfw.to_f32()) == std.f32.to_bits(new_w.to_f32()) {
+                    new_h = from_lu(iclamp(to_lu_ceil(mh), mn_h, mx_h))
+                } else {
+                    // Recompute wrapped height at `new_w` (including `para_spacing`) when
+                    // no matching real host measurement exists.
+                    let (ew, wh, ebl) = estimate_text_size(td_ref, new_w)
+                    new_h = from_lu(iclamp(to_lu_ceil(wh), mn_h, mx_h))
+                    if mw > 0.0 || mh > 0.0 {
+                        refresh_metrics = true; ref_w = ew; ref_h = wh; ref_bl = ebl
+                    }
+                }
+            }
+        }
+        .Fixed | .Truncate => {
+            if !forced_w && (d.nodes[idx].layout.has_min_w || d.nodes[idx].layout.has_max_w) {
+                new_w = from_lu(iclamp(to_lu_nonneg(cur_w), mn_w, mx_w))
+            }
+            if !forced_h && (d.nodes[idx].layout.has_min_h || d.nodes[idx].layout.has_max_h) {
+                new_h = from_lu(iclamp(to_lu_nonneg(cur_h), mn_h, mx_h))
+            }
+        }
+    }
+    if refresh_metrics && !(ar is .Fixed || ar is .Truncate)
+        && (std.f64.abs(mw - ref_w) > CHANGE_EPS || std.f64.abs(mh - ref_h) > CHANGE_EPS || mfw != -1.0) {
+        if d.nodes[idx].text is .Some(td0) {
+            let nt = td0.clone()
+            nt.measured_w = ref_w
+            nt.measured_h = ref_h
+            nt.baseline = ref_bl
+            nt.measured_for_w = -1.0
+            d.nodes[idx].text = .Some(move nt)
+        }
+    }
+    set_node_size(mut d, idx, new_w, new_h)
+}
+
+// A container may be measured and laid out again at its resolved size. Bound the
+// combined work of these passes (including resize constraints), not just depth.
+priv struct LayoutWalk {
+    left: u64
+    active: Set<u64> = Set.new()
+}
+
+priv fn layout_walk(d: doc.Doc) -> LayoutWalk {
+    LayoutWalk { left: umax(4096u64, d.nodes.len() * 32u64) }
+}
+
+priv fn layout_children(d: doc.Doc, parent: u64, mut walk: LayoutWalk) -> Vec<geom.NodeId> {
+    let count = d.nodes[parent].children.len()
+    if count > walk.left { return [] }
+    walk.left -= count
+    let seen: Set<geom.NodeId> = Set.new()
+    let kids: Vec<geom.NodeId> = Vec.with_capacity(count)
+    for k in 0u64..count {
+        let id = d.nodes[parent].children[k]
+        let .Some(ci) = d.idx_of(id) else { continue }
+        if d.nodes[ci].parent != d.nodes[parent].id || walk.active.contains(ci) { continue }
+        if count <= 8u64 {
+            if kids.contains(id) { continue }
+        } else if !seen.insert(id) { continue }
+        kids.push(id)
+    }
+    kids
+}
+
+/// Returns `(baseline_lu, is_text_derived)` for baseline cross-alignment.
+priv fn node_baseline_info(d: doc.Doc, mut walk: LayoutWalk, idx: u64, depth: u32) -> (i64, bool) {
+    let h_lu = to_lu_nonneg(d.nodes[idx].h)
+    if depth > 32u32 || walk.active.contains(idx) { return (h_lu, false) }
+    if d.nodes[idx].kind is .Text {
+        if d.nodes[idx].text is .Some(td) {
+            let wrap_w = if td.auto_resize is .WidthAndHeight && !(d.nodes[idx].layout.sizing_w is .Fill) {
+                0.0f64
+            } else {
+                d.nodes[idx].w
+            }
+            let (content_h, bl) = if td.baseline > 0.0 && std.f64.is_finite(td.baseline) {
+                let ch = if td.measured_h > 0.0 { td.measured_h } else { d.nodes[idx].h }
+                (ch, td.baseline)
+            } else {
+                let (_, eh, ebl) = estimate_text_size(td, wrap_w)
+                (eh, ebl)
+            }
+            let slack = geom.max_f64(0.0, d.nodes[idx].h - content_h)
+            let adj = match td.align_v {
+                .Top => bl,
+                .Middle => bl + slack * 0.5,
+                .Bottom => bl + slack,
+            }
+            return (to_lu(adj), true)
+        }
+        return (h_lu, false)
+    }
+    if is_layout_container(d.nodes[idx].kind, d.nodes[idx].layout.mode) {
+        let _ = walk.active.insert(idx)
+        let kids = layout_children(d, idx, mut walk)
+        for k in 0u64..kids.len() {
+            let cid = kids[k]
+            if d.idx_of(cid) is .Some(ci) {
+                if d.nodes[ci].deleted || !d.nodes[ci].visible || d.nodes[ci].layout.abs_in_flow {
+                    continue
+                }
+                let (cbl, is_txt) = node_baseline_info(d, mut walk, ci, depth + 1u32)
+                if is_txt {
+                    let _ = walk.active.remove(idx)
+                    return (to_lu(d.nodes[ci].y) + cbl, true)
+                }
+            }
+        }
+        let _ = walk.active.remove(idx)
+    }
+    (h_lu, false)
+}
+
+@inline
+priv fn node_baseline_lu(d: doc.Doc, mut walk: LayoutWalk, idx: u64) -> i64 {
+    let (bl, _) = node_baseline_info(d, mut walk, idx, 0u32)
+    bl
+}
+
+// ---------------------------------------------------------------------------
+// Constraints (5x5 ConstraintH x ConstraintV)
+// ---------------------------------------------------------------------------
+
+priv fn apply_constraint_h(c: doc.ConstraintH, x: f64, w: f64, old_p: f64, new_p: f64) -> (f64, f64) {
+    let dp = new_p - old_p
+    if std.f64.abs(dp) <= 1.0e-12 { return (x, w) }
+    match c {
+        .Left => (x, w),
+        .Right => (snap64(x + dp), w),
+        .LeftRight => (x, snap64(geom.max_f64(0.0, w + dp))),
+        .Center => (snap64(x + dp * 0.5), w),
+        .Scale => {
+            if old_p > 1.0e-9 {
+                let r = new_p / old_p
+                (snap64(x * r), snap64(geom.max_f64(0.0, w * r)))
+            } else {
+                (x, w)
+            }
+        }
+    }
+}
+
+priv fn apply_constraint_v(c: doc.ConstraintV, y: f64, h: f64, old_p: f64, new_p: f64) -> (f64, f64) {
+    let dp = new_p - old_p
+    if std.f64.abs(dp) <= 1.0e-12 { return (y, h) }
+    match c {
+        .Top => (y, h),
+        .Bottom => (snap64(y + dp), h),
+        .TopBottom => (y, snap64(geom.max_f64(0.0, h + dp))),
+        .Center => (snap64(y + dp * 0.5), h),
+        .Scale => {
+            if old_p > 1.0e-9 {
+                let r = new_p / old_p
+                (snap64(y * r), snap64(geom.max_f64(0.0, h * r)))
+            } else {
+                (y, h)
+            }
+        }
+    }
+}
+
+priv fn constrain_children_rec(
+    mut d: doc.Doc,
+    mut walk: LayoutWalk,
+    parent_idx: u64,
+    only_abs: bool,
+    old_w: f64,
+    old_h: f64,
+    new_w: f64,
+    new_h: f64,
+    depth: u32,
+) -> bool {
+    if depth > MAX_DEPTH { return false }
+    if std.f64.abs(new_w - old_w) <= CHANGE_EPS && std.f64.abs(new_h - old_h) <= CHANGE_EPS {
+        return false
+    }
+    if d.nodes[parent_idx].children.is_empty() { return false }
+    // finish_abs_children may already own this stack entry.
+    let entered = walk.active.insert(parent_idx)
+    let kids = layout_children(d, parent_idx, mut walk)
+    let moved = false
+    for k in 0u64..kids.len() {
+        let cid = kids[k]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        if d.nodes[ci].deleted { continue }
+        if only_abs && !d.nodes[ci].layout.abs_in_flow { continue }
+        let ch_mode = d.nodes[ci].layout.constraint_h
+        let cv_mode = d.nodes[ci].layout.constraint_v
+        let ox = d.nodes[ci].x
+        let oy = d.nodes[ci].y
+        let ow = d.nodes[ci].w
+        let oh = d.nodes[ci].h
+        let (nx, raw_nw) = apply_constraint_h(ch_mode, ox, ow, old_w, new_w)
+        let (ny, raw_nh) = apply_constraint_v(cv_mode, oy, oh, old_h, new_h)
+        let nw = raw_nw
+        let nh = raw_nh
+        if std.f64.abs(raw_nw - ow) > CHANGE_EPS || std.f64.abs(raw_nh - oh) > CHANGE_EPS {
+            let (cw, ch) = clamp_node_size(d.nodes[ci].layout, raw_nw, raw_nh)
+            if std.f64.abs(raw_nw - ow) > CHANGE_EPS { nw = snap64(cw) }
+            if std.f64.abs(raw_nh - oh) > CHANGE_EPS { nh = snap64(ch) }
+        }
+        if set_node_pos(mut d, ci, nx, ny) { moved = true }
+        let w_diff = std.f64.abs(nw - ow) > CHANGE_EPS
+        let h_diff = std.f64.abs(nh - oh) > CHANGE_EPS
+        if set_node_size(mut d, ci, nw, nh) { moved = true }
+        if w_diff || h_diff {
+            let ckind = d.nodes[ci].kind
+            let cmode = d.nodes[ci].layout.mode
+            if is_layout_container(ckind, cmode) {
+                if constrain_children_rec(mut d, mut walk, ci, true, ow, oh, nw, nh, depth + 1u32) {
+                    moved = true
+                }
+                if layout_node(mut d, mut walk, cid, w_diff, h_diff, w_diff, depth + 1u32) {
+                    moved = true
+                }
+            } else if ckind.is_container() && !(ckind is .Boolean) {
+                if constrain_children_rec(mut d, mut walk, ci, false, ow, oh, nw, nh, depth + 1u32) {
+                    moved = true
+                }
+            } else if ckind is .Text && w_diff {
+                if layout_text_node(mut d, ci, true, h_diff, true) {
+                    moved = true
+                }
+            }
+        }
+    }
+    if entered { let _ = walk.active.remove(parent_idx) }
+    moved
+}
+
+/// Assigns a new `(new_w, new_h)` to a child during layout, propagating resize constraints to
+/// `Free`-mode children or `abs_in_flow` children when its dimensions actually change.
+/// Returns `(any_moved, w_changed, h_changed)`.
+priv fn assign_child_size(mut d: doc.Doc, mut walk: LayoutWalk, ci: u64, new_w: f64, new_h: f64, depth: u32) -> (bool, bool, bool) {
+    let ow = d.nodes[ci].w
+    let oh = d.nodes[ci].h
+    let wc = std.f64.abs(new_w - ow) > CHANGE_EPS
+    let hc = std.f64.abs(new_h - oh) > CHANGE_EPS
+    if !wc && !hc { return (false, false, false) }
+    let moved = set_node_size(mut d, ci, new_w, new_h)
+    let ckind = d.nodes[ci].kind
+    let cmode = d.nodes[ci].layout.mode
+    if ckind.is_container() && !(ckind is .Page) && !(ckind is .Boolean) {
+        let only_abs = is_layout_container(ckind, cmode)
+        if constrain_children_rec(mut d, mut walk, ci, only_abs, ow, oh, new_w, new_h, depth + 1u32) {
+            moved = true
+        }
+    }
+    (moved, wc, hc)
+}
+
+/// Updates `Free`-mode children (and `abs_in_flow` children of Auto Layout/Grid frames) when
+/// `frame_id` is resized from `(old_w, old_h)` to `(new_w, new_h)`, recursing into resized child
+/// frames and re-running layout for Auto Layout/Grid containers.
+pub fn apply_constraints_on_resize(
+    mut d: doc.Doc,
+    frame_id: geom.NodeId,
+    old_w: f64,
+    old_h: f64,
+    new_w: f64,
+    new_h: f64,
+) {
+    let .Some(fi) = d.idx_of(frame_id) else { return }
+    if d.nodes[fi].deleted { return }
+    if !std.f64.is_finite(old_w) || !std.f64.is_finite(old_h)
+        || !std.f64.is_finite(new_w) || !std.f64.is_finite(new_h) {
+        return
+    }
+    let ow = geom.max_f64(0.0, old_w)
+    let oh = geom.max_f64(0.0, old_h)
+    let nw = geom.max_f64(0.0, new_w)
+    let nh = geom.max_f64(0.0, new_h)
+    let walk = layout_walk(d)
+    let moved = set_node_size(mut d, fi, nw, nh)
+    let kind = d.nodes[fi].kind
+    let mode = d.nodes[fi].layout.mode
+    if is_layout_container(kind, mode) {
+        if constrain_children_rec(mut d, mut walk, fi, true, ow, oh, nw, nh, 0u32) { moved = true }
+        if layout_node(mut d, mut walk, frame_id, false, false, std.f64.abs(nw - ow) > CHANGE_EPS, 0u32) {
+            moved = true
+        }
+    } else if kind.is_container() && !(kind is .Boolean) {
+        let only_abs = !(mode is .Free)
+        if constrain_children_rec(mut d, mut walk, fi, only_abs, ow, oh, nw, nh, 0u32) { moved = true }
+    }
+    d.recompute_subtree_transforms(frame_id)
+    if moved { d.rev += 1u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Auto Layout (Flexbox): Horizontal, Vertical, Wrap
+// ---------------------------------------------------------------------------
+
+priv struct FlexItem {
+    id: geom.NodeId
+    idx: u64
+    fill_main: bool
+    fill_cross: bool
+    mn_main: i64
+    mx_main: i64
+    mn_cross: i64
+    mx_cross: i64
+    main: i64
+    cross: i64
+    asc: i64
+    laid_out: bool
+}
+
+@derive(Copy)
+priv struct FlexLine {
+    start: u64
+    end: u64
+    cross: i64
+    max_asc: i64
+}
+
+/// Exact CSS Flexbox §9.7 / Blink equal-split `Fill` resolution with `min`/`max`
+/// freeze-and-redistribute in integer 1/64 px units (zero slack, zero overflow).
+priv fn resolve_fill_line(mut items: Vec<FlexItem>, j0: u64, j1: u64, inner_main: i64, mgap: i64) {
+    let count = j1 - j0
+    if count == 0u64 { return }
+    let gaps = if count > 1u64 { lu_mul_count(mgap, count - 1u64) } else { 0i64 }
+    let remaining = inner_main - gaps
+    let frozen: Vec<bool> = Vec.filled(count, false)
+    let raw: Vec<i64> = Vec.filled(count, 0i64)
+    let adj: Vec<i64> = Vec.filled(count, 0i64)
+    let unfrozen: u64 = 0u64
+
+    for t in 0u64..count {
+        let ix = j0 + t
+        if !items[ix].fill_main {
+            let v = iclamp(items[ix].main, items[ix].mn_main, items[ix].mx_main)
+            items[ix].main = v
+            frozen[t] = true
+            remaining = remaining - v
+        } else {
+            unfrozen += 1u64
+        }
+    }
+    if unfrozen == 0u64 { return }
+
+    let guard: u64 = 0u64
+    let max_iter = count + 2u64
+    while unfrozen > 0u64 && guard < max_iter {
+        guard += 1u64
+        if remaining <= 0i64 {
+            for t in 0u64..count {
+                if !frozen[t] {
+                    items[j0 + t].main = items[j0 + t].mn_main
+                    frozen[t] = true
+                }
+            }
+            break
+        }
+        let uf_i = unfrozen.to_i64()
+        let q = remaining / uf_i
+        let rem = (remaining % uf_i).to_u64()
+        let seen: u64 = 0u64
+        let total_viol: i64 = 0i64
+        for t in 0u64..count {
+            if frozen[t] { continue }
+            let share = q + (if seen < rem { 1i64 } else { 0i64 })
+            seen += 1u64
+            let ix = j0 + t
+            let c = iclamp(share, items[ix].mn_main, items[ix].mx_main)
+            raw[t] = share
+            adj[t] = c
+            total_viol = total_viol + (c - share)
+        }
+        if total_viol == 0i64 {
+            for t in 0u64..count {
+                if !frozen[t] {
+                    items[j0 + t].main = adj[t]
+                    frozen[t] = true
+                }
+            }
+            break
+        }
+        let froze_any = false
+        for t in 0u64..count {
+            if frozen[t] { continue }
+            let v = adj[t] - raw[t]
+            if (total_viol > 0i64 && v > 0i64) || (total_viol < 0i64 && v < 0i64) {
+                items[j0 + t].main = adj[t]
+                frozen[t] = true
+                remaining = remaining - adj[t]
+                unfrozen -= 1u64
+                froze_any = true
+            }
+        }
+        if !froze_any {
+            for t in 0u64..count {
+                if !frozen[t] {
+                    items[j0 + t].main = adj[t]
+                }
+            }
+            break
+        }
+    }
+}
+
+/// Computes the cumulative extra main-axis offset before item `k` (0-based out of `n`)
+/// for `align_main`, avoiding 1/64 px cumulative rounding drift.
+@inline
+priv fn main_extra_before(align: doc.AlignMain, free: i64, k: u64, n: u64) -> i64 {
+    match align {
+        .Start => 0i64,
+        .End => free,
+        .Center => lu_round_frac(free, 1u64, 2u64),
+        .SpaceBetween => {
+            if free > 0i64 && n > 1u64 {
+                lu_round_frac(free, k, n - 1u64)
+            } else {
+                0i64
+            }
+        }
+        .SpaceAround => {
+            if free > 0i64 && n > 0u64 {
+                lu_round_frac(free, 2u64 * k + 1u64, 2u64 * n)
+            } else {
+                0i64
+            }
+        }
+        .SpaceEvenly => {
+            if free > 0i64 && n > 0u64 {
+                lu_round_frac(free, k + 1u64, n + 1u64)
+            } else {
+                0i64
+            }
+        }
+    }
+}
+
+priv fn layout_flex(mut d: doc.Doc, mut walk: LayoutWalk, id: geom.NodeId, forced_w: bool, forced_h: bool, depth: u32) -> bool {
+    let .Some(pi) = d.idx_of(id) else { return false }
+    let mode = d.nodes[pi].layout.mode
+    let is_row = !(mode is .Vertical)
+    let is_wrap = mode is .Wrap
+    let gap_auto = d.nodes[pi].layout.gap_auto
+    let align_main = if gap_auto { doc.AlignMain.SpaceBetween } else { d.nodes[pi].layout.align_main }
+    let align_cross = d.nodes[pi].layout.align_cross
+    let mgap = if gap_auto { 0i64 } else { to_lu(d.nodes[pi].layout.gap) }
+    let cgap = to_lu(d.nodes[pi].layout.cross_gap)
+    let pad = effective_pad_lu(d.nodes[pi])
+    let pad_h = pad.left + pad.right
+    let pad_v = pad.top + pad.bottom
+    let (p_mn_w, p_mx_w) = bounds_w_lu(d.nodes[pi].layout)
+    let (p_mn_h, p_mx_h) = bounds_h_lu(d.nodes[pi].layout)
+    let p_has_mx_w = d.nodes[pi].layout.has_max_w
+    let hug_w = !forced_w && d.nodes[pi].layout.sizing_w is .Hug
+    let hug_h = !forced_h && d.nodes[pi].layout.sizing_h is .Hug
+    let orig_w = d.nodes[pi].w
+    let orig_h = d.nodes[pi].h
+    let stretch_cross = align_cross is .Stretch
+    let baseline_cross = is_row && align_cross is .Baseline
+
+    let kids = layout_children(d, pi, mut walk)
+    let items: Vec<FlexItem> = Vec.with_capacity(kids.len())
+    let abs_kids: Vec<geom.NodeId> = []
+    for k in 0u64..kids.len() {
+        let cid = kids[k]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        if d.nodes[ci].deleted { continue }
+        if d.nodes[ci].layout.abs_in_flow {
+            abs_kids.push(cid)
+            continue
+        }
+        if !d.nodes[ci].visible { continue }
+        let (cmn_w, cmx_w) = bounds_w_lu(d.nodes[ci].layout)
+        let (cmn_h, cmx_h) = bounds_h_lu(d.nodes[ci].layout)
+        let fw = d.nodes[ci].layout.sizing_w is .Fill
+        let fh = d.nodes[ci].layout.sizing_h is .Fill
+        if is_row {
+            items.push(FlexItem {
+                id: cid,
+                idx: ci,
+                fill_main: fw,
+                fill_cross: fh,
+                mn_main: cmn_w,
+                mx_main: cmx_w,
+                mn_cross: cmn_h,
+                mx_cross: cmx_h,
+                main: to_lu_nonneg(d.nodes[ci].w),
+                cross: to_lu_nonneg(d.nodes[ci].h),
+                asc: 0i64,
+                laid_out: false,
+            })
+        } else {
+            items.push(FlexItem {
+                id: cid,
+                idx: ci,
+                fill_main: fh,
+                fill_cross: fw,
+                mn_main: cmn_h,
+                mx_main: cmx_h,
+                mn_cross: cmn_w,
+                mx_cross: cmx_w,
+                main: to_lu_nonneg(d.nodes[ci].h),
+                cross: to_lu_nonneg(d.nodes[ci].w),
+                asc: 0i64,
+                laid_out: false,
+            })
+        }
+    }
+
+    let moved = false
+    let n = items.len()
+
+    // Empty container fast path: keep the previous size (at least padding) on Hug axes so
+    // removing the last in-flow child never collapses the frame to 0 and hides it on canvas.
+    if n == 0u64 {
+        let final_w = if hug_w {
+            iclamp(imax(to_lu_nonneg(orig_w), pad_h), p_mn_w, p_mx_w)
+        } else if !forced_w {
+            iclamp(to_lu_nonneg(orig_w), p_mn_w, p_mx_w)
+        } else {
+            to_lu_nonneg(orig_w)
+        }
+        let final_h = if hug_h {
+            iclamp(imax(to_lu_nonneg(orig_h), pad_v), p_mn_h, p_mx_h)
+        } else if !forced_h {
+            iclamp(to_lu_nonneg(orig_h), p_mn_h, p_mx_h)
+        } else {
+            to_lu_nonneg(orig_h)
+        }
+        let fw_f = if hug_w || (!forced_w && (d.nodes[pi].layout.has_min_w || d.nodes[pi].layout.has_max_w)) { from_lu(final_w) } else { orig_w }
+        let fh_f = if hug_h || (!forced_h && (d.nodes[pi].layout.has_min_h || d.nodes[pi].layout.has_max_h)) { from_lu(final_h) } else { orig_h }
+        if set_node_size(mut d, pi, fw_f, fh_f) { moved = true }
+        if finish_abs_children(mut d, mut walk, pi, abs_kids.view_of(), orig_w, orig_h, fw_f, fh_f, depth) {
+            moved = true
+        }
+        return moved
+    }
+
+    if !is_row {
+        // ---- VERTICAL (single column) ----
+        // 1. Determine parent width (cross axis) first so Fill/Stretch children wrap text at the right width.
+        let inner_w = 0i64
+        let parent_w_lu = to_lu_nonneg(orig_w)
+        if hug_w {
+            let any_non_fill_w = false
+            let max_cw = 0i64
+            for k in 0u64..n {
+                if !items[k].fill_cross {
+                    any_non_fill_w = true
+                    if layout_node(mut d, mut walk, items[k].id, false, false, false, depth + 1u32) { moved = true }
+                    items[k].laid_out = true
+                    let ci = items[k].idx
+                    let cw = iclamp(to_lu_nonneg(d.nodes[ci].w), items[k].mn_cross, items[k].mx_cross)
+                    let ch = iclamp(to_lu_nonneg(d.nodes[ci].h), items[k].mn_main, items[k].mx_main)
+                    items[k].cross = cw
+                    items[k].main = ch
+                    if cw > max_cw { max_cw = cw }
+                } else if items[k].mn_cross > max_cw {
+                    max_cw = items[k].mn_cross
+                }
+            }
+            if !any_non_fill_w {
+                for k in 0u64..n {
+                    if layout_node(mut d, mut walk, items[k].id, false, false, false, depth + 1u32) { moved = true }
+                    items[k].laid_out = true
+                    let ci = items[k].idx
+                    let cw = iclamp(to_lu_nonneg(d.nodes[ci].w), items[k].mn_cross, items[k].mx_cross)
+                    let ch = iclamp(to_lu_nonneg(d.nodes[ci].h), items[k].mn_main, items[k].mx_main)
+                    items[k].cross = cw
+                    items[k].main = ch
+                    if cw > max_cw { max_cw = cw }
+                }
+            }
+            parent_w_lu = iclamp(max_cw + pad_h, p_mn_w, p_mx_w)
+            inner_w = imax(0i64, parent_w_lu - pad_h)
+        } else {
+            if !forced_w {
+                parent_w_lu = iclamp(parent_w_lu, p_mn_w, p_mx_w)
+            }
+            inner_w = imax(0i64, parent_w_lu - pad_h)
+        }
+
+        // 2. Resolve each child's width and lay out non-Fill-height (or all if hug_h) children
+        //    so wrapped text and nested Hug containers yield exact heights.
+        for k in 0u64..n {
+            let ci = items[k].idx
+            let wants_stretch_w = items[k].fill_cross || stretch_cross
+            if wants_stretch_w {
+                let tw = iclamp(inner_w, items[k].mn_cross, items[k].mx_cross)
+                items[k].cross = tw
+                let (m1, wc, _) = assign_child_size(mut d, mut walk, ci, from_lu(tw), d.nodes[ci].h, depth)
+                if m1 { moved = true }
+                if !items[k].fill_main || hug_h {
+                    if !items[k].laid_out || wc {
+                        if layout_node(mut d, mut walk, items[k].id, true, false, wc, depth + 1u32) { moved = true }
+                        items[k].laid_out = true
+                    }
+                    items[k].main = iclamp(to_lu_nonneg(d.nodes[ci].h), items[k].mn_main, items[k].mx_main)
+                }
+            } else if !items[k].fill_main || hug_h {
+                if !items[k].laid_out {
+                    if layout_node(mut d, mut walk, items[k].id, false, false, false, depth + 1u32) { moved = true }
+                    items[k].laid_out = true
+                }
+                let cw = iclamp(to_lu_nonneg(d.nodes[ci].w), items[k].mn_cross, items[k].mx_cross)
+                let (m1, wc, _) = assign_child_size(mut d, mut walk, ci, from_lu(cw), d.nodes[ci].h, depth)
+                if m1 { moved = true }
+                if wc {
+                    if layout_node(mut d, mut walk, items[k].id, true, false, true, depth + 1u32) { moved = true }
+                }
+                items[k].cross = cw
+                items[k].main = iclamp(to_lu_nonneg(d.nodes[ci].h), items[k].mn_main, items[k].mx_main)
+            }
+        }
+
+        // 3. Determine parent height (main axis) and resolve vertical Fill items.
+        let total_gaps = if n > 1u64 { lu_mul_count(mgap, n - 1u64) } else { 0i64 }
+        let any_fill_h = false
+        for k in 0u64..n {
+            if items[k].fill_main { any_fill_h = true }
+        }
+        let parent_h_lu = to_lu_nonneg(orig_h)
+        let inner_h = 0i64
+        if hug_h {
+            let sum_h = 0i64
+            for k in 0u64..n { sum_h = sum_h + items[k].main }
+            let unclamped_inner = imax(0i64, sum_h + total_gaps)
+            parent_h_lu = iclamp(unclamped_inner + pad_v, p_mn_h, p_mx_h)
+            inner_h = imax(0i64, parent_h_lu - pad_v)
+            if any_fill_h && inner_h != unclamped_inner {
+                resolve_fill_line(mut items, 0u64, n, inner_h, mgap)
+            }
+        } else {
+            if !forced_h {
+                parent_h_lu = iclamp(parent_h_lu, p_mn_h, p_mx_h)
+            }
+            inner_h = imax(0i64, parent_h_lu - pad_v)
+            if any_fill_h {
+                resolve_fill_line(mut items, 0u64, n, inner_h, mgap)
+            }
+        }
+
+        // 4. Commit sizes and lay out any Fill-height (or clamped) children.
+        for k in 0u64..n {
+            let ci = items[k].idx
+            let wants_stretch_w = items[k].fill_cross || stretch_cross
+            let th = items[k].main
+            let tw = if wants_stretch_w {
+                items[k].cross
+            } else if items[k].laid_out {
+                items[k].cross
+            } else {
+                iclamp(to_lu_nonneg(d.nodes[ci].w), items[k].mn_cross, items[k].mx_cross)
+            }
+            let (m1, wc, hc) = assign_child_size(mut d, mut walk, ci, from_lu(tw), from_lu(th), depth)
+            if m1 { moved = true }
+            if !items[k].laid_out || hc || wc {
+                let fw_flag = wants_stretch_w || wc
+                let fh_flag = items[k].fill_main || hc
+                if layout_node(mut d, mut walk, items[k].id, fw_flag, fh_flag, wc, depth + 1u32) { moved = true }
+                items[k].laid_out = true
+                if !wants_stretch_w {
+                    let cw2 = iclamp(to_lu_nonneg(d.nodes[ci].w), items[k].mn_cross, items[k].mx_cross)
+                    if cw2 != to_lu_nonneg(d.nodes[ci].w) {
+                        let (m2, _, _) = assign_child_size(mut d, mut walk, ci, from_lu(cw2), d.nodes[ci].h, depth)
+                        if m2 { moved = true }
+                    }
+                    items[k].cross = cw2
+                }
+            }
+        }
+
+        // 5. Position children.
+        let used_h = 0i64
+        for k in 0u64..n { used_h = used_h + items[k].main }
+        let free_h = inner_h - (used_h + total_gaps)
+        let prefix_h = 0i64
+        for k in 0u64..n {
+            let ci = items[k].idx
+            let y_lu = pad.top + prefix_h + lu_mul_count(mgap, k) + main_extra_before(align_main, free_h, k, n)
+            let free_x = inner_w - items[k].cross
+            let ox = match align_cross {
+                .Start | .Stretch | .Baseline => 0i64,
+                .Center => lu_round_frac(free_x, 1u64, 2u64),
+                .End => free_x,
+            }
+            let x_lu = pad.left + ox
+            if set_node_pos(mut d, ci, from_lu(x_lu), from_lu(y_lu)) { moved = true }
+            prefix_h = prefix_h + items[k].main
+        }
+
+        // 6. Commit parent size and abs_in_flow children.
+        let fw_f = if hug_w || (!forced_w && (d.nodes[pi].layout.has_min_w || d.nodes[pi].layout.has_max_w)) { from_lu(parent_w_lu) } else { orig_w }
+        let fh_f = if hug_h || (!forced_h && (d.nodes[pi].layout.has_min_h || d.nodes[pi].layout.has_max_h)) { from_lu(parent_h_lu) } else { orig_h }
+        if set_node_size(mut d, pi, fw_f, fh_f) { moved = true }
+        if finish_abs_children(mut d, mut walk, pi, abs_kids.view_of(), orig_w, orig_h, fw_f, fh_f, depth) {
+            moved = true
+        }
+        return moved
+    }
+
+    // ---- HORIZONTAL & WRAP ----
+    // 1. Measure intrinsic widths of non-Fill-width children (and all children if hug_w).
+    //    Fixed-width containers defer layout to step 4 so both axes are resolved in one pass.
+    for k in 0u64..n {
+        if !items[k].fill_main || (hug_w && !is_wrap) || (hug_w && is_wrap && !p_has_mx_w) {
+            let ci = items[k].idx
+            if needs_intrinsic_w(d.nodes[ci]) {
+                if layout_node(mut d, mut walk, items[k].id, false, false, false, depth + 1u32) { moved = true }
+                items[k].laid_out = true
+            }
+            items[k].main = iclamp(to_lu_nonneg(d.nodes[ci].w), items[k].mn_main, items[k].mx_main)
+            items[k].cross = iclamp(to_lu_nonneg(d.nodes[ci].h), items[k].mn_cross, items[k].mx_cross)
+        } else if is_wrap {
+            // In Wrap, Fill-width items break using their min_w (0 if unset), matching CSS `flex: 1 0 0`.
+            items[k].main = items[k].mn_main
+        }
+    }
+
+    // 2. Break into lines.
+    let parent_w_lu = to_lu_nonneg(orig_w)
+    if !hug_w && !forced_w {
+        parent_w_lu = iclamp(parent_w_lu, p_mn_w, p_mx_w)
+    }
+    let wrap_limit = if !is_wrap {
+        LU_UNBOUNDED
+    } else if !hug_w {
+        imax(0i64, parent_w_lu - pad_h)
+    } else if p_has_mx_w {
+        imax(0i64, p_mx_w - pad_h)
+    } else {
+        LU_UNBOUNDED
+    }
+
+    let lines: Vec<FlexLine> = []
+    if !is_wrap || wrap_limit >= LU_UNBOUNDED {
+        lines.push(FlexLine { start: 0u64, end: n, cross: 0i64, max_asc: 0i64 })
+    } else {
+        let ls: u64 = 0u64
+        let used = items[0u64].main
+        for k in 1u64..n {
+            let hyp = items[k].main
+            if used + mgap + hyp > wrap_limit {
+                lines.push(FlexLine { start: ls, end: k, cross: 0i64, max_asc: 0i64 })
+                ls = k
+                used = hyp
+            } else {
+                used = used + mgap + hyp
+            }
+        }
+        lines.push(FlexLine { start: ls, end: n, cross: 0i64, max_asc: 0i64 })
+    }
+
+    // 3. Finalize parent width (inner_w).
+    let inner_w = 0i64
+    let unclamped_max_line_w = 0i64
+    if hug_w {
+        for li in 0u64..lines.len() {
+            let l0 = lines[li].start
+            let l1 = lines[li].end
+            let lw = 0i64
+            for k in l0..l1 { lw = lw + items[k].main }
+            if l1 - l0 > 1u64 { lw = lw + lu_mul_count(mgap, l1 - l0 - 1u64) }
+            if lw > unclamped_max_line_w { unclamped_max_line_w = lw }
+        }
+        unclamped_max_line_w = imax(0i64, unclamped_max_line_w)
+        parent_w_lu = iclamp(unclamped_max_line_w + pad_h, p_mn_w, p_mx_w)
+        inner_w = imax(0i64, parent_w_lu - pad_h)
+    } else {
+        inner_w = imax(0i64, parent_w_lu - pad_h)
+    }
+
+    let single_line_def_h = lines.len() == 1u64 && !hug_h
+    let def_parent_h_lu = if !hug_h {
+        if !forced_h { iclamp(to_lu_nonneg(orig_h), p_mn_h, p_mx_h) } else { to_lu_nonneg(orig_h) }
+    } else {
+        0i64
+    }
+    let def_inner_h = imax(0i64, def_parent_h_lu - pad_v)
+
+    // 4. Resolve Fill widths per line, lay out children at their resolved widths, and measure line cross size.
+    for li in 0u64..lines.len() {
+        let l0 = lines[li].start
+        let l1 = lines[li].end
+        let any_fill_w = false
+        for k in l0..l1 {
+            if items[k].fill_main { any_fill_w = true }
+        }
+        if any_fill_w && (!hug_w || inner_w != unclamped_max_line_w || lines.len() > 1u64) {
+            resolve_fill_line(mut items, l0, l1, inner_w, mgap)
+        }
+        for k in l0..l1 {
+            let ci = items[k].idx
+            let tw = items[k].main
+            let wants_stretch_h = items[k].fill_cross || stretch_cross
+            if single_line_def_h && wants_stretch_h && !(baseline_cross && !items[k].fill_cross) {
+                // Single-pass shortcut when both width and height are already definite.
+                let th = iclamp(def_inner_h, items[k].mn_cross, items[k].mx_cross)
+                let (m1, wc, hc) = assign_child_size(mut d, mut walk, ci, from_lu(tw), from_lu(th), depth)
+                if m1 { moved = true }
+                if !items[k].laid_out || wc || hc {
+                    if layout_node(mut d, mut walk, items[k].id, items[k].fill_main || wc, true, wc, depth + 1u32) {
+                        moved = true
+                    }
+                    items[k].laid_out = true
+                }
+                items[k].cross = th
+            } else {
+                let (m1, wc, _) = assign_child_size(mut d, mut walk, ci, from_lu(tw), d.nodes[ci].h, depth)
+                if m1 { moved = true }
+                if !items[k].laid_out || wc {
+                    if layout_node(mut d, mut walk, items[k].id, items[k].fill_main || wc, false, wc, depth + 1u32) {
+                        moved = true
+                    }
+                    items[k].laid_out = true
+                }
+                let ch = iclamp(to_lu_nonneg(d.nodes[ci].h), items[k].mn_cross, items[k].mx_cross)
+                if ch != to_lu_nonneg(d.nodes[ci].h) && !items[k].fill_cross {
+                    let (m2, _, hc2) = assign_child_size(mut d, mut walk, ci, d.nodes[ci].w, from_lu(ch), depth)
+                    if m2 { moved = true }
+                    if hc2 {
+                        if layout_node(mut d, mut walk, items[k].id, items[k].fill_main, true, false, depth + 1u32) {
+                            moved = true
+                        }
+                    }
+                }
+                items[k].cross = ch
+            }
+        }
+
+        // Compute intrinsic line cross size (and max ascent for Baseline).
+        let any_non_fill_h = false
+        for k in l0..l1 {
+            if !items[k].fill_cross { any_non_fill_h = true }
+        }
+        let lc = 0i64
+        let max_asc = 0i64
+        let max_desc = 0i64
+        let any_bl = false
+        for k in l0..l1 {
+            if baseline_cross && !items[k].fill_cross {
+                let a = node_baseline_lu(d, mut walk, items[k].idx)
+                let ds = items[k].cross - a
+                items[k].asc = a
+                if !any_bl || a > max_asc { max_asc = a }
+                if !any_bl || ds > max_desc { max_desc = ds }
+                any_bl = true
+            } else if !items[k].fill_cross || !any_non_fill_h {
+                if items[k].cross > lc { lc = items[k].cross }
+            } else if items[k].mn_cross > lc {
+                lc = items[k].mn_cross
+            }
+        }
+        if any_bl {
+            lc = imax(lc, imax(0i64, max_asc + max_desc))
+        }
+        lines[li].cross = lc
+        lines[li].max_asc = max_asc
+    }
+
+    // 5. Finalize parent height (inner_h) and stretch cross-axis Fill/Stretch items.
+    let num_lines = lines.len()
+    let total_cgaps = if num_lines > 1u64 { lu_mul_count(cgap, num_lines - 1u64) } else { 0i64 }
+    let sum_lines_h = 0i64
+    for li in 0u64..num_lines { sum_lines_h = sum_lines_h + lines[li].cross }
+    let total_lines_h = imax(0i64, sum_lines_h + total_cgaps)
+
+    let parent_h_lu = if hug_h {
+        iclamp(total_lines_h + pad_v, p_mn_h, p_mx_h)
+    } else {
+        def_parent_h_lu
+    }
+    let inner_h = imax(0i64, parent_h_lu - pad_v)
+
+    if num_lines == 1u64 {
+        lines[0u64].cross = inner_h
+    }
+
+    for li in 0u64..num_lines {
+        let l0 = lines[li].start
+        let l1 = lines[li].end
+        let lc = lines[li].cross
+        for k in l0..l1 {
+            let wants_stretch_h = items[k].fill_cross || (stretch_cross && !baseline_cross)
+            if !wants_stretch_h { continue }
+            if single_line_def_h { continue }
+            let ci = items[k].idx
+            let th = iclamp(lc, items[k].mn_cross, items[k].mx_cross)
+            items[k].cross = th
+            let (m1, _, hc) = assign_child_size(mut d, mut walk, ci, d.nodes[ci].w, from_lu(th), depth)
+            if m1 { moved = true }
+            if hc {
+                if layout_node(mut d, mut walk, items[k].id, items[k].fill_main, true, false, depth + 1u32) {
+                    moved = true
+                }
+            }
+        }
+    }
+
+    // 6. Position all lines and items.
+    let block_off_y = if num_lines > 1u64 {
+        let free_block = inner_h - total_lines_h
+        match align_cross {
+            .Center => lu_round_frac(free_block, 1u64, 2u64),
+            .End => free_block,
+            _ => 0i64,
+        }
+    } else {
+        0i64
+    }
+
+    let cur_y = pad.top + block_off_y
+    for li in 0u64..num_lines {
+        let l0 = lines[li].start
+        let l1 = lines[li].end
+        let ln = l1 - l0
+        let lc = lines[li].cross
+        let max_asc = lines[li].max_asc
+        let line_gaps = if ln > 1u64 { lu_mul_count(mgap, ln - 1u64) } else { 0i64 }
+        let used_w = 0i64
+        for k in l0..l1 { used_w = used_w + items[k].main }
+        let free_w = inner_w - (used_w + line_gaps)
+        let prefix_w = 0i64
+        for k in l0..l1 {
+            let rel = k - l0
+            let ci = items[k].idx
+            let x_lu = pad.left + prefix_w + lu_mul_count(mgap, rel) + main_extra_before(align_main, free_w, rel, ln)
+            let oy = if baseline_cross && !items[k].fill_cross {
+                max_asc - items[k].asc
+            } else {
+                let free_y = lc - items[k].cross
+                match align_cross {
+                    .Start | .Stretch | .Baseline => 0i64,
+                    .Center => lu_round_frac(free_y, 1u64, 2u64),
+                    .End => free_y,
+                }
+            }
+            if set_node_pos(mut d, ci, from_lu(x_lu), from_lu(cur_y + oy)) { moved = true }
+            prefix_w = prefix_w + items[k].main
+        }
+        cur_y = cur_y + lc + cgap
+    }
+
+    // 7. Commit parent size and abs_in_flow children.
+    let fw_f = if hug_w || (!forced_w && (d.nodes[pi].layout.has_min_w || d.nodes[pi].layout.has_max_w)) { from_lu(parent_w_lu) } else { orig_w }
+    let fh_f = if hug_h || (!forced_h && (d.nodes[pi].layout.has_min_h || d.nodes[pi].layout.has_max_h)) { from_lu(parent_h_lu) } else { orig_h }
+    if set_node_size(mut d, pi, fw_f, fh_f) { moved = true }
+    if finish_abs_children(mut d, mut walk, pi, abs_kids.view_of(), orig_w, orig_h, fw_f, fh_f, depth) {
+        moved = true
+    }
+    moved
+}
+
+priv fn finish_abs_children(
+    mut d: doc.Doc,
+    mut walk: LayoutWalk,
+    parent_idx: u64,
+    abs_kids: [geom.NodeId],
+    orig_w: f64,
+    orig_h: f64,
+    new_w: f64,
+    new_h: f64,
+    depth: u32,
+) -> bool {
+    if abs_kids.is_empty() { return false }
+    let moved = false
+    if constrain_children_rec(mut d, mut walk, parent_idx, true, orig_w, orig_h, new_w, new_h, depth + 1u32) {
+        moved = true
+    }
+    for k in 0u64..abs_kids.len() {
+        let cid = abs_kids[k]
+        if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
+            if layout_node(mut d, mut walk, cid, false, false, false, depth + 1u32) {
+                moved = true
+            }
+        }
+    }
+    moved
+}
+
+// ---------------------------------------------------------------------------
+// CSS Grid (LayoutMode.Grid): §8.5 placement + track sizing
+// ---------------------------------------------------------------------------
+
+priv struct Occ {
+    cols: u64
+    rows: u64
+    cells: Vec<bool>
+}
+
+priv fn occ_new(cols: u64) -> Occ {
+    Occ { cols: umax(1u64, cols), rows: 0u64, cells: [] }
+}
+
+priv fn occ_grow_rows(mut o: Occ, need_rows: u64) {
+    if need_rows <= o.rows { return }
+    o.cells.reserve((need_rows - o.rows) * o.cols)
+    while o.rows < need_rows {
+        for _c in 0u64..o.cols { o.cells.push(false) }
+        o.rows += 1u64
+    }
+}
+
+priv fn occ_widen(mut o: Occ, new_cols: u64) {
+    if new_cols <= o.cols { return }
+    let next: Vec<bool> = Vec.filled(o.rows * new_cols, false)
+    for r in 0u64..o.rows {
+        for c in 0u64..o.cols {
+            next[r * new_cols + c] = o.cells[r * o.cols + c]
+        }
+    }
+    o.cells = move next
+    o.cols = new_cols
+}
+
+priv fn occ_free(o: Occ, c0: u64, cn: u64, r0: u64, rn: u64) -> bool {
+    if c0 + cn > o.cols { return false }
+    for r in r0..(r0 + rn) {
+        if r >= o.rows { continue }
+        let row_off = r * o.cols
+        for c in c0..(c0 + cn) {
+            if o.cells[row_off + c] { return false }
+        }
+    }
+    true
+}
+
+priv fn occ_mark(mut o: Occ, c0: u64, cn: u64, r0: u64, rn: u64) {
+    if c0 + cn > o.cols { occ_widen(mut o, c0 + cn) }
+    occ_grow_rows(mut o, r0 + rn)
+    for r in r0..(r0 + rn) {
+        let row_off = r * o.cols
+        for c in c0..(c0 + cn) {
+            o.cells[row_off + c] = true
+        }
+    }
+}
+
+priv struct GridItem {
+    id: geom.NodeId
+    idx: u64
+    c0: u64
+    c1: u64
+    r0: u64
+    r1: u64
+    fill_w: bool
+    fill_h: bool
+    mn_w: i64
+    mx_w: i64
+    mn_h: i64
+    mx_h: i64
+    w: i64
+    h: i64
+    laid_out: bool
+}
+
+@derive(Copy)
+priv struct GridNeed {
+    at: u64
+    span: u64
+    size: i64
+}
+
+@derive(Copy)
+priv struct TrackState {
+    kind: doc.GridTrackKind
+    base: i64
+    lim: i64
+    fr: f64
+}
+
+/// Distributes `space` equally across eligible slots (`rooms[k] >= 0`), capping each slot at
+/// `rooms[k]` and redistributing leftover with exact 1/64 px remainder handling.
+priv fn fair_share(rooms: [i64], mut out: Vec<i64>, space0: i64) {
+    let n = rooms.len()
+    for k in 0u64..n { out[k] = 0i64 }
+    let space = space0
+    if space <= 0i64 || n == 0u64 { return }
+    let done: Vec<bool> = Vec.filled(n, false)
+    let active: u64 = 0u64
+    for k in 0u64..n {
+        if rooms[k] > 0i64 {
+            active += 1u64
+        } else {
+            done[k] = true
+        }
+    }
+    let guard: u64 = 0u64
+    while active > 0u64 && space > 0i64 && guard <= n + 1u64 {
+        guard += 1u64
+        let ai = active.to_i64()
+        let q = space / ai
+        let rem = (space % ai).to_u64()
+        let capped = false
+        let seen: u64 = 0u64
+        for k in 0u64..n {
+            if done[k] { continue }
+            let want = q + (if seen < rem { 1i64 } else { 0i64 })
+            seen += 1u64
+            let left = rooms[k] - out[k]
+            if left <= want {
+                out[k] = out[k] + left
+                space = space - left
+                done[k] = true
+                active -= 1u64
+                capped = true
+            }
+        }
+        if !capped {
+            let s2: u64 = 0u64
+            for k in 0u64..n {
+                if done[k] { continue }
+                let add = q + (if s2 < rem { 1i64 } else { 0i64 })
+                s2 += 1u64
+                out[k] = out[k] + add
+            }
+            break
+        }
+    }
+}
+
+priv fn make_track_states(defs: [doc.GridTrack], count: u64) -> Vec<TrackState> {
+    let out: Vec<TrackState> = Vec.with_capacity(count)
+    for k in 0u64..count {
+        if k < defs.len() {
+            let t = defs[k]
+            match t.kind {
+                .Fixed => {
+                    let v = to_lu_nonneg(t.value)
+                    out.push(TrackState { kind: .Fixed, base: v, lim: v, fr: 0.0 })
+                }
+                .Auto => {
+                    out.push(TrackState { kind: .Auto, base: 0i64, lim: LU_UNBOUNDED, fr: 0.0 })
+                }
+                .MinMax => {
+                    let lo = to_lu_nonneg(t.value)
+                    let hi = imax(lo, to_lu_nonneg(t.max_val))
+                    out.push(TrackState { kind: .MinMax, base: lo, lim: hi, fr: 0.0 })
+                }
+                .Fr => {
+                    let f = geom.max_f64(0.0, geom.finite_or(t.value, 0.0))
+                    out.push(TrackState { kind: .Fr, base: 0i64, lim: LU_UNBOUNDED, fr: f })
+                }
+            }
+        } else {
+            // Implicit tracks are Auto.
+            out.push(TrackState { kind: .Auto, base: 0i64, lim: LU_UNBOUNDED, fr: 0.0 })
+        }
+    }
+    out
+}
+
+priv fn size_grid_tracks(
+    defs: [doc.GridTrack],
+    count: u64,
+    avail: i64,
+    definite: bool,
+    gap: i64,
+    needs: [GridNeed],
+) -> Vec<i64> {
+    if count == 0u64 { return [] }
+    let tr = make_track_states(defs, count)
+
+    // 1. Single-track intrinsic contributions (Auto, MinMax, and Fr = minmax(auto, Nfr) per CSS Grid §7.2.3).
+    let max_span: u64 = 1u64
+    for i in 0u64..needs.len() {
+        let nd = needs[i]
+        if nd.span > max_span { max_span = nd.span }
+        if nd.span != 1u64 || nd.at >= count { continue }
+        let k = nd.at
+        if tr[k].kind is .Auto || tr[k].kind is .Fr {
+            if nd.size > tr[k].base { tr[k].base = nd.size }
+        } else if tr[k].kind is .MinMax {
+            let clamped = imin(tr[k].lim, nd.size)
+            if clamped > tr[k].base { tr[k].base = clamped }
+        }
+    }
+
+    // 2. Spanning items (span >= 2) not crossing any Fr track, in increasing span order.
+    if max_span >= 2u64 {
+        let planned: Vec<i64> = Vec.filled(count, 0i64)
+        let rooms: Vec<i64> = Vec.filled(count, -1i64)
+        let inc: Vec<i64> = Vec.filled(count, 0i64)
+        let cap_span = umin(max_span, count)
+        for span in 2u64..(cap_span + 1u64) {
+            let any_planned = false
+            for i in 0u64..needs.len() {
+                let nd = needs[i]
+                if nd.span != span || nd.at + span > count { continue }
+                let has_fr = false
+                let cur_sum = lu_mul_count(gap, span - 1u64)
+                for k in nd.at..(nd.at + span) {
+                    if tr[k].kind is .Fr { has_fr = true }
+                    cur_sum = cur_sum + tr[k].base
+                }
+                if has_fr { continue }
+                let extra = nd.size - cur_sum
+                if extra <= 0i64 { continue }
+                for k in 0u64..count { rooms[k] = -1i64 }
+                for k in nd.at..(nd.at + span) {
+                    if tr[k].kind is .Auto {
+                        rooms[k] = LU_UNBOUNDED
+                    } else if tr[k].kind is .MinMax {
+                        rooms[k] = imax(0i64, tr[k].lim - tr[k].base)
+                    }
+                }
+                fair_share(rooms.view_of(), mut inc, extra)
+                for k in nd.at..(nd.at + span) {
+                    if inc[k] > planned[k] {
+                        planned[k] = inc[k]
+                        any_planned = true
+                    }
+                }
+            }
+            if any_planned {
+                for k in 0u64..count {
+                    if planned[k] > 0i64 {
+                        tr[k].base = tr[k].base + planned[k]
+                        if tr[k].kind is .MinMax && tr[k].base > tr[k].lim {
+                            tr[k].base = tr[k].lim
+                        }
+                        planned[k] = 0i64
+                    }
+                }
+            }
+        }
+    }
+
+    let gaps = if count > 1u64 { lu_mul_count(gap, count - 1u64) } else { 0i64 }
+
+    // 3. Maximize MinMax tracks up to their upper bound when container size is definite (§11.6).
+    if definite {
+        let any_mm = false
+        let used = gaps
+        for k in 0u64..count {
+            used = used + tr[k].base
+            if tr[k].kind is .MinMax && tr[k].lim > tr[k].base { any_mm = true }
+        }
+        let free = avail - used
+        if any_mm && free > 0i64 {
+            let rooms: Vec<i64> = Vec.filled(count, -1i64)
+            let inc: Vec<i64> = Vec.filled(count, 0i64)
+            for k in 0u64..count {
+                if tr[k].kind is .MinMax {
+                    rooms[k] = imax(0i64, tr[k].lim - tr[k].base)
+                }
+            }
+            fair_share(rooms.view_of(), mut inc, free)
+            for k in 0u64..count {
+                if inc[k] > 0i64 { tr[k].base = tr[k].base + inc[k] }
+            }
+        }
+    }
+
+    // 4. Expand Fr tracks (§11.7).
+    let total_fr = 0.0f64
+    let any_fr = false
+    for k in 0u64..count {
+        if tr[k].kind is .Fr {
+            any_fr = true
+            total_fr = total_fr + tr[k].fr
+        }
+    }
+    if any_fr && total_fr > 0.0 {
+        if definite {
+            // CSS Grid §11.7.1: freeze any Fr track whose hypothetical flex size is below its
+            // intrinsic auto base size, then redistribute remaining space across unfrozen Fr tracks.
+            let frozen: Vec<bool> = Vec.filled(count, false)
+            let used = gaps
+            for k in 0u64..count {
+                if !(tr[k].kind is .Fr) { used = used + tr[k].base }
+            }
+            let rem_fr = total_fr
+            for _iter in 0u64..count {
+                if rem_fr <= 0.0 { break }
+                let free = avail - used
+                if free <= 0i64 { break }
+                let denom = if rem_fr < 1.0 { 1.0f64 } else { rem_fr }
+                let frac = free.to_f64() / denom
+                let froze_any = false
+                for k in 0u64..count {
+                    if tr[k].kind is .Fr && !frozen[k] && frac * tr[k].fr < tr[k].base.to_f64() {
+                        frozen[k] = true
+                        used = used + tr[k].base
+                        rem_fr = rem_fr - tr[k].fr
+                        froze_any = true
+                    }
+                }
+                if !froze_any { break }
+            }
+            let free = avail - used
+            if free > 0i64 && rem_fr > 0.0 {
+                let denom = if rem_fr < 1.0 { 1.0f64 } else { rem_fr }
+                let frac = free.to_f64() / denom
+                let acc_fr = 0.0f64
+                let prev_lu = 0i64
+                for k in 0u64..count {
+                    if tr[k].kind is .Fr && !frozen[k] {
+                        acc_fr = acc_fr + tr[k].fr
+                        let tgt_f = std.f64.round(frac * acc_fr)
+                        let tgt = if tgt_f >= 64_000_000_000.0 { LU_MAX } else { tgt_f.to_i64() }
+                        tr[k].base = imax(tr[k].base, tgt - prev_lu)
+                        prev_lu = tgt
+                    }
+                }
+            }
+        } else {
+            // Indefinite (Hug): find smallest 1fr size that fits all items touching Fr tracks.
+            let frac = 0.0f64
+            for i in 0u64..needs.len() {
+                let nd = needs[i]
+                if nd.at + nd.span > count { continue }
+                let span_fr = 0.0f64
+                let non_fr = if nd.span > 1u64 { lu_mul_count(gap, nd.span - 1u64) } else { 0i64 }
+                for k in nd.at..(nd.at + nd.span) {
+                    if tr[k].kind is .Fr {
+                        span_fr = span_fr + tr[k].fr
+                    } else {
+                        non_fr = non_fr + tr[k].base
+                    }
+                }
+                if span_fr > 0.0 {
+                    let rem = nd.size - non_fr
+                    if rem > 0i64 {
+                        let denom = if span_fr < 1.0 { 1.0f64 } else { span_fr }
+                        let v = rem.to_f64() / denom
+                        if v > frac { frac = v }
+                    }
+                }
+            }
+            if frac > 0.0 {
+                for k in 0u64..count {
+                    if tr[k].kind is .Fr {
+                        let s = std.f64.ceil(frac * tr[k].fr - 1.0e-9)
+                        tr[k].base = if s >= 64_000_000_000.0 { LU_MAX } else { imax(0i64, s.to_i64()) }
+                    }
+                }
+            }
+        }
+    }
+
+    let sizes: Vec<i64> = Vec.with_capacity(count)
+    for k in 0u64..count { sizes.push(imax(0i64, tr[k].base)) }
+    sizes
+}
+
+priv fn sum_tracks(sizes: [i64], a: u64, b: u64, gap: i64) -> i64 {
+    if b <= a { return 0i64 }
+    let s = 0i64
+    for k in a..b { s = s + sizes[k] }
+    if b - a > 1u64 { s = s + lu_mul_count(gap, b - a - 1u64) }
+    imax(0i64, s)
+}
+
+priv fn layout_grid(mut d: doc.Doc, mut walk: LayoutWalk, id: geom.NodeId, forced_w: bool, forced_h: bool, depth: u32) -> bool {
+    let .Some(pi) = d.idx_of(id) else { return false }
+    let align_main = d.nodes[pi].layout.align_main
+    let align_cross = d.nodes[pi].layout.align_cross
+    let col_gap = if d.nodes[pi].layout.gap_auto { 0i64 } else { to_lu(d.nodes[pi].layout.gap) }
+    let row_gap = to_lu(d.nodes[pi].layout.cross_gap)
+    let pad = effective_pad_lu(d.nodes[pi])
+    let pad_h = pad.left + pad.right
+    let pad_v = pad.top + pad.bottom
+    let (p_mn_w, p_mx_w) = bounds_w_lu(d.nodes[pi].layout)
+    let (p_mn_h, p_mx_h) = bounds_h_lu(d.nodes[pi].layout)
+    let hug_w = !forced_w && d.nodes[pi].layout.sizing_w is .Hug
+    let hug_h = !forced_h && d.nodes[pi].layout.sizing_h is .Hug
+    let orig_w = d.nodes[pi].w
+    let orig_h = d.nodes[pi].h
+
+    let col_defs: Vec<doc.GridTrack> = if d.nodes[pi].layout.grid_cols.is_empty() {
+        [
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+        ]
+    } else {
+        d.nodes[pi].layout.grid_cols.clone()
+    }
+    let row_defs = d.nodes[pi].layout.grid_rows.clone()
+
+    let kids = layout_children(d, pi, mut walk)
+    let flow_ids: Vec<geom.NodeId> = []
+    let flow_idx: Vec<u64> = []
+    let abs_kids: Vec<geom.NodeId> = []
+    let req_cs: Vec<u64> = []
+    let req_cn: Vec<u64> = []
+    let req_rs: Vec<u64> = []
+    let req_rn: Vec<u64> = []
+
+    let init_cols = umax(1u64, col_defs.len())
+    let init_rows = row_defs.len()
+
+    for k in 0u64..kids.len() {
+        let cid = kids[k]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        if d.nodes[ci].deleted { continue }
+        if d.nodes[ci].layout.abs_in_flow {
+            abs_kids.push(cid)
+            continue
+        }
+        if !d.nodes[ci].visible { continue }
+        let cs = umin(d.nodes[ci].layout.grid_col_start.to_u64(), MAX_GRID_LINE)
+        let cn = umin(umax(1u64, d.nodes[ci].layout.grid_col_span.to_u64()), MAX_GRID_LINE)
+        let rs = umin(d.nodes[ci].layout.grid_row_start.to_u64(), MAX_GRID_LINE)
+        let rn = umin(umax(1u64, d.nodes[ci].layout.grid_row_span.to_u64()), MAX_GRID_LINE)
+        flow_ids.push(cid)
+        flow_idx.push(ci)
+        req_cs.push(cs)
+        req_cn.push(cn)
+        req_rs.push(rs)
+        req_rn.push(rn)
+        let need_c = if cs > 0u64 { (cs - 1u64) + cn } else { cn }
+        if need_c > init_cols { init_cols = need_c }
+        if rs > 0u64 {
+            let need_r = (rs - 1u64) + rn
+            if need_r > init_rows { init_rows = need_r }
+        }
+    }
+
+    let n = flow_ids.len()
+    let placed_c: Vec<u64> = Vec.filled(n, 0u64)
+    let placed_r: Vec<u64> = Vec.filled(n, 0u64)
+    let occ = occ_new(init_cols)
+
+    // CSS Grid §8.5 Step 1: items with both explicit column and explicit row.
+    for k in 0u64..n {
+        if req_cs[k] > 0u64 && req_rs[k] > 0u64 {
+            let c0 = req_cs[k] - 1u64
+            let r0 = req_rs[k] - 1u64
+            placed_c[k] = c0
+            placed_r[k] = r0
+            occ_mark(mut occ, c0, req_cn[k], r0, req_rn[k])
+        }
+    }
+
+    // Step 2: items with explicit row and auto column.
+    let row_cur: Vec<u64> = []
+    for k in 0u64..n {
+        if req_cs[k] == 0u64 && req_rs[k] > 0u64 {
+            let r0 = req_rs[k] - 1u64
+            if row_cur.len() <= r0 {
+                row_cur.reserve(r0 + 1u64 - row_cur.len())
+                while row_cur.len() <= r0 { row_cur.push(0u64) }
+            }
+            let c0 = row_cur[r0]
+            let cn = req_cn[k]
+            let rn = req_rn[k]
+            let guard: u64 = 0u64
+            while guard < MAX_GRID_LINE * 2u64 {
+                guard += 1u64
+                if c0 + cn > occ.cols { occ_widen(mut occ, c0 + cn) }
+                if occ_free(occ, c0, cn, r0, rn) { break }
+                c0 += 1u64
+            }
+            placed_c[k] = c0
+            placed_r[k] = r0
+            row_cur[r0] = c0 + cn
+            occ_mark(mut occ, c0, cn, r0, rn)
+        }
+    }
+
+    // Step 3: remaining items (auto row), sparse row-major cursor.
+    let cc: u64 = 0u64
+    let cr: u64 = 0u64
+    for k in 0u64..n {
+        if req_rs[k] > 0u64 { continue }
+        let cn = req_cn[k]
+        let rn = req_rn[k]
+        if req_cs[k] > 0u64 {
+            let c0 = req_cs[k] - 1u64
+            if c0 < cc { cr += 1u64 }
+            cc = c0
+            if c0 + cn > occ.cols { occ_widen(mut occ, c0 + cn) }
+            while !occ_free(occ, c0, cn, cr, rn) {
+                cr += 1u64
+            }
+        } else {
+            if cn > occ.cols { occ_widen(mut occ, cn) }
+            let found = false
+            while !found {
+                while cc + cn <= occ.cols && !occ_free(occ, cc, cn, cr, rn) {
+                    cc += 1u64
+                }
+                if cc + cn <= occ.cols {
+                    found = true
+                } else {
+                    cr += 1u64
+                    cc = 0u64
+                }
+            }
+        }
+        placed_c[k] = cc
+        placed_r[k] = cr
+        occ_mark(mut occ, cc, cn, cr, rn)
+    }
+
+    let ncols = occ.cols
+    let nrows = init_rows
+    for k in 0u64..n {
+        let r1 = placed_r[k] + req_rn[k]
+        if r1 > nrows { nrows = r1 }
+    }
+
+    let moved = false
+    let items: Vec<GridItem> = Vec.with_capacity(n)
+    for k in 0u64..n {
+        let cid = flow_ids[k]
+        let ci = flow_idx[k]
+        let (mn_w, mx_w) = bounds_w_lu(d.nodes[ci].layout)
+        let (mn_h, mx_h) = bounds_h_lu(d.nodes[ci].layout)
+        let fw = d.nodes[ci].layout.sizing_w is .Fill
+        let fh = d.nodes[ci].layout.sizing_h is .Fill
+        let c0 = placed_c[k]
+        let c1 = c0 + req_cn[k]
+        // Measure intrinsic size up front if child is non-Fill-width, or spans an Auto/MinMax column, or grid hugs width.
+        let touches_intrinsic_col = hug_w
+        if !touches_intrinsic_col {
+            for c in c0..c1 {
+                if c >= col_defs.len() || col_defs[c].kind is .Auto || col_defs[c].kind is .MinMax {
+                    touches_intrinsic_col = true
+                }
+            }
+        }
+        let did = false
+        if (!fw || touches_intrinsic_col) && needs_intrinsic_w(d.nodes[ci]) {
+            if layout_node(mut d, mut walk, cid, false, false, false, depth + 1u32) { moved = true }
+            did = true
+        }
+        items.push(GridItem {
+            id: cid,
+            idx: ci,
+            c0,
+            c1,
+            r0: placed_r[k],
+            r1: placed_r[k] + req_rn[k],
+            fill_w: fw,
+            fill_h: fh,
+            mn_w,
+            mx_w,
+            mn_h,
+            mx_h,
+            w: iclamp(to_lu_nonneg(d.nodes[ci].w), mn_w, mx_w),
+            h: iclamp(to_lu_nonneg(d.nodes[ci].h), mn_h, mx_h),
+            laid_out: did,
+        })
+    }
+
+    // Track whether each column has any non-Fill-width single-span item (so stale Fill widths don't inflate Auto tracks).
+    let col_has_non_fill: Vec<bool> = Vec.filled(ncols, false)
+    for k in 0u64..n {
+        if !items[k].fill_w && items[k].c1 - items[k].c0 == 1u64 {
+            col_has_non_fill[items[k].c0] = true
+        }
+    }
+    let col_needs: Vec<GridNeed> = Vec.with_capacity(n)
+    for k in 0u64..n {
+        let c0 = items[k].c0
+        let c1 = items[k].c1
+        let span = c1 - c0
+        let sz = if !items[k].fill_w {
+            items[k].w
+        } else if span == 1u64 && col_has_non_fill[c0] {
+            items[k].mn_w
+        } else {
+            // Avoid letting a Fill child's stale width pin a definite MinMax/Auto track open.
+            let ci = items[k].idx
+            let touches_auto = for c in c0..c1 {
+                if c >= col_defs.len() || col_defs[c].kind is .Auto { break true }
+            } else { false }
+            let auto_wh_text = if d.nodes[ci].kind is .Text {
+                if d.nodes[ci].text is .Some(td) { td.auto_resize is .WidthAndHeight } else { false }
+            } else { false }
+            if (touches_auto || hug_w) && auto_wh_text {
+                items[k].w
+            } else if hug_w {
+                imax(items[k].mn_w, items[k].w)
+            } else {
+                items[k].mn_w
+            }
+        }
+        col_needs.push(GridNeed { at: c0, span, size: sz })
+    }
+
+    // Size columns.
+    let parent_w_lu = to_lu_nonneg(orig_w)
+    if !hug_w && !forced_w {
+        parent_w_lu = iclamp(parent_w_lu, p_mn_w, p_mx_w)
+    }
+    let avail_w = imax(0i64, parent_w_lu - pad_h)
+    let col_sizes = size_grid_tracks(col_defs.view_of(), ncols, avail_w, !hug_w, col_gap, col_needs.view_of())
+    if hug_w {
+        let total_c = sum_tracks(col_sizes.view_of(), 0u64, ncols, col_gap)
+        let want_w = if n == 0u64 && sum_tracks(col_sizes.view_of(), 0u64, ncols, 0i64) == 0i64 { imax(to_lu_nonneg(orig_w), total_c + pad_h) } else { total_c + pad_h }
+        parent_w_lu = iclamp(want_w, p_mn_w, p_mx_w)
+        let clamped_inner_w = imax(0i64, parent_w_lu - pad_h)
+        if clamped_inner_w != total_c {
+            col_sizes = size_grid_tracks(col_defs.view_of(), ncols, clamped_inner_w, true, col_gap, col_needs.view_of())
+        }
+    }
+
+    // Apply resolved item widths and re-layout so wrapped text / nested Hug heights update before row sizing.
+    for k in 0u64..n {
+        let ci = items[k].idx
+        let cell_w = sum_tracks(col_sizes.view_of(), items[k].c0, items[k].c1, col_gap)
+        let tw = if items[k].fill_w {
+            iclamp(cell_w, items[k].mn_w, items[k].mx_w)
+        } else {
+            items[k].w
+        }
+        items[k].w = tw
+        let (m1, wc, _) = assign_child_size(mut d, mut walk, ci, from_lu(tw), d.nodes[ci].h, depth)
+        if m1 { moved = true }
+        if !items[k].laid_out || wc {
+            if layout_node(mut d, mut walk, items[k].id, items[k].fill_w || wc, false, wc, depth + 1u32) {
+                moved = true
+            }
+            items[k].laid_out = true
+        }
+        items[k].h = iclamp(to_lu_nonneg(d.nodes[ci].h), items[k].mn_h, items[k].mx_h)
+    }
+
+    // Size rows (including baseline expansion when align_cross is Baseline).
+    let row_has_non_fill: Vec<bool> = Vec.filled(nrows, false)
+    for k in 0u64..n {
+        if !items[k].fill_h && items[k].r1 - items[k].r0 == 1u64 {
+            row_has_non_fill[items[k].r0] = true
+        }
+    }
+    let baseline_mode = align_cross is .Baseline
+    let row_max_asc: Vec<i64> = Vec.filled(nrows, 0i64)
+    let row_max_desc: Vec<i64> = Vec.filled(nrows, 0i64)
+    let row_any_bl: Vec<bool> = Vec.filled(nrows, false)
+    let item_asc: Vec<i64> = Vec.filled(n, 0i64)
+    if baseline_mode {
+        for k in 0u64..n {
+            if !items[k].fill_h && items[k].r1 - items[k].r0 == 1u64 {
+                let r = items[k].r0
+                let a = node_baseline_lu(d, mut walk, items[k].idx)
+                let ds = items[k].h - a
+                item_asc[k] = a
+                if !row_any_bl[r] || a > row_max_asc[r] { row_max_asc[r] = a }
+                if !row_any_bl[r] || ds > row_max_desc[r] { row_max_desc[r] = ds }
+                row_any_bl[r] = true
+            }
+        }
+    }
+
+    let row_needs: Vec<GridNeed> = Vec.with_capacity(n + nrows)
+    for k in 0u64..n {
+        let r0 = items[k].r0
+        let r1 = items[k].r1
+        let span = r1 - r0
+        let sz = if !items[k].fill_h {
+            items[k].h
+        } else if span == 1u64 && row_has_non_fill[r0] {
+            items[k].mn_h
+        } else {
+            let ci = items[k].idx
+            let touches_auto = for r in r0..r1 {
+                if r >= row_defs.len() || row_defs[r].kind is .Auto { break true }
+            } else { false }
+            let auto_h_text = if d.nodes[ci].kind is .Text {
+                if d.nodes[ci].text is .Some(td) {
+                    td.auto_resize is .Height || td.auto_resize is .WidthAndHeight
+                } else { false }
+            } else { false }
+            if (touches_auto || hug_h) && auto_h_text {
+                items[k].h
+            } else if hug_h {
+                imax(items[k].mn_h, items[k].h)
+            } else {
+                items[k].mn_h
+            }
+        }
+        row_needs.push(GridNeed { at: r0, span, size: sz })
+    }
+    if baseline_mode {
+        for r in 0u64..nrows {
+            if row_any_bl[r] {
+                row_needs.push(GridNeed { at: r, span: 1u64, size: imax(0i64, row_max_asc[r] + row_max_desc[r]) })
+            }
+        }
+    }
+
+    let parent_h_lu = to_lu_nonneg(orig_h)
+    if !hug_h && !forced_h {
+        parent_h_lu = iclamp(parent_h_lu, p_mn_h, p_mx_h)
+    }
+    let avail_h = imax(0i64, parent_h_lu - pad_v)
+    let row_sizes = size_grid_tracks(row_defs.view_of(), nrows, avail_h, !hug_h, row_gap, row_needs.view_of())
+    if hug_h {
+        let total_r = sum_tracks(row_sizes.view_of(), 0u64, nrows, row_gap)
+        let want_h = if n == 0u64 && sum_tracks(row_sizes.view_of(), 0u64, nrows, 0i64) == 0i64 { imax(to_lu_nonneg(orig_h), total_r + pad_v) } else { total_r + pad_v }
+        parent_h_lu = iclamp(want_h, p_mn_h, p_mx_h)
+        let clamped_inner_h = imax(0i64, parent_h_lu - pad_v)
+        if clamped_inner_h != total_r {
+            row_sizes = size_grid_tracks(row_defs.view_of(), nrows, clamped_inner_h, true, row_gap, row_needs.view_of())
+        }
+    }
+
+    // Track origin offsets.
+    let col_off: Vec<i64> = Vec.with_capacity(ncols)
+    let cx = pad.left
+    for c in 0u64..ncols {
+        col_off.push(cx)
+        cx = cx + col_sizes[c] + col_gap
+    }
+    let row_off: Vec<i64> = Vec.with_capacity(nrows)
+    let ry = pad.top
+    for r in 0u64..nrows {
+        row_off.push(ry)
+        ry = ry + row_sizes[r] + row_gap
+    }
+
+    // Size & align each child inside its grid area.
+    let stretch_h = align_cross is .Stretch
+    for k in 0u64..n {
+        let it_id = items[k].id
+        let ci = items[k].idx
+        let c0 = items[k].c0
+        let c1 = items[k].c1
+        let r0 = items[k].r0
+        let r1 = items[k].r1
+        let fill_w = items[k].fill_w
+        let fill_h = items[k].fill_h
+        let cell_x = col_off[c0]
+        let cell_y = row_off[r0]
+        let cell_w = sum_tracks(col_sizes.view_of(), c0, c1, col_gap)
+        let cell_h = sum_tracks(row_sizes.view_of(), r0, r1, row_gap)
+        let cw = items[k].w
+        let wants_h = fill_h || stretch_h
+        let ch = if wants_h { iclamp(cell_h, items[k].mn_h, items[k].mx_h) } else { items[k].h }
+        let (m1, _, hc) = assign_child_size(mut d, mut walk, ci, from_lu(cw), from_lu(ch), depth)
+        if m1 { moved = true }
+        if hc {
+            if layout_node(mut d, mut walk, it_id, fill_w, wants_h || hc, false, depth + 1u32) {
+                moved = true
+            }
+        }
+        let free_x = cell_w - cw
+        let ox = match align_main {
+            .Start | .SpaceBetween => 0i64,
+            .Center | .SpaceAround | .SpaceEvenly => lu_round_frac(free_x, 1u64, 2u64),
+            .End => free_x,
+        }
+        let oy = if baseline_mode && !fill_h && r1 - r0 == 1u64 && row_any_bl[r0] {
+            row_max_asc[r0] - item_asc[k]
+        } else {
+            let free_y = cell_h - ch
+            match align_cross {
+                .Start | .Stretch | .Baseline => 0i64,
+                .Center => lu_round_frac(free_y, 1u64, 2u64),
+                .End => free_y,
+            }
+        }
+        if set_node_pos(mut d, ci, from_lu(cell_x + ox), from_lu(cell_y + oy)) { moved = true }
+    }
+
+    let fw_f = if hug_w || (!forced_w && (d.nodes[pi].layout.has_min_w || d.nodes[pi].layout.has_max_w)) { from_lu(parent_w_lu) } else { orig_w }
+    let fh_f = if hug_h || (!forced_h && (d.nodes[pi].layout.has_min_h || d.nodes[pi].layout.has_max_h)) { from_lu(parent_h_lu) } else { orig_h }
+    if set_node_size(mut d, pi, fw_f, fh_f) { moved = true }
+    if finish_abs_children(mut d, mut walk, pi, abs_kids.view_of(), orig_w, orig_h, fw_f, fh_f, depth) {
+        moved = true
+    }
+    moved
+}
+
+// ---------------------------------------------------------------------------
+// Recursive dispatcher & public layout entry points
+// ---------------------------------------------------------------------------
+
+priv fn layout_node(
+    mut d: doc.Doc,
+    mut walk: LayoutWalk,
+    id: geom.NodeId,
+    forced_w: bool,
+    forced_h: bool,
+    w_changed: bool,
+    depth: u32,
+) -> bool {
+    if depth > MAX_DEPTH || walk.left == 0u64 { return false }
+    let .Some(i) = d.idx_of(id) else { return false }
+    if d.nodes[i].deleted || walk.active.contains(i) { return false }
+    walk.left -= 1u64
+    let kind = d.nodes[i].kind
+    if kind is .Text { return layout_text_node(mut d, i, forced_w, forced_h, w_changed) }
+    if !kind.is_container() && !(kind is .Code) { return false }
+    // A reference has an intrinsic size even when its children are deferred.
+    if kind is .Instance && d.nodes[i].lazy_children && d.nodes[i].children.is_empty() {
+        if d.idx_of(d.nodes[i].component_id) is .Some(ci) && !d.nodes[ci].deleted {
+            let w = if d.nodes[i].w <= 0.0 && !forced_w { d.nodes[ci].w } else { d.nodes[i].w }
+            let h = if d.nodes[i].h <= 0.0 && !forced_h { d.nodes[ci].h } else { d.nodes[i].h }
+            return set_node_size(mut d, i, w, h)
+        }
+        return false
+    }
+    let _ = walk.active.insert(i)
+    let mode = d.nodes[i].layout.mode
+    let moved = false
+    if is_layout_container(kind, mode) {
+        moved = if mode is .Grid {
+            layout_grid(mut d, mut walk, id, forced_w, forced_h, depth)
+        } else {
+            layout_flex(mut d, mut walk, id, forced_w, forced_h, depth)
+        }
+    } else if !d.nodes[i].children.is_empty() {
+        let kids = layout_children(d, i, mut walk)
+        for k in 0u64..kids.len() {
+            if layout_node(mut d, mut walk, kids[k], false, false, false, depth + 1u32) { moved = true }
+        }
+        if moved && kind is .Group && !forced_w && !forced_h { d.fit_group_if_needed(id) }
+    }
+    let _ = walk.active.remove(i)
+    moved
+}
+
+priv fn layout_subtree_inner(mut d: doc.Doc, root_id: geom.NodeId) -> bool {
+    let .Some(i) = d.idx_of(root_id) else { return false }
+    if d.nodes[i].deleted { return false }
+    let walk = layout_walk(d)
+    let moved = layout_node(mut d, mut walk, root_id, false, false, false, 0u32)
+    d.recompute_subtree_transforms(root_id)
+    moved
+}
+
+/// Lays out `root_id` and its descendants, then recomputes subtree world transforms.
+/// Never increments `d.layout_rev`; preserves `d.rev` when no node geometry changed.
+pub fn layout_subtree(mut d: doc.Doc, root_id: geom.NodeId) {
+    if layout_subtree_inner(mut d, root_id) {
+        d.rev += 1u64
+    }
+}
+
+/// Lays out a single page and recomputes its world transforms without touching `d.rev` or `d.layout_rev`.
+pub fn layout_page_quiet(mut d: doc.Doc, page_id: geom.NodeId) {
+    let _ = layout_subtree_inner(mut d, page_id)
+}
+
+/// Lays out a single page and recomputes its world transforms.
+/// Never increments `d.layout_rev`; preserves `d.rev` when no node geometry changed.
+pub fn layout_page(mut d: doc.Doc, page_id: geom.NodeId) {
+    if layout_subtree_inner(mut d, page_id) {
+        d.rev += 1u64
+    }
+}
+
+/// Lays out every page in `d` and recomputes world transforms.
+/// Never increments `d.layout_rev`; preserves `d.rev` when no node geometry changed.
+pub fn layout_doc(mut d: doc.Doc) {
+    let pages = d.pages.clone()
+    let moved = false
+    for i in 0u64..pages.len() {
+        if layout_subtree_inner(mut d, pages[i]) {
+            moved = true
+        }
+    }
+    if moved {
+        d.rev += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auto Layout authoring: wrap_in_auto_layout (Shift+A), remove, insert index
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ItemBox {
+    id: geom.NodeId
+    rect: geom.Rect
+}
+
+priv fn sort_boxes_axis(mut boxes: Vec<ItemBox>, horiz: bool) {
+    let n = boxes.len()
+    if n <= 1u64 { return }
+    for i in 1u64..n {
+        let tmp = boxes[i]
+        let j = i
+        while j > 0u64 {
+            let prev = boxes[j - 1u64]
+            let lt = if horiz {
+                if std.f64.abs(tmp.rect.x - prev.rect.x) > 0.5 {
+                    tmp.rect.x < prev.rect.x
+                } else if std.f64.abs(tmp.rect.cx() - prev.rect.cx()) > 0.5 {
+                    tmp.rect.cx() < prev.rect.cx()
+                } else {
+                    tmp.rect.y < prev.rect.y
+                }
+            } else {
+                if std.f64.abs(tmp.rect.y - prev.rect.y) > 0.5 {
+                    tmp.rect.y < prev.rect.y
+                } else if std.f64.abs(tmp.rect.cy() - prev.rect.cy()) > 0.5 {
+                    tmp.rect.cy() < prev.rect.cy()
+                } else {
+                    tmp.rect.x < prev.rect.x
+                }
+            }
+            if !lt { break }
+            boxes[j] = prev
+            j -= 1u64
+        }
+        boxes[j] = tmp
+    }
+}
+
+priv fn infer_auto_layout(mut boxes: Vec<ItemBox>) -> (doc.LayoutMode, f64, doc.AlignCross) {
+    let n = boxes.len()
+    if n <= 1u64 {
+        return (doc.LayoutMode.Horizontal, 8.0f64, doc.AlignCross.Start)
+    }
+
+    let by_x = boxes.clone()
+    sort_boxes_axis(mut by_x, true)
+    let h_sep: u64 = 0u64
+    for k in 0u64..(n - 1u64) {
+        if by_x[k + 1u64].rect.x >= by_x[k].rect.right() - 1.0 {
+            h_sep += 1u64
+        }
+    }
+
+    let by_y = boxes.clone()
+    sort_boxes_axis(mut by_y, false)
+    let v_sep: u64 = 0u64
+    for k in 0u64..(n - 1u64) {
+        if by_y[k + 1u64].rect.y >= by_y[k].rect.bottom() - 1.0 {
+            v_sep += 1u64
+        }
+    }
+
+    let min_cx = boxes[0u64].rect.cx()
+    let max_cx = min_cx
+    let min_cy = boxes[0u64].rect.cy()
+    let max_cy = min_cy
+    for k in 1u64..n {
+        let cx = boxes[k].rect.cx()
+        let cy = boxes[k].rect.cy()
+        if cx < min_cx { min_cx = cx }
+        if cx > max_cx { max_cx = cx }
+        if cy < min_cy { min_cy = cy }
+        if cy > max_cy { max_cy = cy }
+    }
+
+    let horiz = if h_sep != v_sep {
+        h_sep > v_sep
+    } else {
+        (max_cx - min_cx) >= (max_cy - min_cy)
+    }
+
+    boxes = if horiz { move by_x } else { move by_y }
+
+    let gap_sum = 0.0f64
+    for k in 0u64..(n - 1u64) {
+        let g = if horiz {
+            boxes[k + 1u64].rect.x - boxes[k].rect.right()
+        } else {
+            boxes[k + 1u64].rect.y - boxes[k].rect.bottom()
+        }
+        gap_sum = gap_sum + g
+    }
+    let avg_gap = snap64(gap_sum / (n - 1u64).to_f64())
+
+    // Infer cross-axis alignment from minimum anchor spread (preferring Start, then Center, then End).
+    let s0 = if horiz { boxes[0u64].rect.y } else { boxes[0u64].rect.x }
+    let c0 = if horiz { boxes[0u64].rect.cy() } else { boxes[0u64].rect.cx() }
+    let e0 = if horiz { boxes[0u64].rect.bottom() } else { boxes[0u64].rect.right() }
+    let s_min = s0; let s_max = s0
+    let c_min = c0; let c_max = c0
+    let e_min = e0; let e_max = e0
+    for k in 1u64..n {
+        let sv = if horiz { boxes[k].rect.y } else { boxes[k].rect.x }
+        let cv = if horiz { boxes[k].rect.cy() } else { boxes[k].rect.cx() }
+        let ev = if horiz { boxes[k].rect.bottom() } else { boxes[k].rect.right() }
+        if sv < s_min { s_min = sv }
+        if sv > s_max { s_max = sv }
+        if cv < c_min { c_min = cv }
+        if cv > c_max { c_max = cv }
+        if ev < e_min { e_min = ev }
+        if ev > e_max { e_max = ev }
+    }
+    let s_sp = s_max - s_min
+    let c_sp = c_max - c_min
+    let e_sp = e_max - e_min
+    let align_cross = if s_sp <= c_sp + 0.5 && s_sp <= e_sp + 0.5 {
+        doc.AlignCross.Start
+    } else if c_sp <= e_sp + 0.5 {
+        doc.AlignCross.Center
+    } else {
+        doc.AlignCross.End
+    }
+
+    let mode = if horiz { doc.LayoutMode.Horizontal } else { doc.LayoutMode.Vertical }
+    (mode, avg_gap, align_cross)
+}
+
+/// `Shift+A`: wraps `ids` in a new auto-layout `Frame`, inferring direction, sort order,
+/// average gap, and cross alignment. If a single `Free`-mode frame-like node (not `Section`) is
+/// passed, converts it in-place to Auto Layout and also infers 4-side padding from its children.
+pub fn wrap_in_auto_layout(mut d: doc.Doc, ids: [geom.NodeId]) -> Option<geom.NodeId> {
+    if ids.is_empty() { return .None }
+    let raw: Vec<geom.NodeId> = []
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        if raw.contains(id) { continue }
+        if d.idx_of(id) is .Some(ni) && !d.nodes[ni].deleted && !(d.nodes[ni].kind is .Page) {
+            raw.push(id)
+        }
+    }
+    if raw.is_empty() { return .None }
+
+    // Drop any node that is a descendant of another selected node.
+    let valid: Vec<geom.NodeId> = []
+    for i in 0u64..raw.len() {
+        let nested = for j in 0u64..raw.len() {
+            if i != j && d.is_ancestor(raw[j], raw[i]) { break true }
+        } else { false }
+        if !nested { valid.push(raw[i]) }
+    }
+    if valid.is_empty() { return .None }
+
+    // Single Free-mode Frame/Component/ComponentSet/Instance: convert in-place.
+    if valid.len() == 1u64 {
+        let fid = valid[0u64]
+        let .Some(fi) = d.idx_of(fid) else { return .None }
+        let kind = d.nodes[fi].kind
+        if kind.is_frame_like() && !(kind is .Section) && d.nodes[fi].layout.mode is .Free {
+            let fw = d.nodes[fi].w
+            let fh = d.nodes[fi].h
+            let kids = d.nodes[fi].children.clone()
+            let boxes: Vec<ItemBox> = []
+            let others: Vec<geom.NodeId> = []
+            let bb = geom.Rect.empty()
+            for k in 0u64..kids.len() {
+                let cid = kids[k]
+                let .Some(ci) = d.idx_of(cid) else { continue }
+                if d.nodes[ci].deleted { continue }
+                if !d.nodes[ci].visible || d.nodes[ci].layout.abs_in_flow {
+                    others.push(cid)
+                    continue
+                }
+                let r = d.nodes[ci].local_rect()
+                bb = bb.union(r)
+                boxes.push(ItemBox { id: cid, rect: r })
+            }
+            if boxes.is_empty() {
+                d.nodes[fi].layout.mode = .Horizontal
+                d.nodes[fi].layout.gap = 8.0
+                d.nodes[fi].layout.gap_auto = false
+                d.nodes[fi].layout.align_main = .Start
+                d.nodes[fi].layout.align_cross = .Start
+                d.nodes[fi].layout.pad = if fw >= 20.0 && fh >= 20.0 {
+                    geom.Insets.all(10.0)
+                } else {
+                    geom.Insets.zero()
+                }
+                d.nodes[fi].layout.sizing_w = .Fixed
+                d.nodes[fi].layout.sizing_h = .Fixed
+                d.nodes[fi].rev += 1u64
+                d.bump_layout()
+                d.recompute_subtree_transforms(fid)
+                return .Some(fid)
+            }
+            let (mode, gap, align_cross) = infer_auto_layout(mut boxes)
+            let pad = geom.Insets {
+                top: snap64(geom.max_f64(0.0, bb.y)),
+                right: snap64(geom.max_f64(0.0, fw - bb.right())),
+                bottom: snap64(geom.max_f64(0.0, fh - bb.bottom())),
+                left: snap64(geom.max_f64(0.0, bb.x)),
+            }
+            // Reassign sibling order keys to match sorted main-axis order.
+            let ord: u64 = 0u64
+            for k in 0u64..boxes.len() {
+                if d.idx_of(boxes[k].id) is .Some(ci) {
+                    d.nodes[ci].order_key = geom.frac_for_index(ord)
+                    d.nodes[ci].rev += 1u64
+                    ord += 1u64
+                }
+            }
+            for k in 0u64..others.len() {
+                if d.idx_of(others[k]) is .Some(ci) {
+                    d.nodes[ci].order_key = geom.frac_for_index(ord)
+                    d.nodes[ci].rev += 1u64
+                    ord += 1u64
+                }
+            }
+            d.sort_children(fid)
+            d.nodes[fi].layout.mode = mode
+            d.nodes[fi].layout.gap = gap
+            d.nodes[fi].layout.gap_auto = false
+            d.nodes[fi].layout.pad = pad
+            d.nodes[fi].layout.align_main = .Start
+            d.nodes[fi].layout.align_cross = align_cross
+            d.nodes[fi].layout.sizing_w = .Hug
+            d.nodes[fi].layout.sizing_h = .Hug
+            d.nodes[fi].rev += 1u64
+            d.bump_layout()
+            let _ = layout_subtree_inner(mut d, fid)
+            return .Some(fid)
+        }
+    }
+
+    // Wrap 1 non-Free-frame node (or 2+ nodes) into a new Auto Layout Frame under first node's parent.
+    let .Some(first_i) = d.idx_of(valid[0u64]) else { return .None }
+    let parent = d.nodes[first_i].parent
+    if parent.is_none() { return .None }
+    let page = d.page_of(parent)
+    if page.is_some() {
+        d.recompute_subtree_transforms(page)
+    } else {
+        d.recompute_subtree_transforms(parent)
+    }
+
+    let pxf = if d.idx_of(parent) is .Some(pi) && !(d.nodes[pi].kind is .Page) {
+        d.nodes[pi].world_xf
+    } else {
+        geom.Affine.identity()
+    }
+    let pinv = pxf.invert()
+
+    let boxes: Vec<ItemBox> = Vec.with_capacity(valid.len())
+    let bb = geom.Rect.empty()
+    let insert_key = ""
+    for k in 0u64..valid.len() {
+        let .Some(ni) = d.idx_of(valid[k]) else { continue }
+        let wb = d.nodes[ni].world_bounds
+        let lr = if pinv is .Some(inv) { inv.transform_rect(wb) } else { wb }
+        bb = bb.union(lr)
+        boxes.push(ItemBox { id: valid[k], rect: lr })
+        if d.nodes[ni].parent == parent {
+            if insert_key.is_empty() || d.nodes[ni].order_key < insert_key {
+                insert_key = d.nodes[ni].order_key.clone()
+            }
+        }
+    }
+    if boxes.is_empty() || !bb.is_valid() { return .None }
+
+    // When exactly one unrotated background rectangle fully contains all other selected layers
+    // and sits behind them, promote its styling onto the new frame and turn its margins into padding.
+    let bg_id = geom.NodeId.none()
+    let bg_rect = geom.Rect.empty()
+    if boxes.len() >= 2u64 {
+        let bg_count: u64 = 0u64
+        let bg_idx: u64 = 0u64
+        for k in 0u64..boxes.len() {
+            let .Some(ni) = d.idx_of(boxes[k].id) else { continue }
+            let cn = d.nodes[ni]
+            if !(cn.kind is .Rect) || !cn.visible || cn.locked || !(cn.mask is .None) { continue }
+            // Layer-wide settings would carry over to the content or be lost, so such a rectangle stays a child.
+            if cn.opacity < 1.0f32 || !(cn.blend is .Normal | .PassThrough) || cn.flip_x || cn.flip_y || cn.clipped_to_below
+                || !cn.adjustments.is_empty() || cn.fx_3d.is_some() || cn.pixel.is_some() || cn.source_node_id.is_some() { continue }
+            if std.f64.abs(geom.norm_deg(cn.rotation)) >= 1.0e-3 { continue }
+            let outer = boxes[k].rect.expand(1.0e-3)
+            let contains_all = true
+            for j in 0u64..boxes.len() {
+                if j != k && !outer.contains_rect(boxes[j].rect) {
+                    contains_all = false
+                    break
+                }
+            }
+            if contains_all {
+                bg_count += 1u64
+                bg_idx = k
+            }
+        }
+        if bg_count == 1u64 && d.idx_of(boxes[bg_idx].id) is .Some(bi) {
+            let bp = d.nodes[bi].parent
+            let fot = d.idx_of(bp) is .Some(bpi) && d.nodes[bpi].layout.first_on_top
+            let bkey = d.nodes[bi].order_key.clone()
+            let behind_all = true
+            for j in 0u64..boxes.len() {
+                if j == bg_idx { continue }
+                if d.idx_of(boxes[j].id) is .Some(oi) && d.nodes[oi].parent == bp {
+                    let above = if fot { bkey < d.nodes[oi].order_key } else { bkey > d.nodes[oi].order_key }
+                    if above { behind_all = false; break }
+                }
+            }
+            if behind_all {
+                bg_id = boxes[bg_idx].id
+                bg_rect = boxes[bg_idx].rect
+                let rest: Vec<ItemBox> = Vec.with_capacity(boxes.len() - 1u64)
+                let cbb = geom.Rect.empty()
+                for j in 0u64..boxes.len() {
+                    if j == bg_idx { continue }
+                    cbb = cbb.union(boxes[j].rect)
+                    rest.push(boxes[j])
+                }
+                boxes = move rest
+                bb = cbb
+            }
+        }
+    }
+    if boxes.is_empty() || !bb.is_valid() { return .None }
+
+    let (mode, gap, align_cross) = infer_auto_layout(mut boxes)
+    let pad = if bg_id.is_some() {
+        geom.Insets {
+            top: snap64(geom.max_f64(0.0, bb.y - bg_rect.y)),
+            right: snap64(geom.max_f64(0.0, bg_rect.right() - bb.right())),
+            bottom: snap64(geom.max_f64(0.0, bg_rect.bottom() - bb.bottom())),
+            left: snap64(geom.max_f64(0.0, bb.x - bg_rect.x)),
+        }
+    } else if boxes.len() == 1u64 {
+        geom.Insets.all(10.0)
+    } else {
+        geom.Insets.zero()
+    }
+
+    let fid = d.alloc_id()
+    let f = doc.Node.new(fid, .Frame, "Frame")
+    if bg_id.is_some() {
+        f.x = snap64(bg_rect.x)
+        f.y = snap64(bg_rect.y)
+        f.w = snap64(geom.max_f64(1.0, bg_rect.w))
+        f.h = snap64(geom.max_f64(1.0, bg_rect.h))
+        if d.idx_of(bg_id) is .Some(bi) {
+            let bg = d.nodes[bi]
+            f.fills = bg.fills.clone()
+            f.strokes = bg.strokes.clone()
+            f.radii = bg.radii
+            f.effects = bg.effects.clone()
+            f.fill_opacity = bg.fill_opacity
+            f.fill_style_id = bg.fill_style_id
+            f.stroke_style_id = bg.stroke_style_id
+            f.effect_style_id = bg.effect_style_id
+            f.bindings = bg.bindings.clone()
+            f.interactions = bg.interactions.clone()
+            if bg.ext is .Some(eb) && !eb.is_empty() {
+                let ee = eb.view().effect_ext.clone()
+                if !ee.is_empty() { f.set_effect_ext(move ee) }
+            }
+        }
+    } else {
+        f.x = snap64(bb.x - pad.left)
+        f.y = snap64(bb.y - pad.top)
+        f.w = snap64(geom.max_f64(1.0, bb.w + pad.horiz()))
+        f.h = snap64(geom.max_f64(1.0, bb.h + pad.vert()))
+    }
+    f.expanded = true
+    f.clip_content = false
+    f.layout.mode = mode
+    f.layout.gap = gap
+    f.layout.gap_auto = false
+    f.layout.pad = pad
+    f.layout.align_main = .Start
+    f.layout.align_cross = align_cross
+    f.layout.sizing_w = .Hug
+    f.layout.sizing_h = .Hug
+    if !insert_key.is_empty() {
+        f.order_key = geom.frac_between("", insert_key, 0u64)
+        // Prefer placing immediately before the earliest selected sibling (not always index 0).
+        if d.idx_of(parent) is .Some(pi) {
+            let pkids = d.nodes[pi].children.len()
+            for k in 0u64..pkids {
+                let sid = d.nodes[pi].children[k]
+                if d.idx_of(sid) is .Some(si) && d.nodes[si].order_key == insert_key {
+                    f.order_key = d.order_key_at(parent, k)
+                    break
+                }
+            }
+        }
+    }
+    let _ = d.add_node(parent, move f)
+
+    for k in 0u64..boxes.len() {
+        let cid = boxes[k].id
+        let _ = d.reparent(cid, fid, .None, true)
+        if d.idx_of(cid) is .Some(ci) {
+            d.nodes[ci].layout.abs_in_flow = false
+        }
+    }
+    if bg_id.is_some() {
+        let _ = d.delete_node(bg_id)
+    }
+
+    let _ = layout_subtree_inner(mut d, fid)
+    if d.idx_of(parent) is .Some(pi) && is_layout_container(d.nodes[pi].kind, d.nodes[pi].layout.mode) {
+        let _ = layout_subtree_inner(mut d, parent)
+    }
+    d.bump_layout()
+    .Some(fid)
+}
+
+/// Removes Auto Layout / Grid from `id`, freezing all children at their current positions and sizes
+/// and setting `mode = .Free`.
+pub fn remove_auto_layout(mut d: doc.Doc, id: geom.NodeId) {
+    let .Some(i) = d.idx_of(id) else { return }
+    if d.nodes[i].deleted || d.nodes[i].layout.mode is .Free { return }
+    d.nodes[i].layout.mode = .Free
+    d.nodes[i].layout.gap_auto = false
+    if d.nodes[i].layout.sizing_w is .Hug { d.nodes[i].layout.sizing_w = .Fixed }
+    if d.nodes[i].layout.sizing_h is .Hug { d.nodes[i].layout.sizing_h = .Fixed }
+    d.nodes[i].rev += 1u64
+    let kids = d.nodes[i].children.clone()
+    for k in 0u64..kids.len() {
+        if d.idx_of(kids[k]) is .Some(ci) && !d.nodes[ci].deleted {
+            let touched = false
+            if d.nodes[ci].layout.abs_in_flow {
+                d.nodes[ci].layout.abs_in_flow = false
+                touched = true
+            }
+            if d.nodes[ci].layout.sizing_w is .Fill {
+                d.nodes[ci].layout.sizing_w = .Fixed
+                touched = true
+            }
+            if d.nodes[ci].layout.sizing_h is .Fill {
+                d.nodes[ci].layout.sizing_h = .Fixed
+                touched = true
+            }
+            if touched { d.nodes[ci].rev += 1u64 }
+        }
+    }
+    d.bump_layout()
+}
+
+@derive(Copy)
+priv struct RowBand {
+    first: u64
+    last: u64
+    min_y: f64
+    max_y: f64
+}
+
+@derive(Copy)
+priv struct SlotEntry {
+    child_idx: u64
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+/// Computes the `parent.children` insertion index for dropping/reordering a child at `world_pt`
+/// inside an Auto Layout or Grid frame.
+pub fn auto_layout_insert_index(d: doc.Doc, parent_id: geom.NodeId, world_pt: geom.Pt) -> u64 {
+    let .Some(pi) = d.idx_of(parent_id) else { return 0u64 }
+    if d.nodes[pi].deleted { return 0u64 }
+    let total = d.nodes[pi].children.len()
+    if total == 0u64 { return 0u64 }
+    let mode = d.nodes[pi].layout.mode
+    if mode is .Free { return total }
+
+    let pxf = if d.nodes[pi].kind is .Page { geom.Affine.identity() } else { d.nodes[pi].world_xf }
+    let pt = if pxf.invert() is .Some(inv) { inv.apply(world_pt) } else { world_pt }
+
+    if mode is .Horizontal || mode is .Vertical {
+        let horiz = mode is .Horizontal
+        for k in 0u64..total {
+            let cid = d.nodes[pi].children[k]
+            let .Some(ci) = d.idx_of(cid) else { continue }
+            if d.nodes[ci].deleted || !d.nodes[ci].visible || d.nodes[ci].layout.abs_in_flow {
+                continue
+            }
+            if horiz {
+                if pt.x < d.nodes[ci].x + d.nodes[ci].w * 0.5 { return k }
+            } else {
+                if pt.y < d.nodes[ci].y + d.nodes[ci].h * 0.5 { return k }
+            }
+        }
+        return total
+    }
+
+    // Wrap & Grid: partition in-flow children into visual row bands and pick the closest row.
+    let slots: Vec<SlotEntry> = []
+    for k in 0u64..total {
+        let cid = d.nodes[pi].children[k]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        if d.nodes[ci].deleted || !d.nodes[ci].visible || d.nodes[ci].layout.abs_in_flow {
+            continue
+        }
+        slots.push(SlotEntry {
+            child_idx: k,
+            x: d.nodes[ci].x,
+            y: d.nodes[ci].y,
+            w: d.nodes[ci].w,
+            h: d.nodes[ci].h,
+        })
+    }
+    if slots.is_empty() { return total }
+    if mode is .Grid && slots.len() > 1u64 {
+        for i in 1u64..slots.len() {
+            let tmp = slots[i]
+            let j = i
+            while j > 0u64 {
+                let prev = slots[j - 1u64]
+                let lt = if std.f64.abs(tmp.y - prev.y) > 0.5 { tmp.y < prev.y } else { tmp.x < prev.x }
+                if !lt { break }
+                slots[j] = prev
+                j -= 1u64
+            }
+            slots[j] = tmp
+        }
+    }
+
+    let bands: Vec<RowBand> = []
+    let b_first: u64 = 0u64
+    let b_min = slots[0u64].y
+    let b_max = slots[0u64].y + slots[0u64].h
+    for s in 1u64..slots.len() {
+        let st = slots[s]
+        let prev = slots[s - 1u64]
+        let new_row = st.y >= b_max - 0.5 || (st.x + 0.5 < prev.x && st.y > prev.y + 0.5)
+        if new_row {
+            bands.push(RowBand { first: b_first, last: s - 1u64, min_y: b_min, max_y: b_max })
+            b_first = s
+            b_min = st.y
+            b_max = st.y + st.h
+        } else {
+            if st.y < b_min { b_min = st.y }
+            if st.y + st.h > b_max { b_max = st.y + st.h }
+        }
+    }
+    bands.push(RowBand { first: b_first, last: slots.len() - 1u64, min_y: b_min, max_y: b_max })
+
+    if pt.y < bands[0u64].min_y {
+        return slots[bands[0u64].first].child_idx
+    }
+    let last_b = bands.len() - 1u64
+    if pt.y > bands[last_b].max_y {
+        return total
+    }
+
+    let chosen: u64 = 0u64
+    let best_dist = 1.0e30f64
+    for b in 0u64..bands.len() {
+        let bd = bands[b]
+        let dist = if pt.y < bd.min_y {
+            bd.min_y - pt.y
+        } else if pt.y > bd.max_y {
+            pt.y - bd.max_y
+        } else {
+            0.0f64
+        }
+        if dist < best_dist {
+            best_dist = dist
+            chosen = b
+        }
+    }
+
+    let bd = bands[chosen]
+    for s in bd.first..(bd.last + 1u64) {
+        if pt.x < slots[s].x + slots[s].w * 0.5 {
+            return slots[s].child_idx
+        }
+    }
+    let after = slots[bd.last].child_idx + 1u64
+    if after > total { total } else { after }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn mk_rect(mut d: doc.Doc, parent: geom.NodeId, name: str, x: f64, y: f64, w: f64, h: f64) -> geom.NodeId {
+    let n = doc.Node.new(geom.NodeId.none(), .Rect, name)
+    n.x = x; n.y = y; n.w = w; n.h = h
+    d.add_node(parent, move n)
+}
+
+priv fn mk_frame(mut d: doc.Doc, parent: geom.NodeId, name: str, w: f64, h: f64, mode: doc.LayoutMode) -> geom.NodeId {
+    let n = doc.Node.new(geom.NodeId.none(), .Frame, name)
+    n.w = w; n.h = h
+    n.layout.mode = mode
+    d.add_node(parent, move n)
+}
+
+priv fn mk_text(mut d: doc.Doc, parent: geom.NodeId, content: str, fs: f64, ar: doc.TextAutoResize) -> geom.NodeId {
+    let n = doc.Node.new(geom.NodeId.none(), .Text, content)
+    let td = doc.TextData {
+        content: content.clone(),
+        style: doc.TextStyle { font_size: fs },
+        auto_resize: ar,
+    }
+    n.text = .Some(move td)
+    d.add_node(parent, move n)
+}
+
+priv fn node_box(d: doc.Doc, id: geom.NodeId) -> (f64, f64, f64, f64) {
+    let .Some(i) = d.idx_of(id) else { return (-9999.0f64, -9999.0f64, -9999.0f64, -9999.0f64) }
+    (d.nodes[i].x, d.nodes[i].y, d.nodes[i].w, d.nodes[i].h)
+}
+
+priv fn assert_box(d: doc.Doc, id: geom.NodeId, ex: f64, ey: f64, ew: f64, eh: f64) {
+    let (x, y, w, h) = node_box(d, id)
+    assert geom.approx_eq(x, ex, 1.0e-6)
+    assert geom.approx_eq(y, ey, 1.0e-6)
+    assert geom.approx_eq(w, ew, 1.0e-6)
+    assert geom.approx_eq(h, eh, 1.0e-6)
+}
+
+test "duplicate and cyclic child edges cannot multiply nested layout" {
+    let d = doc.Doc.new("edges", "Edges", 1u64)
+    let page = d.pages[0u64]
+    let row = mk_frame(mut d, page, "Row", 10.0, 10.0, .Horizontal)
+    let ri = d.idx_of(row) ?? 0u64
+    d.nodes[ri].layout.sizing_w = .Hug
+    d.nodes[ri].layout.gap = 0.0
+    let child = mk_frame(mut d, row, "Content", 48.0, 20.0, .Free)
+    let parent = child
+    for _ in 0u64..22u64 {
+        let next = mk_frame(mut d, parent, "Nested", 48.0, 20.0, .Free)
+        let pi = d.idx_of(parent) ?? 0u64
+        d.nodes[pi].children.push(next)
+        parent = next
+    }
+    let last = d.idx_of(parent) ?? 0u64
+    d.nodes[last].children.push(row)
+    d.nodes[ri].children.push(child)
+    layout_doc(mut d)
+    assert d.nodes[ri].w == 48.0
+    assert_box(d, child, 0.0, 0.0, 48.0, 20.0)
+}
+
+test "horizontal and vertical flex, hug, padding, negative gap, hidden collapse, strokes_included" {
+    let d = doc.Doc.new("t1", "Test", 1u64)
+    let page = d.pages[0u64]
+
+    let row = mk_frame(mut d, page, "Row", 10.0, 10.0, .Horizontal)
+    let .Some(ri) = d.idx_of(row) else { assert false; return }
+    d.nodes[ri].layout.sizing_w = .Hug
+    d.nodes[ri].layout.sizing_h = .Hug
+    d.nodes[ri].layout.gap = 12.0
+    d.nodes[ri].layout.pad = geom.Insets { top: 8.0, right: 16.0, bottom: 10.0, left: 14.0 }
+    d.nodes[ri].layout.align_cross = .Center
+    d.nodes[ri].layout.strokes_included = true
+    d.nodes[ri].strokes.push(doc.Stroke.solid(geom.Color.white(), 2.0, .Inside))
+    d.nodes[ri].strokes.push(doc.Stroke.solid(geom.Color.white(), 6.0, .Center)) // 3px inward > 2px
+    d.nodes[ri].strokes.push(doc.Stroke.solid(geom.Color.white(), 20.0, .Outside)) // 0px inward
+
+    let a = mk_rect(mut d, row, "A", 0.0, 0.0, 40.0, 20.0)
+    let hidden = mk_rect(mut d, row, "Hidden", 0.0, 0.0, 500.0, 500.0)
+    if d.idx_of(hidden) is .Some(hi) { d.nodes[hi].visible = false }
+    let b = mk_rect(mut d, row, "B", 0.0, 0.0, 60.0, 50.0)
+
+    let lrev_before = d.layout_rev
+    layout_doc(mut d)
+    assert d.layout_rev == lrev_before
+
+    // Effective pad: top=11, right=19, bottom=13, left=17
+    // Inner: w = 40 + 12 + 60 = 112, h = 50 -> total (148, 74)
+    assert_box(d, row, 0.0, 0.0, 148.0, 74.0)
+    assert_box(d, a, 17.0, 11.0 + 15.0, 40.0, 20.0)
+    assert_box(d, b, 17.0 + 40.0 + 12.0, 11.0, 60.0, 50.0)
+
+    // Idempotent: second layout_doc must NOT bump rev or layout_rev.
+    let rev_after = d.rev
+    layout_doc(mut d)
+    assert d.rev == rev_after
+    assert d.layout_rev == lrev_before
+
+    // Negative gap (overlapping avatar stack).
+    let stack = mk_frame(mut d, page, "Avatars", 0.0, 0.0, .Horizontal)
+    if d.idx_of(stack) is .Some(si) {
+        d.nodes[si].layout.sizing_w = .Hug
+        d.nodes[si].layout.sizing_h = .Hug
+        d.nodes[si].layout.gap = -8.0
+    }
+    let s1 = mk_rect(mut d, stack, "S1", 0.0, 0.0, 32.0, 32.0)
+    let s2 = mk_rect(mut d, stack, "S2", 0.0, 0.0, 32.0, 32.0)
+    let s3 = mk_rect(mut d, stack, "S3", 0.0, 0.0, 32.0, 32.0)
+    layout_subtree(mut d, stack)
+    assert_box(d, stack, 0.0, 0.0, 80.0, 32.0)
+    assert_box(d, s1, 0.0, 0.0, 32.0, 32.0)
+    assert_box(d, s2, 24.0, 0.0, 32.0, 32.0)
+    assert_box(d, s3, 48.0, 0.0, 32.0, 32.0)
+
+    // Vertical column with End cross-align and Stretch check.
+    let col = mk_frame(mut d, page, "Col", 200.0, 300.0, .Vertical)
+    if d.idx_of(col) is .Some(ci) {
+        d.nodes[ci].layout.gap = 10.0
+        d.nodes[ci].layout.pad = geom.Insets.all(10.0)
+        d.nodes[ci].layout.align_main = .End
+        d.nodes[ci].layout.align_cross = .End
+    }
+    let c1 = mk_rect(mut d, col, "C1", 0.0, 0.0, 50.0, 40.0)
+    let c2 = mk_rect(mut d, col, "C2", 0.0, 0.0, 80.0, 60.0)
+    layout_subtree(mut d, col)
+    // inner_w=180, inner_h=280, used_h=110, free_h=170
+    assert_box(d, c1, 10.0 + 130.0, 10.0 + 170.0, 50.0, 40.0)
+    assert_box(d, c2, 10.0 + 100.0, 10.0 + 220.0, 80.0, 60.0)
+
+    // Removing the last in-flow child from a Hug auto-layout frame preserves its previous size
+    // (instead of collapsing to 0x0 or bare padding), and adding a child later resumes hugging.
+    let box0 = mk_frame(mut d, page, "KeepSize", 10.0, 10.0, .Horizontal)
+    if d.idx_of(box0) is .Some(bi) {
+        d.nodes[bi].layout.sizing_w = .Hug
+        d.nodes[bi].layout.sizing_h = .Hug
+    }
+    let only = mk_frame(mut d, box0, "Inner", 220.0, 120.0, .Free)
+    layout_subtree(mut d, box0)
+    assert_box(d, box0, 0.0, 0.0, 220.0, 120.0)
+    let _ = d.reparent(only, page, .None, true)
+    layout_subtree(mut d, box0)
+    assert_box(d, box0, 0.0, 0.0, 220.0, 120.0)
+    let next_c = mk_rect(mut d, box0, "Small", 0.0, 0.0, 64.0, 40.0)
+    layout_subtree(mut d, box0)
+    assert_box(d, box0, 0.0, 0.0, 64.0, 40.0)
+    let _ = next_c
+
+    // Empty Hug grid with flexible tracks also keeps its previous size.
+    let eg = mk_frame(mut d, page, "EmptyGrid", 180.0, 90.0, .Grid)
+    if d.idx_of(eg) is .Some(gi) {
+        d.nodes[gi].layout.sizing_w = .Hug
+        d.nodes[gi].layout.sizing_h = .Hug
+    }
+    layout_subtree(mut d, eg)
+    assert_box(d, eg, 0.0, 0.0, 180.0, 90.0)
+}
+
+test "fill distribution with min/max freeze-and-redistribute and 1/64 px exactness" {
+    let d = doc.Doc.new("t2", "Test", 1u64)
+    let page = d.pages[0u64]
+
+    // 3 Fill items in 300px: A min=150, B max=60, C unbounded -> [150, 60, 90]
+    let row = mk_frame(mut d, page, "Row", 300.0, 100.0, .Horizontal)
+    if d.idx_of(row) is .Some(ri) { d.nodes[ri].layout.gap = 0.0 }
+    let a = mk_rect(mut d, row, "A", 0.0, 0.0, 10.0, 20.0)
+    let b = mk_rect(mut d, row, "B", 0.0, 0.0, 10.0, 20.0)
+    let c = mk_rect(mut d, row, "C", 0.0, 0.0, 10.0, 20.0)
+    if d.idx_of(a) is .Some(i) {
+        d.nodes[i].layout.sizing_w = .Fill
+        d.nodes[i].layout.has_min_w = true; d.nodes[i].layout.min_w = 150.0
+    }
+    if d.idx_of(b) is .Some(i) {
+        d.nodes[i].layout.sizing_w = .Fill
+        d.nodes[i].layout.has_max_w = true; d.nodes[i].layout.max_w = 60.0
+    }
+    if d.idx_of(c) is .Some(i) {
+        d.nodes[i].layout.sizing_w = .Fill
+        d.nodes[i].layout.sizing_h = .Fill
+    }
+    layout_subtree(mut d, row)
+    assert_box(d, a, 0.0, 0.0, 150.0, 20.0)
+    assert_box(d, b, 150.0, 0.0, 60.0, 20.0)
+    assert_box(d, c, 210.0, 0.0, 90.0, 100.0)
+
+    // Cascading max freeze with gap and a Fixed sibling:
+    // inner = 420, 3 gaps of 10 = 30, Fixed = 90 -> 300 for 3 Fills (max 40, max 100, free) -> [40, 100, 160]
+    let row2 = mk_frame(mut d, page, "Row2", 420.0, 50.0, .Horizontal)
+    if d.idx_of(row2) is .Some(ri) { d.nodes[ri].layout.gap = 10.0 }
+    let fx = mk_rect(mut d, row2, "Fx", 0.0, 0.0, 90.0, 50.0)
+    let f1 = mk_rect(mut d, row2, "F1", 0.0, 0.0, 10.0, 50.0)
+    let f2 = mk_rect(mut d, row2, "F2", 0.0, 0.0, 10.0, 50.0)
+    let f3 = mk_rect(mut d, row2, "F3", 0.0, 0.0, 10.0, 50.0)
+    if d.idx_of(f1) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill; d.nodes[i].layout.has_max_w = true; d.nodes[i].layout.max_w = 40.0 }
+    if d.idx_of(f2) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill; d.nodes[i].layout.has_max_w = true; d.nodes[i].layout.max_w = 100.0 }
+    if d.idx_of(f3) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+    layout_subtree(mut d, row2)
+    assert_box(d, fx, 0.0, 0.0, 90.0, 50.0)
+    assert_box(d, f1, 100.0, 0.0, 40.0, 50.0)
+    assert_box(d, f2, 150.0, 0.0, 100.0, 50.0)
+    assert_box(d, f3, 260.0, 0.0, 160.0, 50.0)
+
+    // 1/64 px exact split: 100px / 3 = 6400 LU -> 2134 + 2133 + 2133 = 6400 LU (zero slack!).
+    let row3 = mk_frame(mut d, page, "Row3", 100.0, 20.0, .Horizontal)
+    if d.idx_of(row3) is .Some(ri) { d.nodes[ri].layout.gap = 0.0 }
+    let t1 = mk_rect(mut d, row3, "T1", 0.0, 0.0, 1.0, 20.0)
+    let t2 = mk_rect(mut d, row3, "T2", 0.0, 0.0, 1.0, 20.0)
+    let t3 = mk_rect(mut d, row3, "T3", 0.0, 0.0, 1.0, 20.0)
+    if d.idx_of(t1) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+    if d.idx_of(t2) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+    if d.idx_of(t3) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+    layout_subtree(mut d, row3)
+    let (_, _, w1, _) = node_box(d, t1)
+    let (_, _, w2, _) = node_box(d, t2)
+    let (x3, _, w3, _) = node_box(d, t3)
+    assert w1 + w2 + w3 == 100.0
+    assert x3 + w3 == 100.0
+    assert std.f64.abs(w1 - w2) <= 0.015625 + 1.0e-12
+
+    // clamp_node_size: min wins over max.
+    let lp = doc.LayoutProps {
+        has_min_w: true, min_w: 120.0,
+        has_max_w: true, max_w: 80.0,
+        has_max_h: true, max_h: 50.0,
+    }
+    let (cw, ch) = clamp_node_size(lp, 100.0, 90.0)
+    assert cw == 120.0 && ch == 50.0
+
+    // Hug-height row with Fill-height sibling shrinks when Fixed sibling shrinks (no stale height).
+    let row4 = mk_frame(mut d, page, "Row4", 200.0, 10.0, .Horizontal)
+    if d.idx_of(row4) is .Some(ri) { d.nodes[ri].layout.sizing_h = .Hug; d.nodes[ri].layout.gap = 0.0 }
+    let r_fix = mk_rect(mut d, row4, "Fix", 0.0, 0.0, 50.0, 80.0)
+    let r_fil = mk_rect(mut d, row4, "Fil", 0.0, 0.0, 50.0, 200.0)
+    if d.idx_of(r_fil) is .Some(i) { d.nodes[i].layout.sizing_h = .Fill }
+    layout_subtree(mut d, row4)
+    assert_box(d, row4, 0.0, 0.0, 200.0, 80.0)
+    assert_box(d, r_fil, 50.0, 0.0, 50.0, 80.0)
+    if d.idx_of(r_fix) is .Some(i) { d.nodes[i].h = 40.0 }
+    layout_subtree(mut d, row4)
+    assert_box(d, row4, 0.0, 0.0, 200.0, 40.0)
+    assert_box(d, r_fil, 50.0, 0.0, 50.0, 40.0)
+}
+
+test "align_main SpaceBetween, SpaceAround, SpaceEvenly, gap_auto, and Stretch" {
+    let d = doc.Doc.new("t3", "Test", 1u64)
+    let page = d.pages[0u64]
+
+    let row = mk_frame(mut d, page, "Row", 200.0, 60.0, .Horizontal)
+    let a = mk_rect(mut d, row, "A", 0.0, 0.0, 20.0, 10.0)
+    let b = mk_rect(mut d, row, "B", 0.0, 0.0, 20.0, 20.0)
+    let c = mk_rect(mut d, row, "C", 0.0, 0.0, 20.0, 30.0)
+    let .Some(ri) = d.idx_of(row) else { assert false; return }
+
+    // SpaceBetween: free = 140, 2 gaps -> 70 each -> 0, 90, 180
+    d.nodes[ri].layout.gap = 0.0
+    d.nodes[ri].layout.align_main = .SpaceBetween
+    d.nodes[ri].layout.align_cross = .Stretch
+    layout_subtree(mut d, row)
+    assert_box(d, a, 0.0, 0.0, 20.0, 60.0)
+    assert_box(d, b, 90.0, 0.0, 20.0, 60.0)
+    assert_box(d, c, 180.0, 0.0, 20.0, 60.0)
+
+    // gap_auto overrides a huge stored gap and acts as SpaceBetween.
+    d.nodes[ri].layout.gap = 500.0
+    d.nodes[ri].layout.gap_auto = true
+    d.nodes[ri].layout.align_main = .Start
+    d.nodes[ri].w = 100.0
+    layout_subtree(mut d, row)
+    assert_box(d, a, 0.0, 0.0, 20.0, 60.0)
+    assert_box(d, b, 40.0, 0.0, 20.0, 60.0)
+    assert_box(d, c, 80.0, 0.0, 20.0, 60.0)
+
+    // SpaceAround: w=180, items=60, free=120, 3 items -> 20, 40, 40, 20 -> x = 20, 80, 140
+    d.nodes[ri].layout.gap_auto = false
+    d.nodes[ri].layout.gap = 0.0
+    d.nodes[ri].layout.align_main = .SpaceAround
+    d.nodes[ri].w = 180.0
+    layout_subtree(mut d, row)
+    assert_box(d, a, 20.0, 0.0, 20.0, 60.0)
+    assert_box(d, b, 80.0, 0.0, 20.0, 60.0)
+    assert_box(d, c, 140.0, 0.0, 20.0, 60.0)
+
+    // SpaceEvenly: w=180, items=60, free=120, 4 slots -> 30 each -> x = 30, 80, 130
+    d.nodes[ri].layout.align_main = .SpaceEvenly
+    layout_subtree(mut d, row)
+    assert_box(d, a, 30.0, 0.0, 20.0, 60.0)
+    assert_box(d, b, 80.0, 0.0, 20.0, 60.0)
+    assert_box(d, c, 130.0, 0.0, 20.0, 60.0)
+}
+
+test "multi-line wrap with cross_gap, hug height, and fill+min_w wrapping" {
+    let d = doc.Doc.new("t4", "Test", 1u64)
+    let page = d.pages[0u64]
+
+    let wf = mk_frame(mut d, page, "Wrap", 230.0, 10.0, .Wrap)
+    if d.idx_of(wf) is .Some(i) {
+        d.nodes[i].layout.sizing_h = .Hug
+        d.nodes[i].layout.pad = geom.Insets.all(10.0) // inner_w = 210
+        d.nodes[i].layout.gap = 10.0
+        d.nodes[i].layout.cross_gap = 16.0
+        d.nodes[i].layout.align_cross = .Center
+    }
+    let a = mk_rect(mut d, wf, "A", 0.0, 0.0, 100.0, 20.0)
+    let b = mk_rect(mut d, wf, "B", 0.0, 0.0, 100.0, 40.0) // 100+10+100 = 210 fits line 1
+    let c = mk_rect(mut d, wf, "C", 0.0, 0.0, 100.0, 30.0) // wraps to line 2
+    layout_subtree(mut d, wf)
+    // line 1 h=40, cross_gap=16, line 2 h=30, pad_v=20 -> total h=106
+    assert_box(d, wf, 0.0, 0.0, 230.0, 106.0)
+    assert_box(d, a, 10.0, 20.0, 100.0, 20.0)
+    assert_box(d, b, 120.0, 10.0, 100.0, 40.0)
+    assert_box(d, c, 10.0, 66.0, 100.0, 30.0)
+
+    // Responsive Fill cards with min_w in Wrap: 3 cards min_w=120, gap=10, inner=260 -> [125, 125] / [260]
+    let cards = mk_frame(mut d, page, "Cards", 260.0, 10.0, .Wrap)
+    if d.idx_of(cards) is .Some(i) {
+        d.nodes[i].layout.sizing_h = .Hug
+        d.nodes[i].layout.gap = 10.0
+        d.nodes[i].layout.cross_gap = 10.0
+    }
+    let k1 = mk_rect(mut d, cards, "K1", 0.0, 0.0, 50.0, 40.0)
+    let k2 = mk_rect(mut d, cards, "K2", 0.0, 0.0, 50.0, 40.0)
+    let k3 = mk_rect(mut d, cards, "K3", 0.0, 0.0, 50.0, 40.0)
+    for cid in [k1, k2, k3] {
+        if d.idx_of(cid) is .Some(i) {
+            d.nodes[i].layout.sizing_w = .Fill
+            d.nodes[i].layout.has_min_w = true
+            d.nodes[i].layout.min_w = 120.0
+        }
+    }
+    layout_subtree(mut d, cards)
+    assert_box(d, cards, 0.0, 0.0, 260.0, 90.0)
+    assert_box(d, k1, 0.0, 0.0, 125.0, 40.0)
+    assert_box(d, k2, 135.0, 0.0, 125.0, 40.0)
+    assert_box(d, k3, 0.0, 50.0, 260.0, 40.0)
+}
+
+test "text estimation, auto-resize, baseline alignment, and nested fill wrapped text" {
+    // Multi-line, para_spacing, line_height (px & %), letter_spacing, multi-span.
+    let td1 = doc.TextData {
+        content: "Hello\nWorld",
+        style: doc.TextStyle {
+            font_size: 20.0,
+            line_height: 24.0,
+            line_height_auto: false,
+            para_spacing: 10.0,
+        },
+    }
+    let (w1, h1, bl1) = estimate_text_size(td1, 0.0)
+    assert w1 > 0.0
+    assert geom.approx_eq(h1, 58.0, 1.0e-6) // 24 + 10 + 24
+    assert bl1 > 0.0 && bl1 < 24.0
+
+    // Letter spacing increases width; line_height_pct = 150% of 20 = 30.
+    let td_ls = doc.TextData {
+        content: "Hello",
+        style: doc.TextStyle {
+            font_size: 20.0,
+            line_height: 150.0,
+            line_height_auto: false,
+            line_height_pct: true,
+            letter_spacing: 2.0,
+        },
+    }
+    let td_nols = doc.TextData {
+        content: "Hello",
+        style: doc.TextStyle { font_size: 20.0 },
+    }
+    let (w_ls, h_ls, _) = estimate_text_size(td_ls, 0.0)
+    let (w_no, _, _) = estimate_text_size(td_nols, 0.0)
+    assert geom.approx_eq(w_ls - w_no, 8.0, 0.02) // 4 gaps * 2px
+    assert geom.approx_eq(h_ls, 30.0, 1.0e-6)
+
+    // Multi-span: second word is 40px with 48px line height.
+    let td_sp = doc.TextData {
+        content: "Hi Big",
+        style: doc.TextStyle { font_size: 16.0, line_height: 20.0, line_height_auto: false },
+        spans: [doc.TextSpan {
+            start: 3u32,
+            end: 6u32,
+            style: doc.TextStyle { font_size: 40.0, line_height: 48.0, line_height_auto: false },
+        }],
+    }
+    let (w_sp, h_sp, _) = estimate_text_size(td_sp, 0.0)
+    assert geom.approx_eq(h_sp, 48.0, 1.0e-6)
+    // Feeding measured width back must not spuriously wrap.
+    let (_, h_sp_same, _) = estimate_text_size(td_sp, w_sp)
+    assert geom.approx_eq(h_sp_same, 48.0, 1.0e-6)
+
+    // Baseline alignment in a Horizontal frame (two measured texts + a synthesized-baseline rect).
+    let d = doc.Doc.new("t5", "Test", 1u64)
+    let page = d.pages[0u64]
+    let row = mk_frame(mut d, page, "BL", 300.0, 10.0, .Horizontal)
+    if d.idx_of(row) is .Some(ri) {
+        d.nodes[ri].layout.sizing_h = .Hug
+        d.nodes[ri].layout.gap = 8.0
+        d.nodes[ri].layout.align_cross = .Baseline
+        d.nodes[ri].layout.pad = geom.Insets { top: 5.0, right: 0.0, bottom: 5.0, left: 0.0 }
+    }
+    let big = mk_text(mut d, row, "Big", 32.0, .WidthAndHeight)
+    if d.idx_of(big) is .Some(i) {
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone()
+            t.measured_w = 60.0; t.measured_h = 40.0; t.baseline = 30.0
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    let sm = mk_text(mut d, row, "sm", 14.0, .WidthAndHeight)
+    if d.idx_of(sm) is .Some(i) {
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone()
+            t.measured_w = 30.0; t.measured_h = 18.0; t.baseline = 12.0
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    let dot = mk_rect(mut d, row, "Dot", 0.0, 0.0, 10.0, 10.0)
+    layout_subtree(mut d, row)
+    // max_asc = 30, max_desc = max(10, 6, 0) = 10 -> line_h = 40, frame_h = 50
+    assert_box(d, row, 0.0, 0.0, 300.0, 50.0)
+    assert_box(d, big, 0.0, 5.0, 60.0, 40.0)         // baseline at 35
+    assert_box(d, sm, 68.0, 5.0 + 18.0, 30.0, 18.0)  // baseline at 23 + 12 = 35
+    assert_box(d, dot, 106.0, 5.0 + 20.0, 10.0, 10.0) // bottom at 35
+
+    // Fixed & Truncate preserve explicit box.
+    let tf = mk_text(mut d, page, "Very long text that should not resize", 20.0, .Fixed)
+    let tt = mk_text(mut d, page, "Very long text that should not resize", 20.0, .Truncate)
+    if d.idx_of(tf) is .Some(i) { d.nodes[i].w = 55.0; d.nodes[i].h = 22.0 }
+    if d.idx_of(tt) is .Some(i) { d.nodes[i].w = 66.0; d.nodes[i].h = 24.0 }
+    layout_page(mut d, page)
+    assert_box(d, tf, 0.0, 0.0, 55.0, 22.0)
+    assert_box(d, tt, 0.0, 0.0, 66.0, 24.0)
+
+    // Nested Fill column containing wrapped Fill text grows taller when outer row narrows!
+    let outer = mk_frame(mut d, page, "Outer", 400.0, 10.0, .Horizontal)
+    if d.idx_of(outer) is .Some(i) { d.nodes[i].layout.sizing_h = .Hug; d.nodes[i].layout.gap = 0.0 }
+    let inner = mk_frame(mut d, outer, "Inner", 100.0, 10.0, .Vertical)
+    if d.idx_of(inner) is .Some(i) {
+        d.nodes[i].layout.sizing_w = .Fill
+        d.nodes[i].layout.sizing_h = .Hug
+        d.nodes[i].layout.pad = geom.Insets.all(10.0)
+    }
+    let para = mk_text(mut d, inner, "one two three four five six seven eight nine ten", 16.0, .Height)
+    if d.idx_of(para) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+    layout_subtree(mut d, outer)
+    let (_, _, _, h_wide) = node_box(d, outer)
+    let (_, _, pw_wide, ph_wide) = node_box(d, para)
+    assert geom.approx_eq(pw_wide, 380.0, 1.0e-6)
+    assert geom.approx_eq(h_wide, ph_wide + 20.0, 1.0e-6)
+
+    if d.idx_of(outer) is .Some(i) { d.nodes[i].w = 120.0 }
+    layout_subtree(mut d, outer)
+    let (_, _, _, h_narrow) = node_box(d, outer)
+    let (_, _, pw_narrow, ph_narrow) = node_box(d, para)
+    assert geom.approx_eq(pw_narrow, 100.0, 1.0e-6)
+    assert ph_narrow > ph_wide * 2.0
+    assert geom.approx_eq(h_narrow, ph_narrow + 20.0, 1.0e-6)
+}
+
+test "abs_in_flow stays out of flow and obeys constraints on resize" {
+    let d = doc.Doc.new("t6", "Test", 1u64)
+    let page = d.pages[0u64]
+
+    let row = mk_frame(mut d, page, "Card", 200.0, 100.0, .Horizontal)
+    if d.idx_of(row) is .Some(i) { d.nodes[i].layout.gap = 10.0 }
+    let a = mk_rect(mut d, row, "A", 0.0, 0.0, 50.0, 40.0)
+    let badge = mk_rect(mut d, row, "Badge", 170.0, 10.0, 20.0, 20.0)
+    if d.idx_of(badge) is .Some(i) {
+        d.nodes[i].layout.abs_in_flow = true
+        d.nodes[i].layout.constraint_h = .Right
+        d.nodes[i].layout.constraint_v = .Bottom
+    }
+    let b = mk_rect(mut d, row, "B", 0.0, 0.0, 50.0, 40.0)
+    if d.idx_of(b) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+
+    layout_subtree(mut d, row)
+    assert_box(d, a, 0.0, 0.0, 50.0, 40.0)
+    assert_box(d, b, 60.0, 0.0, 140.0, 40.0)
+    assert_box(d, badge, 170.0, 10.0, 20.0, 20.0) // untouched
+
+    // Resize card 200x100 -> 300x150: badge shifts by (+100, +50), B grows to 240.
+    apply_constraints_on_resize(mut d, row, 200.0, 100.0, 300.0, 150.0)
+    assert_box(d, badge, 270.0, 60.0, 20.0, 20.0)
+    assert_box(d, b, 60.0, 0.0, 240.0, 40.0)
+
+    // Vertical Auto Layout (1200x760 -> 1000x700): Center/Bottom abs pill shifts (-100, -60);
+    // in-flow child with Right/Bottom constraints is skipped by constraints and stays in flow.
+    let studio = mk_frame(mut d, page, "Studio", 1200.0, 760.0, .Vertical)
+    let bar = mk_rect(mut d, studio, "TopBar", 0.0, 0.0, 400.0, 48.0)
+    if d.idx_of(bar) is .Some(i) {
+        d.nodes[i].layout.constraint_h = .Right
+        d.nodes[i].layout.constraint_v = .Bottom
+    }
+    let pill = mk_rect(mut d, studio, "Pill", 456.0, 684.0, 528.0, 56.0)
+    if d.idx_of(pill) is .Some(i) {
+        d.nodes[i].layout.abs_in_flow = true
+        d.nodes[i].layout.constraint_h = .Center
+        d.nodes[i].layout.constraint_v = .Bottom
+    }
+    layout_subtree(mut d, studio)
+    apply_constraints_on_resize(mut d, studio, 1200.0, 760.0, 1000.0, 700.0)
+    assert_box(d, pill, 356.0, 624.0, 528.0, 56.0)
+    assert_box(d, bar, 0.0, 0.0, 400.0, 48.0)
+
+    // Grid frame (400x200 -> 300x260): abs child follows Center/Bottom, in-flow child stays in cell.
+    let grid = mk_frame(mut d, page, "Grid", 400.0, 200.0, .Grid)
+    let cell = mk_rect(mut d, grid, "Cell", 0.0, 0.0, 80.0, 40.0)
+    if d.idx_of(cell) is .Some(i) {
+        d.nodes[i].layout.constraint_h = .Right
+        d.nodes[i].layout.constraint_v = .Bottom
+    }
+    let gabs = mk_rect(mut d, grid, "Overlay", 150.0, 160.0, 100.0, 20.0)
+    if d.idx_of(gabs) is .Some(i) {
+        d.nodes[i].layout.abs_in_flow = true
+        d.nodes[i].layout.constraint_h = .Center
+        d.nodes[i].layout.constraint_v = .Bottom
+    }
+    layout_subtree(mut d, grid)
+    apply_constraints_on_resize(mut d, grid, 400.0, 200.0, 300.0, 260.0)
+    assert_box(d, gabs, 100.0, 220.0, 100.0, 20.0)
+    assert_box(d, cell, 0.0, 0.0, 80.0, 40.0)
+}
+
+test "css grid: Fixed, Fr, Auto, MinMax, explicit + auto placement, spans, hug, default 2 cols" {
+    let d = doc.Doc.new("t7", "Test", 1u64)
+    let page = d.pages[0u64]
+
+    // 4-col grid: [Fixed(80), Auto, Fr(1), Fr(2)], pad=10, col_gap=10, row_gap=12, w=470 -> inner=450
+    // gaps = 30 -> 420 for tracks. Fixed=80, Auto=60 (from item), remaining=280? Let's make w=490 -> inner=470 -> 440 - 80 - 60 = 300 -> Fr(1)=100, Fr(2)=200!
+    let g = mk_frame(mut d, page, "Grid", 490.0, 10.0, .Grid)
+    if d.idx_of(g) is .Some(i) {
+        d.nodes[i].layout.sizing_h = .Hug
+        d.nodes[i].layout.pad = geom.Insets.all(10.0)
+        d.nodes[i].layout.gap = 10.0
+        d.nodes[i].layout.cross_gap = 12.0
+        d.nodes[i].layout.grid_cols = [
+            doc.GridTrack { kind: .Fixed, value: 80.0 },
+            doc.GridTrack { kind: .Auto, value: 0.0 },
+            doc.GridTrack { kind: .Fr, value: 1.0 },
+            doc.GridTrack { kind: .Fr, value: 2.0 },
+        ]
+        d.nodes[i].layout.grid_rows = [
+            doc.GridTrack { kind: .Fixed, value: 50.0 },
+        ]
+        d.nodes[i].layout.align_main = .Center
+        d.nodes[i].layout.align_cross = .Center
+    }
+    // Explicit item at col 2, row 1 (1-based) with w=60, h=30 -> sets Auto col to 60.
+    let c_auto = mk_rect(mut d, g, "AutoItem", 0.0, 0.0, 60.0, 30.0)
+    if d.idx_of(c_auto) is .Some(i) {
+        d.nodes[i].layout.grid_col_start = 2u16
+        d.nodes[i].layout.grid_row_start = 1u16
+    }
+    // Auto-placed items flow around (col 2, row 1):
+    // i0 -> (col 1, row 1), i1 (span 2) -> (col 3..4, row 1), i2 -> (col 1, row 2 implicit!)
+    let i0 = mk_rect(mut d, g, "I0", 0.0, 0.0, 40.0, 20.0)
+    let i1 = mk_rect(mut d, g, "I1", 0.0, 0.0, 10.0, 10.0)
+    if d.idx_of(i1) is .Some(i) {
+        d.nodes[i].layout.grid_col_span = 2u16
+        d.nodes[i].layout.sizing_w = .Fill
+        d.nodes[i].layout.sizing_h = .Fill
+    }
+    let i2 = mk_rect(mut d, g, "I2", 0.0, 0.0, 80.0, 40.0)
+    if d.idx_of(i2) is .Some(i) {
+        d.nodes[i].layout.grid_col_start = 4u16 // explicit col 4, auto row -> row 2
+        d.nodes[i].layout.sizing_w = .Fill
+    }
+
+    layout_subtree(mut d, g)
+    // Col offsets: c0=10 (w=80), c1=100 (w=60), c2=170 (w=100), c3=280 (w=200)
+    // Row offsets: r0=10 (h=50), r1=72 (h=40 implicit Auto) -> total h = 10 + 50 + 12 + 40 + 10 = 122
+    assert_box(d, g, 0.0, 0.0, 490.0, 122.0)
+    assert_box(d, i0, 10.0 + 20.0, 10.0 + 15.0, 40.0, 20.0) // centered in 80x50
+    assert_box(d, c_auto, 100.0, 10.0 + 10.0, 60.0, 30.0)
+    assert_box(d, i1, 170.0, 10.0, 310.0, 50.0) // 100 + 10 + 200
+    assert_box(d, i2, 280.0, 72.0, 200.0, 40.0)
+
+    // Spanning-item distribution across two Auto tracks + Hug container.
+    let g2 = mk_frame(mut d, page, "SpanGrid", 0.0, 0.0, .Grid)
+    if d.idx_of(g2) is .Some(i) {
+        d.nodes[i].layout.sizing_w = .Hug
+        d.nodes[i].layout.sizing_h = .Hug
+        d.nodes[i].layout.gap = 10.0
+        d.nodes[i].layout.cross_gap = 10.0
+        d.nodes[i].layout.grid_cols = [
+            doc.GridTrack { kind: .Auto, value: 0.0 },
+            doc.GridTrack { kind: .Auto, value: 0.0 },
+        ]
+    }
+    let sp = mk_rect(mut d, g2, "Span", 0.0, 0.0, 150.0, 20.0)
+    if d.idx_of(sp) is .Some(i) { d.nodes[i].layout.grid_col_span = 2u16 }
+    let s_a = mk_rect(mut d, g2, "SA", 0.0, 0.0, 30.0, 20.0)
+    let s_b = mk_rect(mut d, g2, "SB", 0.0, 0.0, 30.0, 20.0)
+    layout_subtree(mut d, g2)
+    // Single items give [30, 30] (sum+gap = 70). Span needs 150 -> extra 80 split [40, 40] -> [70, 70], total w = 150.
+    assert_box(d, g2, 0.0, 0.0, 150.0, 50.0)
+    assert_box(d, s_a, 0.0, 30.0, 30.0, 20.0)
+    assert_box(d, s_b, 80.0, 30.0, 30.0, 20.0)
+
+    // MinMax clamping: [MinMax(80, 160)] at w=50 -> 80, w=120 -> 120, w=300 -> 160.
+    let g3 = mk_frame(mut d, page, "MM", 50.0, 40.0, .Grid)
+    if d.idx_of(g3) is .Some(i) {
+        d.nodes[i].layout.gap = 0.0
+        d.nodes[i].layout.grid_cols = [doc.GridTrack { kind: .MinMax, value: 80.0, max_val: 160.0 }]
+    }
+    let mm_c = mk_rect(mut d, g3, "M", 0.0, 0.0, 10.0, 40.0)
+    if d.idx_of(mm_c) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+    layout_subtree(mut d, g3)
+    assert_box(d, mm_c, 0.0, 0.0, 80.0, 40.0)
+    if d.idx_of(g3) is .Some(i) { d.nodes[i].w = 120.0 }
+    layout_subtree(mut d, g3)
+    assert_box(d, mm_c, 0.0, 0.0, 120.0, 40.0)
+    if d.idx_of(g3) is .Some(i) { d.nodes[i].w = 300.0 }
+    layout_subtree(mut d, g3)
+    assert_box(d, mm_c, 0.0, 0.0, 160.0, 40.0)
+
+    // Default 2 x 1fr cols when grid_cols is empty.
+    let g4 = mk_frame(mut d, page, "DefGrid", 210.0, 40.0, .Grid)
+    if d.idx_of(g4) is .Some(i) { d.nodes[i].layout.gap = 10.0 }
+    let d1 = mk_rect(mut d, g4, "D1", 0.0, 0.0, 10.0, 20.0)
+    let d2 = mk_rect(mut d, g4, "D2", 0.0, 0.0, 10.0, 20.0)
+    if d.idx_of(d1) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+    if d.idx_of(d2) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+    layout_subtree(mut d, g4)
+    assert_box(d, d1, 0.0, 0.0, 100.0, 20.0)
+    assert_box(d, d2, 110.0, 0.0, 100.0, 20.0)
+}
+
+test "all 5x5 constraints on resize plus nested frame recursion" {
+    let d = doc.Doc.new("t8", "Test", 1u64)
+    let page = d.pages[0u64]
+    let hs: [doc.ConstraintH; 5] = [.Left, .Right, .LeftRight, .Center, .Scale]
+    let vs: [doc.ConstraintV; 5] = [.Top, .Bottom, .TopBottom, .Center, .Scale]
+
+    // Parent 200x100 -> 300x200 (dx=+100, dy=+100, rx=1.5, ry=2.0).
+    // Child starts at (20, 10, 40, 20).
+    let exp_x: [f64; 5] = [20.0, 120.0, 20.0, 70.0, 30.0]
+    let exp_w: [f64; 5] = [40.0, 40.0, 140.0, 40.0, 60.0]
+    let exp_y: [f64; 5] = [10.0, 110.0, 10.0, 60.0, 20.0]
+    let exp_h: [f64; 5] = [20.0, 20.0, 120.0, 20.0, 40.0]
+
+    let f = mk_frame(mut d, page, "Root", 200.0, 100.0, .Free)
+    let ids: Vec<geom.NodeId> = []
+    for hi in 0u64..5u64 {
+        for vi in 0u64..5u64 {
+            let cid = mk_rect(mut d, f, "C", 20.0, 10.0, 40.0, 20.0)
+            if d.idx_of(cid) is .Some(ci) {
+                d.nodes[ci].layout.constraint_h = hs[hi]
+                d.nodes[ci].layout.constraint_v = vs[vi]
+            }
+            ids.push(cid)
+        }
+    }
+
+    // Also attach a nested Free frame with LeftRight + a Right-pinned grandchild, and a nested Auto Layout frame.
+    let sub = mk_frame(mut d, f, "Sub", 100.0, 50.0, .Free)
+    if d.idx_of(sub) is .Some(si) {
+        d.nodes[si].x = 10.0; d.nodes[si].y = 10.0
+        d.nodes[si].layout.constraint_h = .LeftRight
+    }
+    let gc = mk_rect(mut d, sub, "GC", 80.0, 5.0, 10.0, 10.0)
+    if d.idx_of(gc) is .Some(gi) { d.nodes[gi].layout.constraint_h = .Right }
+
+    let sub_al = mk_frame(mut d, f, "SubAL", 100.0, 30.0, .Horizontal)
+    if d.idx_of(sub_al) is .Some(si) {
+        d.nodes[si].layout.constraint_h = .LeftRight
+        d.nodes[si].layout.gap = 0.0
+    }
+    let al_fill = mk_rect(mut d, sub_al, "Fill", 0.0, 0.0, 100.0, 30.0)
+    if d.idx_of(al_fill) is .Some(ai) { d.nodes[ai].layout.sizing_w = .Fill }
+
+    apply_constraints_on_resize(mut d, f, 200.0, 100.0, 300.0, 200.0)
+
+    let k: u64 = 0u64
+    for hi in 0u64..5u64 {
+        for vi in 0u64..5u64 {
+            assert_box(d, ids[k], exp_x[hi], exp_y[vi], exp_w[hi], exp_h[vi])
+            k += 1u64
+        }
+    }
+    assert_box(d, sub, 10.0, 10.0, 200.0, 50.0)
+    assert_box(d, gc, 180.0, 5.0, 10.0, 10.0)
+    assert_box(d, sub_al, 0.0, 0.0, 200.0, 30.0)
+    assert_box(d, al_fill, 0.0, 0.0, 200.0, 30.0)
+}
+
+test "wrap_in_auto_layout, remove_auto_layout, and auto_layout_insert_index" {
+    let d = doc.Doc.new("t9", "Test", 1u64)
+    let page = d.pages[0u64]
+
+    // 1. Wrap 3 out-of-order horizontally arranged, vertically centered rects (gaps 10 and 20 -> avg 15).
+    let r3 = mk_rect(mut d, page, "R3", 130.0, 10.0, 40.0, 20.0) // cy=20
+    let r1 = mk_rect(mut d, page, "R1", 20.0, 0.0, 40.0, 40.0)   // cy=20
+    let r2 = mk_rect(mut d, page, "R2", 70.0, 10.0, 40.0, 20.0)  // cy=20
+    let .Some(wf) = wrap_in_auto_layout(mut d, [r3, r1, r2]) else { assert false; return }
+    let .Some(wi) = d.idx_of(wf) else { assert false; return }
+    assert d.nodes[wi].layout.mode is .Horizontal
+    assert geom.approx_eq(d.nodes[wi].layout.gap, 15.0, 1.0e-6)
+    assert d.nodes[wi].layout.align_cross is .Center
+    assert d.nodes[wi].children[0u64] == r1
+    assert d.nodes[wi].children[1u64] == r2
+    assert d.nodes[wi].children[2u64] == r3
+    assert_box(d, wf, 20.0, 0.0, 150.0, 40.0)
+    assert_box(d, r1, 0.0, 0.0, 40.0, 40.0)
+    assert_box(d, r2, 55.0, 10.0, 40.0, 20.0)
+    assert_box(d, r3, 110.0, 10.0, 40.0, 20.0)
+
+    // auto_layout_insert_index in world space (wf is at x=20; centers at 40, 95, 150).
+    assert auto_layout_insert_index(d, wf, geom.Pt.new(30.0, 20.0)) == 0u64
+    assert auto_layout_insert_index(d, wf, geom.Pt.new(60.0, 20.0)) == 1u64
+    assert auto_layout_insert_index(d, wf, geom.Pt.new(120.0, 20.0)) == 2u64
+    assert auto_layout_insert_index(d, wf, geom.Pt.new(160.0, 20.0)) == 3u64
+
+    // remove_auto_layout freezes child boxes and resets mode/Fill.
+    if d.idx_of(r2) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+    remove_auto_layout(mut d, wf)
+    assert d.nodes[wi].layout.mode is .Free
+    assert d.nodes[wi].layout.sizing_w is .Fixed
+    if d.idx_of(r2) is .Some(i) { assert d.nodes[i].layout.sizing_w is .Fixed }
+    assert_box(d, r2, 55.0, 10.0, 40.0, 20.0)
+
+    // 2. Single Free Frame converts in-place, inferring vertical direction, padding, gap, and End align.
+    let card = mk_frame(mut d, page, "Card", 200.0, 140.0, .Free)
+    let bot = mk_rect(mut d, card, "Bot", 120.0, 70.0, 60.0, 40.0)  // right=180, y=70..110
+    let top = mk_rect(mut d, card, "Top", 20.0, 16.0, 160.0, 34.0)  // right=180, y=16..50 (gap=20)
+    let .Some(res) = wrap_in_auto_layout(mut d, [card]) else { assert false; return }
+    assert res == card
+    let .Some(ci) = d.idx_of(card) else { assert false; return }
+    assert d.nodes[ci].layout.mode is .Vertical
+    assert geom.approx_eq(d.nodes[ci].layout.gap, 20.0, 1.0e-6)
+    assert d.nodes[ci].layout.align_cross is .End
+    assert geom.approx_eq(d.nodes[ci].layout.pad.left, 20.0, 1.0e-6)
+    assert geom.approx_eq(d.nodes[ci].layout.pad.right, 20.0, 1.0e-6)
+    assert geom.approx_eq(d.nodes[ci].layout.pad.top, 16.0, 1.0e-6)
+    assert geom.approx_eq(d.nodes[ci].layout.pad.bottom, 30.0, 1.0e-6)
+    assert d.nodes[ci].children[0u64] == top
+    assert d.nodes[ci].children[1u64] == bot
+    assert_box(d, card, 0.0, 0.0, 200.0, 140.0)
+
+    // 3. Wrap-mode insert index across 2 rows.
+    let wr = mk_frame(mut d, page, "Wr", 110.0, 100.0, .Wrap)
+    if d.idx_of(wr) is .Some(i) {
+        d.nodes[i].x = 100.0; d.nodes[i].y = 200.0
+        d.nodes[i].layout.gap = 10.0; d.nodes[i].layout.cross_gap = 10.0
+    }
+    let _ = mk_rect(mut d, wr, "0", 0.0, 0.0, 50.0, 30.0)
+    let _ = mk_rect(mut d, wr, "1", 0.0, 0.0, 50.0, 30.0)
+    let _ = mk_rect(mut d, wr, "2", 0.0, 0.0, 50.0, 30.0)
+    let _ = mk_rect(mut d, wr, "3", 0.0, 0.0, 50.0, 30.0)
+    layout_subtree(mut d, wr)
+    assert auto_layout_insert_index(d, wr, geom.Pt.new(110.0, 215.0)) == 0u64
+    assert auto_layout_insert_index(d, wr, geom.Pt.new(165.0, 215.0)) == 1u64
+    assert auto_layout_insert_index(d, wr, geom.Pt.new(205.0, 215.0)) == 2u64
+    assert auto_layout_insert_index(d, wr, geom.Pt.new(110.0, 255.0)) == 2u64
+    assert auto_layout_insert_index(d, wr, geom.Pt.new(205.0, 255.0)) == 4u64
+
+    // 4. Single background rect containing content promotes fill/stroke/radius/effects and margins.
+    let bg = mk_rect(mut d, page, "BG", 100.0, 400.0, 160.0, 48.0)
+    if d.idx_of(bg) is .Some(bi) {
+        d.nodes[bi].fills = [doc.Paint.solid(geom.Color.rgb_u32(0x3366ffu32))]
+        d.nodes[bi].strokes = [doc.Stroke.solid(geom.Color.white(), 2.0, .Inside)]
+        d.nodes[bi].radii = geom.Radii.all(12.0)
+        d.nodes[bi].effects = [doc.Effect.drop_shadow(0.0, 4.0, 10.0, 0.0, geom.Color.black())]
+    }
+    let lbl = mk_rect(mut d, page, "Lbl", 150.0, 414.0, 60.0, 20.0)
+    let .Some(bf) = wrap_in_auto_layout(mut d, [bg, lbl]) else { assert false; return }
+    assert !d.contains(bg)
+    let .Some(bfi) = d.idx_of(bf) else { assert false; return }
+    assert d.nodes[bfi].children.len() == 1u64 && d.nodes[bfi].children[0u64] == lbl
+    assert d.nodes[bfi].fills.len() == 1u64 && d.nodes[bfi].strokes.len() == 1u64
+    assert d.nodes[bfi].effects.len() == 1u64 && geom.approx_eq(d.nodes[bfi].radii.tl, 12.0, 1.0e-6)
+    assert geom.approx_eq(d.nodes[bfi].layout.pad.left, 50.0, 1.0e-6)
+    assert geom.approx_eq(d.nodes[bfi].layout.pad.right, 50.0, 1.0e-6)
+    assert geom.approx_eq(d.nodes[bfi].layout.pad.top, 14.0, 1.0e-6)
+    assert geom.approx_eq(d.nodes[bfi].layout.pad.bottom, 14.0, 1.0e-6)
+    assert_box(d, bf, 100.0, 400.0, 160.0, 48.0)
+    assert_box(d, lbl, 50.0, 14.0, 60.0, 20.0)
+
+    // Two identical rects or an overflowing child or a rect on top are not absorbed.
+    let s1 = mk_rect(mut d, page, "S1", 0.0, 500.0, 80.0, 40.0)
+    let s2 = mk_rect(mut d, page, "S2", 0.0, 500.0, 80.0, 40.0)
+    let .Some(sf) = wrap_in_auto_layout(mut d, [s1, s2]) else { assert false; return }
+    assert d.contains(s1) && d.contains(s2) && d.nodes[d.idx_of(sf) ?? 0u64].children.len() == 2u64
+    let under = mk_rect(mut d, page, "Under", 20.0, 610.0, 40.0, 20.0)
+    let over = mk_rect(mut d, page, "Over", 0.0, 600.0, 80.0, 40.0)
+    let .Some(of) = wrap_in_auto_layout(mut d, [under, over]) else { assert false; return }
+    assert d.contains(under) && d.contains(over) && d.nodes[d.idx_of(of) ?? 0u64].children.len() == 2u64
+    let small = mk_rect(mut d, page, "Small", 0.0, 700.0, 80.0, 40.0)
+    let wide = mk_rect(mut d, page, "Wide", 10.0, 710.0, 100.0, 20.0)
+    let .Some(wdf) = wrap_in_auto_layout(mut d, [small, wide]) else { assert false; return }
+    assert d.contains(small) && d.contains(wide) && d.nodes[d.idx_of(wdf) ?? 0u64].children.len() == 2u64
+}
+test "edge cases: fill+max_h centering, vertical fill min/max, grid row_span/hug-fr/minmax-shrink, quiet, deep nesting, text utf8" {
+    let d = doc.Doc.new("t10", "Test", 1u64)
+    let page = d.pages[0u64]
+
+    // 1. Fill-height child clamped by max_h still honors align_cross = Center.
+    let row = mk_frame(mut d, page, "Row", 100.0, 100.0, .Horizontal)
+    if d.idx_of(row) is .Some(i) { d.nodes[i].layout.align_cross = .Center }
+    let rc = mk_rect(mut d, row, "RC", 0.0, 0.0, 40.0, 10.0)
+    if d.idx_of(rc) is .Some(i) {
+        d.nodes[i].layout.sizing_h = .Fill
+        d.nodes[i].layout.has_max_h = true
+        d.nodes[i].layout.max_h = 40.0
+    }
+    let r_before = d.rev
+    let lr_before = d.layout_rev
+    layout_page_quiet(mut d, page)
+    assert d.rev == r_before && d.layout_rev == lr_before
+    assert_box(d, rc, 0.0, 30.0, 40.0, 40.0)
+
+    // 2. Vertical Fill with min_h/max_h freeze-and-redistribute.
+    let col = mk_frame(mut d, page, "Col", 100.0, 220.0, .Vertical)
+    if d.idx_of(col) is .Some(i) { d.nodes[i].layout.gap = 10.0 } // 200 left for 3 fills
+    let v1 = mk_rect(mut d, col, "V1", 0.0, 0.0, 100.0, 10.0)
+    let v2 = mk_rect(mut d, col, "V2", 0.0, 0.0, 100.0, 10.0)
+    let v3 = mk_rect(mut d, col, "V3", 0.0, 0.0, 100.0, 10.0)
+    if d.idx_of(v1) is .Some(i) { d.nodes[i].layout.sizing_h = .Fill; d.nodes[i].layout.has_min_h = true; d.nodes[i].layout.min_h = 120.0 }
+    if d.idx_of(v2) is .Some(i) { d.nodes[i].layout.sizing_h = .Fill; d.nodes[i].layout.has_max_h = true; d.nodes[i].layout.max_h = 30.0 }
+    if d.idx_of(v3) is .Some(i) { d.nodes[i].layout.sizing_h = .Fill }
+    layout_subtree(mut d, col)
+    assert_box(d, v1, 0.0, 0.0, 100.0, 120.0)
+    assert_box(d, v2, 0.0, 130.0, 100.0, 30.0)
+    assert_box(d, v3, 0.0, 170.0, 100.0, 50.0)
+    assert auto_layout_insert_index(d, col, geom.Pt.new(50.0, 50.0)) == 0u64
+    assert auto_layout_insert_index(d, col, geom.Pt.new(50.0, 140.0)) == 1u64
+    assert auto_layout_insert_index(d, col, geom.Pt.new(50.0, 210.0)) == 3u64
+
+    // 3. Grid row_span occupancy + Hug Fr proportional sizing.
+    let g = mk_frame(mut d, page, "RS", 0.0, 0.0, .Grid)
+    if d.idx_of(g) is .Some(i) {
+        d.nodes[i].layout.sizing_w = .Hug
+        d.nodes[i].layout.sizing_h = .Hug
+        d.nodes[i].layout.gap = 10.0
+        d.nodes[i].layout.cross_gap = 10.0
+        d.nodes[i].layout.grid_cols = [
+            doc.GridTrack { kind: .Fr, value: 1.0 },
+            doc.GridTrack { kind: .Fr, value: 2.0 },
+        ]
+    }
+    let tall = mk_rect(mut d, g, "Tall", 0.0, 0.0, 60.0, 50.0) // col 0, rows 0..2 -> 1fr >= 60
+    if d.idx_of(tall) is .Some(i) { d.nodes[i].layout.grid_row_span = 2u16 }
+    let r_a = mk_rect(mut d, g, "RA", 0.0, 0.0, 100.0, 20.0)   // col 1, row 0 (2fr = 120)
+    let r_b = mk_rect(mut d, g, "RB", 0.0, 0.0, 80.0, 20.0)    // col 1, row 1 (skips occupied col 0!)
+    let r_c = mk_rect(mut d, g, "RC", 0.0, 0.0, 40.0, 25.0)    // col 0, row 2 (implicit)
+    layout_subtree(mut d, g)
+    // cols: [60, 120] + gap 10 = 190. rows: [20, 20, 25] + 20 = 85 (tall 50 fits 20+10+20=50).
+    assert_box(d, g, 0.0, 0.0, 190.0, 85.0)
+    assert_box(d, tall, 0.0, 0.0, 60.0, 50.0)
+    assert_box(d, r_a, 70.0, 0.0, 100.0, 20.0)
+    assert_box(d, r_b, 70.0, 30.0, 80.0, 20.0)
+    assert_box(d, r_c, 0.0, 60.0, 40.0, 25.0)
+
+    // 4. Grid MinMax shrinks cleanly when holding a Fill-width Auto Layout child.
+    let gm = mk_frame(mut d, page, "GM", 300.0, 60.0, .Grid)
+    if d.idx_of(gm) is .Some(i) {
+        d.nodes[i].layout.gap = 0.0
+        d.nodes[i].layout.grid_cols = [doc.GridTrack { kind: .MinMax, value: 80.0, max_val: 160.0 }]
+    }
+    let gm_sub = mk_frame(mut d, gm, "Sub", 40.0, 40.0, .Vertical)
+    if d.idx_of(gm_sub) is .Some(i) { d.nodes[i].layout.sizing_w = .Fill }
+    layout_subtree(mut d, gm)
+    assert_box(d, gm_sub, 0.0, 0.0, 160.0, 40.0)
+    if d.idx_of(gm) is .Some(i) { d.nodes[i].w = 120.0 }
+    layout_subtree(mut d, gm)
+    assert_box(d, gm_sub, 0.0, 0.0, 120.0, 40.0)
+
+    // 5. 40-deep nested Fixed-w Fill-h Horizontal chain runs in O(N) without exponential blowup.
+    let root = mk_frame(mut d, page, "D0", 200.0, 120.0, .Horizontal)
+    let cur = root
+    for _lvl in 0u64..40u64 {
+        let nxt = mk_frame(mut d, cur, "D", 200.0, 10.0, .Horizontal)
+        if d.idx_of(nxt) is .Some(i) {
+            d.nodes[i].layout.sizing_h = .Fill
+            d.nodes[i].layout.gap = 0.0
+        }
+        cur = nxt
+    }
+    layout_subtree(mut d, root)
+    assert_box(d, cur, 0.0, 0.0, 200.0, 120.0)
+    if d.idx_of(root) is .Some(i) { d.nodes[i].h = 240.0 }
+    layout_subtree(mut d, root)
+    assert_box(d, cur, 0.0, 0.0, 200.0, 240.0)
+
+    // 6. Text: empty, trailing newline, CJK wrapping, max_lines, letter_spacing_pct.
+    let td_empty = doc.TextData { content: "", style: doc.TextStyle { font_size: 20.0, line_height: 24.0, line_height_auto: false } }
+    let (ew, eh, _) = estimate_text_size(td_empty, 0.0)
+    assert ew == 0.0 && eh == 24.0
+
+    let td_nl = doc.TextData { content: "A\n", style: doc.TextStyle { font_size: 20.0, line_height: 24.0, line_height_auto: false, para_spacing: 6.0 } }
+    let (_, nh, _) = estimate_text_size(td_nl, 0.0)
+    assert nh == 54.0 // 24 + 6 + 24
+
+    let td_cjk = doc.TextData { content: "你好世界", style: doc.TextStyle { font_size: 20.0, line_height: 24.0, line_height_auto: false }, max_lines: 2u32 }
+    let (cw0, ch0, _) = estimate_text_size(td_cjk, 0.0)
+    assert geom.approx_eq(cw0, 80.0, 1.0e-6) && ch0 == 24.0
+    let (cw1, ch1, _) = estimate_text_size(td_cjk, 25.0) // 1 char/line, capped at max_lines=2
+    assert geom.approx_eq(cw1, 20.0, 1.0e-6) && ch1 == 48.0
+
+    let td_lsp = doc.TextData { content: "AA", style: doc.TextStyle { font_size: 20.0, letter_spacing: 10.0, letter_spacing_pct: true } }
+    let td_lsp0 = doc.TextData { content: "AA", style: doc.TextStyle { font_size: 20.0 } }
+    let (lw1, _, _) = estimate_text_size(td_lsp, 0.0)
+    let (lw0, _, _) = estimate_text_size(td_lsp0, 0.0)
+    assert geom.approx_eq(lw1 - lw0, 2.0, 0.02)
+
+    // 7. Single non-frame wrap_in_auto_layout adds 10px padding.
+    let solo = mk_rect(mut d, page, "Solo", 50.0, 50.0, 80.0, 20.0)
+    let .Some(btn) = wrap_in_auto_layout(mut d, [solo]) else { assert false; return }
+    assert btn != solo
+    assert_box(d, btn, 40.0, 40.0, 100.0, 40.0)
+    assert_box(d, solo, 10.0, 10.0, 80.0, 20.0)
+}
+
+test "grid Fr row overflow (T135), stale text measured_h & para_spacing (T139/T191), width factor (T193)" {
+    let d = doc.Doc.new("t11", "Test", 1u64)
+    let page = d.pages[0u64]
+
+    // T135: Takes Grid (912x332 fixed, 2x 1fr rows, gap 12) shrinking 3 -> 2 -> 3 cols with six 296x160 cards.
+    let g = mk_frame(mut d, page, "Takes Grid", 912.0, 332.0, .Grid)
+    if d.idx_of(g) is .Some(i) {
+        d.nodes[i].layout.gap = 12.0
+        d.nodes[i].layout.cross_gap = 12.0
+        d.nodes[i].layout.grid_cols = [
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+        ]
+        d.nodes[i].layout.grid_rows = [
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+        ]
+    }
+    let cards: Vec<geom.NodeId> = []
+    for k in 0u64..6u64 {
+        cards.push(mk_rect(mut d, g, "C$k", 0.0, 0.0, 296.0, 160.0))
+    }
+    layout_subtree(mut d, g)
+    assert_box(d, cards[0u64], 0.0, 0.0, 296.0, 160.0)
+    assert_box(d, cards[3u64], 0.0, 172.0, 296.0, 160.0)
+
+    if d.idx_of(g) is .Some(i) {
+        d.nodes[i].layout.grid_cols = [
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+        ]
+    }
+    layout_subtree(mut d, g)
+    assert_box(d, cards[0u64], 0.0, 0.0, 296.0, 160.0)
+    assert_box(d, cards[1u64], 462.0, 0.0, 296.0, 160.0)
+    assert_box(d, cards[2u64], 0.0, 172.0, 296.0, 160.0)
+    assert_box(d, cards[4u64], 0.0, 344.0, 296.0, 160.0)
+
+    if d.idx_of(g) is .Some(i) {
+        d.nodes[i].layout.grid_cols = [
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+            doc.GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 },
+        ]
+    }
+    layout_subtree(mut d, g)
+    assert_box(d, g, 0.0, 0.0, 912.0, 332.0)
+    assert_box(d, cards[5u64], 616.0, 172.0, 296.0, 160.0)
+
+    // T139: Fill-width .Height text with cached measured_w/h survives narrowing, repeated passes, and widening.
+    let col = mk_frame(mut d, page, "Col", 300.0, 100.0, .Vertical)
+    if d.idx_of(col) is .Some(i) {
+        d.nodes[i].layout.sizing_h = .Hug
+        d.nodes[i].layout.pad = geom.Insets.all(16.0)
+    }
+    let long_s = "The quick brown fox jumps over the lazy dog and keeps running across the quiet misty valley every single morning"
+    let tx = mk_text(mut d, col, long_s, 20.0, .Height)
+    if d.idx_of(tx) is .Some(i) {
+        d.nodes[i].layout.sizing_w = .Fill
+        d.nodes[i].w = 268.0
+        if d.nodes[i].text is .Some(t0) {
+            let (ew, eh, bl) = estimate_text_size(t0, 268.0)
+            let t = t0.clone(); t.measured_w = ew; t.measured_h = eh; t.baseline = bl
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    layout_subtree(mut d, col)
+    let (_, _, _, h_wide) = node_box(d, tx)
+    if d.idx_of(col) is .Some(i) { d.nodes[i].w = 150.0 }
+    layout_subtree(mut d, col)
+    layout_subtree(mut d, col) // second pass (w_changed == false) must not revert to stale measured_h
+    let (_, _, w_nar, h_nar) = node_box(d, tx)
+    let (_, _, _, col_h_nar) = node_box(d, col)
+    assert geom.approx_eq(w_nar, 118.0, 1.0e-6)
+    assert h_nar > h_wide * 1.8
+    assert geom.approx_eq(col_h_nar, h_nar + 32.0, 1.0e-6)
+    if d.idx_of(col) is .Some(i) { d.nodes[i].w = 300.0 }
+    layout_subtree(mut d, col)
+    let (_, _, _, h_back) = node_box(d, tx)
+    assert geom.approx_eq(h_back, h_wide, 1.0e-6)
+
+    // T191: para_spacing edit on .Height text updates h and measured_h even when width did not change.
+    let p2 = mk_text(mut d, page, "TIGHT DISPLAY\nSecond paragraph here", 72.0, .Height)
+    if d.idx_of(p2) is .Some(i) {
+        d.nodes[i].w = 1200.0
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone(); t.style.font_weight = 800u16
+            let (ew, eh, bl) = estimate_text_size(t, 1200.0)
+            t.measured_w = ew; t.measured_h = eh; t.baseline = bl
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    layout_page(mut d, page)
+    let (_, _, _, p2_h0) = node_box(d, p2)
+    if d.idx_of(p2) is .Some(i) {
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone(); t.style.para_spacing = 24.0
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    layout_page(mut d, page)
+    let (_, _, _, p2_h1) = node_box(d, p2)
+    assert geom.approx_eq(p2_h1 - p2_h0, 24.0, 0.02)
+    assert d.nodes[d.idx_of(p2) ?? 0u64].text is .Some(pt) && geom.approx_eq(pt.measured_h, p2_h1, 0.02)
+
+    // T193: proportional width estimate covers rendered 16px Inter and wraps at old 597.77px width.
+    let td_fox = doc.TextData {
+        content: "The quick brown fox jumps over the lazy dog and keeps running through the valley",
+        style: doc.TextStyle { font_size: 16.0 },
+    }
+    let (fw, fh, _) = estimate_text_size(td_fox, 0.0)
+    assert fw >= 624.37 && fw < 640.0
+    let (_, fh_wrap, _) = estimate_text_size(td_fox, 597.77)
+    assert fh_wrap > fh * 1.5
+    let td_hb = doc.TextData { content: "Hello Bleed", style: doc.TextStyle { font_size: 16.0 } }
+    let (hbw, _, _) = estimate_text_size(td_hb, 0.0)
+    assert hbw >= 84.0 && hbw < 90.0
+
+    // Condensed/expanded/mono family-width scaling in estimate_text_size.
+    let (w_inter, _, _) = estimate_text_size(doc.TextData { content: "HEADLINE", style: doc.TextStyle { font_family: "Inter", font_size: 48.0 } }, 0.0)
+    let (w_anton, _, _) = estimate_text_size(doc.TextData { content: "HEADLINE", style: doc.TextStyle { font_family: "Anton", font_size: 48.0 } }, 0.0)
+    let (w_wide, _, _) = estimate_text_size(doc.TextData { content: "HEADLINE", style: doc.TextStyle { font_family: "Syncopate", font_size: 48.0 } }, 0.0)
+    assert w_anton < w_inter * 0.70 && w_anton > w_inter * 0.58
+    assert w_wide > w_inter * 1.30 && w_wide < w_inter * 1.45
+
+    // T195: tabular digits equalize '1111' and '8888' while proportional keeps '1111' narrower.
+    let (w1_p, _, _) = estimate_text_size(doc.TextData { content: "1111", style: doc.TextStyle { font_family: "Inter", font_size: 96.0 } }, 0.0)
+    let (w8_p, _, _) = estimate_text_size(doc.TextData { content: "8888", style: doc.TextStyle { font_family: "Inter", font_size: 96.0 } }, 0.0)
+    let (w1_t, _, _) = estimate_text_size(doc.TextData { content: "1111", style: doc.TextStyle { font_family: "Inter", font_size: 96.0, open_type: "tnum" } }, 0.0)
+    let (w8_t, _, _) = estimate_text_size(doc.TextData { content: "8888", style: doc.TextStyle { font_family: "Inter", font_size: 96.0, open_type: "tnum" } }, 0.0)
+    let (w1_off, _, _) = estimate_text_size(doc.TextData { content: "1111", style: doc.TextStyle { font_family: "Inter", font_size: 96.0, open_type: "tnum=0" } }, 0.0)
+    assert w1_p < w8_p * 0.75
+    assert geom.approx_eq(w1_t, w8_t, 1.0e-6)
+    assert w1_t > w8_p
+    assert geom.approx_eq(w1_off, w1_p, 1.0e-6)
+
+    // Fixed/Truncate text never clobbers already-measured webfont metrics.
+    let fx = mk_text(mut d, page, "Custom webfont", 32.0, .Fixed)
+    if d.idx_of(fx) is .Some(i) {
+        d.nodes[i].w = 200.0; d.nodes[i].h = 60.0
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone(); t.measured_w = 173.25; t.measured_h = 39.5; t.baseline = 31.0
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    layout_page(mut d, page)
+    assert d.nodes[d.idx_of(fx) ?? 0u64].text is .Some(ft)
+        && geom.approx_eq(ft.measured_w, 173.25, 1.0e-6)
+        && geom.approx_eq(ft.measured_h, 39.5, 1.0e-6)
+        && geom.approx_eq(ft.baseline, 31.0, 1.0e-6)
+}
+
+test "layout_text_node preserves real host measured_for_w and resets on heuristic fallback" {
+    let d = doc.Doc.new("mfw", "MeasuredForW", 1u64)
+    let page = d.pages[0u64]
+
+    // (a) .Height with real measured_for_w = 200.0 is preserved at w = 200.0,
+    //     then replaced by heuristic (with measured_for_w == -1.0) when w changes to 120.0.
+    let ht = mk_text(mut d, page, "The quick brown fox jumps over the lazy dog", 16.0, .Height)
+    if d.idx_of(ht) is .Some(i) {
+        d.nodes[i].w = 200.0
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone()
+            t.measured_w = 188.5
+            t.measured_h = 77.25
+            t.baseline = 14.5
+            t.measured_for_w = 200.0
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    layout_page(mut d, page)
+    assert_box(d, ht, 0.0, 0.0, 200.0, 77.25)
+    assert d.nodes[d.idx_of(ht) ?? 0u64].text is .Some(ht0)
+        && geom.approx_eq(ht0.measured_w, 188.5, 1.0e-6)
+        && geom.approx_eq(ht0.measured_h, 77.25, 1.0e-6)
+        && geom.approx_eq(ht0.baseline, 14.5, 1.0e-6)
+        && geom.approx_eq(ht0.measured_for_w, 200.0, 1.0e-6)
+
+    let exp_h_120 = 0.0f64
+    if d.idx_of(ht) is .Some(i) {
+        d.nodes[i].w = 120.0
+        if d.nodes[i].text is .Some(t0) {
+            let (_, eh, _) = estimate_text_size(t0, 120.0)
+            exp_h_120 = eh
+        }
+    }
+    layout_page(mut d, page)
+    let (_, _, hw1, hh1) = node_box(d, ht)
+    assert geom.approx_eq(hw1, 120.0, 1.0e-6)
+    assert geom.approx_eq(hh1, exp_h_120, 0.02)
+    assert d.nodes[d.idx_of(ht) ?? 0u64].text is .Some(ht1)
+        && geom.approx_eq(ht1.measured_h, exp_h_120, 0.02)
+        && geom.approx_eq(ht1.measured_for_w, -1.0, 1.0e-6)
+
+    // (b) .WidthAndHeight multi-paragraph and empty string with real measured_for_w = 0.0 are preserved.
+    let mp = mk_text(mut d, page, "First line\nSecond line", 16.0, .WidthAndHeight)
+    if d.idx_of(mp) is .Some(i) {
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone()
+            t.measured_w = 111.5
+            t.measured_h = 63.75
+            t.baseline = 13.25
+            t.measured_for_w = 0.0
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    let emp = mk_text(mut d, page, "", 16.0, .WidthAndHeight)
+    if d.idx_of(emp) is .Some(i) {
+        d.nodes[i].w = 40.0; d.nodes[i].h = 10.0
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone()
+            t.measured_w = 0.0
+            t.measured_h = 20.0
+            t.baseline = 15.0
+            t.measured_for_w = 0.0
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    let emp_min = mk_text(mut d, page, "", 16.0, .WidthAndHeight)
+    if d.idx_of(emp_min) is .Some(i) {
+        d.nodes[i].layout.has_min_w = true
+        d.nodes[i].layout.min_w = 12.0
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone()
+            t.measured_w = 0.0
+            t.measured_h = 20.0
+            t.baseline = 15.0
+            t.measured_for_w = 0.0
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    layout_page(mut d, page)
+    assert_box(d, mp, 0.0, 0.0, 111.5, 63.75)
+    assert d.nodes[d.idx_of(mp) ?? 0u64].text is .Some(mp0)
+        && geom.approx_eq(mp0.measured_w, 111.5, 1.0e-6)
+        && geom.approx_eq(mp0.measured_h, 63.75, 1.0e-6)
+        && geom.approx_eq(mp0.baseline, 13.25, 1.0e-6)
+        && geom.approx_eq(mp0.measured_for_w, 0.0, 1.0e-6)
+    assert_box(d, emp, 0.0, 0.0, 0.0, 20.0)
+    assert_box(d, emp_min, 0.0, 0.0, 12.0, 20.0)
+
+    // (c) td.invalidate_metrics() causes recomputation via estimate_text_size.
+    let exp_mp_w = 0.0f64
+    let exp_mp_h = 0.0f64
+    if d.idx_of(mp) is .Some(i) {
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone()
+            t.invalidate_metrics()
+            let (ew, eh, _) = estimate_text_size(t, 0.0)
+            exp_mp_w = ew; exp_mp_h = eh
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    layout_page(mut d, page)
+    let (_, _, mpw, mph) = node_box(d, mp)
+    assert geom.approx_eq(mpw, exp_mp_w, 0.02)
+    assert geom.approx_eq(mph, exp_mp_h, 0.02)
+    assert !geom.approx_eq(mph, 63.75, 0.5)
+    assert d.nodes[d.idx_of(mp) ?? 0u64].text is .Some(mp1)
+        && geom.approx_eq(mp1.measured_for_w, -1.0, 1.0e-6)
+
+    // (d) forced_w Fill child preserves real measured_for_w == cur_w, and resets when parent narrows.
+    let col = mk_frame(mut d, page, "Col", 220.0, 10.0, .Vertical)
+    if d.idx_of(col) is .Some(i) {
+        d.nodes[i].layout.sizing_h = .Hug
+        d.nodes[i].layout.pad = geom.Insets.all(10.0)
+    }
+    let fc = mk_text(mut d, col, "The quick brown fox jumps over the lazy dog", 16.0, .WidthAndHeight)
+    if d.idx_of(fc) is .Some(i) {
+        d.nodes[i].layout.sizing_w = .Fill
+        if d.nodes[i].text is .Some(t0) {
+            let t = t0.clone()
+            t.measured_w = 192.0
+            t.measured_h = 81.5
+            t.baseline = 14.0
+            t.measured_for_w = 200.0
+            d.nodes[i].text = .Some(move t)
+        }
+    }
+    layout_subtree(mut d, col)
+    assert_box(d, fc, 10.0, 10.0, 200.0, 81.5)
+    assert_box(d, col, 0.0, 0.0, 220.0, 101.5)
+    assert d.nodes[d.idx_of(fc) ?? 0u64].text is .Some(fc0)
+        && geom.approx_eq(fc0.measured_h, 81.5, 1.0e-6)
+        && geom.approx_eq(fc0.measured_for_w, 200.0, 1.0e-6)
+
+    if d.idx_of(col) is .Some(i) { d.nodes[i].w = 140.0 }
+    layout_subtree(mut d, col)
+    let (_, _, fcw, fch) = node_box(d, fc)
+    assert geom.approx_eq(fcw, 120.0, 1.0e-6)
+    assert geom.approx_eq(fch, exp_h_120, 0.02)
+    assert d.nodes[d.idx_of(fc) ?? 0u64].text is .Some(fc1)
+        && geom.approx_eq(fc1.measured_for_w, -1.0, 1.0e-6)
+
+    // (e) Switching the parent frame from narrow Fixed to Hug expands the Fill .WidthAndHeight
+    //     text back to its full unconstrained single-line width instead of keeping the wrapped width.
+    if d.idx_of(col) is .Some(i) { d.nodes[i].layout.sizing_w = .Hug }
+    layout_subtree(mut d, col)
+    let (_, _, hug_w, _) = node_box(d, fc)
+    assert hug_w > 220.0
+}
+
+test "lazy instances keep hug dimensions including a missing master-sized axis" {
+    let d = doc.Doc.new("lazy", "Layout", 1u64)
+    let none = geom.NodeId.none()
+    let m = doc.Node.new(none, .Component, "Master")
+    m.h = 37.0
+    let cid = d.add_node(none, move m)
+    let _ = d.add_node(cid, doc.Node.new(none, .Rect, "Box"))
+    let n = doc.Node.new(none, .Instance, "Hug")
+    n.component_id = cid
+    n.lazy_children = true
+    n.layout.mode = .Horizontal
+    n.layout.sizing_w = .Hug
+    n.layout.sizing_h = .Hug
+    n.w = 123.0
+    n.h = 0.0
+    let pg = d.pages[0u64]
+    let id = d.add_node(pg, move n)
+    layout_page(mut d, pg)
+    let .Some(copy) = d.get_cloned(id) else { assert false; return }
+    assert copy.w == 123.0 && copy.h == 37.0 && copy.children.is_empty()
+}
+
+test "constraints: resizing parent frame with Scale constraint scales child Vector and Boolean path points" {
+    let d = doc.Doc.new("vscale", "VecScale", 1u64)
+    let pg = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let fr = doc.Node.new(none, .Frame, "Box")
+    fr.w = 200.0; fr.h = 100.0
+    let fid = d.add_node(pg, move fr)
+
+    let vn = doc.Node.new(none, .Vector, "Tri")
+    vn.x = 20.0; vn.y = 10.0; vn.w = 100.0; vn.h = 50.0
+    vn.layout.constraint_h = .Scale
+    vn.layout.constraint_v = .Scale
+    vn.vector = .Some(doc.VectorData {
+        verbs: [doc.VERB_MOVE, doc.VERB_LINE, doc.VERB_LINE, doc.VERB_CLOSE],
+        pts: [geom.Pt.new(0.0, 0.0), geom.Pt.new(100.0, 0.0), geom.Pt.new(50.0, 50.0)],
+        closed: true,
+    })
+    let vid = d.add_node(fid, move vn)
+
+    let bn = doc.Node.new(none, .Boolean, "Bool")
+    bn.x = 0.0; bn.y = 0.0; bn.w = 100.0; bn.h = 100.0
+    bn.layout.constraint_h = .Scale
+    bn.layout.constraint_v = .Scale
+    bn.vector = .Some(doc.VectorData {
+        verbs: [doc.VERB_MOVE, doc.VERB_LINE, doc.VERB_CLOSE],
+        pts: [geom.Pt.new(0.0, 0.0), geom.Pt.new(100.0, 100.0)],
+        closed: true,
+    })
+    let bid = d.add_node(fid, move bn)
+    let op = doc.Node.new(none, .Rect, "Op")
+    op.x = 10.0; op.y = 20.0; op.w = 40.0; op.h = 60.0
+    op.layout.constraint_h = .Scale // must NOT be double-scaled by constrain_children_rec
+    op.layout.constraint_v = .Scale
+    let oid = d.add_node(bid, move op)
+
+    apply_constraints_on_resize(mut d, fid, 200.0, 100.0, 400.0, 300.0)
+
+    let .Some(vc) = d.get_cloned(vid) else { assert false; return }
+    assert geom.approx_eq(vc.x, 40.0, 1.0e-6) && geom.approx_eq(vc.y, 30.0, 1.0e-6)
+    assert geom.approx_eq(vc.w, 200.0, 1.0e-6) && geom.approx_eq(vc.h, 150.0, 1.0e-6)
+    let .Some(vvd) = vc.vector else { assert false; return }
+    assert geom.approx_eq(vvd.pts[1u64].x, 200.0, 1.0e-6) && geom.approx_eq(vvd.pts[1u64].y, 0.0, 1.0e-6)
+    assert geom.approx_eq(vvd.pts[2u64].x, 100.0, 1.0e-6) && geom.approx_eq(vvd.pts[2u64].y, 150.0, 1.0e-6)
+
+    let .Some(bc) = d.get_cloned(bid) else { assert false; return }
+    assert geom.approx_eq(bc.w, 200.0, 1.0e-6) && geom.approx_eq(bc.h, 300.0, 1.0e-6)
+    let .Some(bvd) = bc.vector else { assert false; return }
+    assert geom.approx_eq(bvd.pts[1u64].x, 200.0, 1.0e-6) && geom.approx_eq(bvd.pts[1u64].y, 300.0, 1.0e-6)
+
+    let .Some(oc) = d.get_cloned(oid) else { assert false; return }
+    assert geom.approx_eq(oc.x, 20.0, 1.0e-6) && geom.approx_eq(oc.y, 60.0, 1.0e-6)
+    assert geom.approx_eq(oc.w, 80.0, 1.0e-6) && geom.approx_eq(oc.h, 180.0, 1.0e-6)
+}

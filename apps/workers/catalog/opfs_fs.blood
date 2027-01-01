@@ -1,0 +1,1493 @@
+/// Virtual `std.sys.Fs` layer (`OpfsFs`) backed by the 11-symbol `cat_fs_*`
+/// OPFS `FileSystemSyncAccessHandle` (SAH) pool ABI in `bd-catalog-worker.js`.
+///
+/// Implements the 18 active `std.sys.Fs` operations required by `bsqlite`
+/// (`open`, `open_mode_os`, `close`, `stat`, `stat_fd`, `stat_follow_os`,
+/// `make_dir_all`, `remove`, `read_at`, `write_at`, `write_all`, `truncate`,
+/// `sync`, `sync_dir_os`, `lock`, `temp_seed`, `native_fd`, `mmap_shm_ro_fd`)
+/// plus trivial path/descriptor helpers (`exists`, `exists_os`, `size`,
+/// `stat_os`, `remove_os`, `read_some`, `read`, `read_into`, `read_into_os`,
+/// `read_text`, `create_dir_mode`, `create_dir_mode_os`). All remaining
+/// unsupported operations fail explicitly with `ENOSYS`.
+///
+/// `OpfsFs` tracks per-descriptor access mode, sequential cursor, and an
+/// advisory per-inode/per-fd whole-file and byte-range lock table, and routes
+/// every host call through `CatFsBackend` so inline tests can run against a
+/// deterministic pure-Blood mock SAH pool with zero OS or JS dependency.
+namespace worker_catalog
+
+// ---------------------------------------------------------------------------
+// Wire constants shared with `web/host/bd-catalog-worker.js`
+// ---------------------------------------------------------------------------
+
+/// First valid virtual file descriptor returned by `cat_fs_open`.
+pub const CAT_FD_BASE: i32 = 100i32
+/// Sentinel `fd` passed to `cat_fs_sync` to flush directory / pool metadata.
+pub const CAT_FD_DIR_SYNC: i32 = -1i32
+/// Exact byte length of the little-endian `cat_fs_stat` / `cat_fs_stat_fd` record.
+pub const CAT_STAT_BYTES: u64 = 32u64
+/// Maximum single `cat_fs_read_at` / `cat_fs_write_at` transfer (bytes).
+pub const CAT_IO_CHUNK_BYTES: u64 = 262_144u64
+/// Maximum encoded UTF-8 path length accepted by the SAH pool (bytes).
+pub const CAT_MAX_PATH_BYTES: u64 = 512u64
+/// Dedicated scratch directory passed to `bsqlite.Database.open_writer_with_key`.
+pub const CAT_TMP_DIR: str = "/cat/tmp"
+/// Default catalog root directory inside the SAH pool.
+pub const CAT_ROOT_DIR: str = "/cat"
+/// Default catalog database path inside the SAH pool.
+pub const CAT_DEFAULT_DB_PATH: str = "/cat/catalog.db"
+
+/// Portable `cat_fs_open` `how` codes (independent of host `O_*` bitmasks).
+pub const CAT_OPEN_READ: u32 = 0u32
+pub const CAT_OPEN_WRITE_ONLY: u32 = 1u32
+pub const CAT_OPEN_READ_WRITE: u32 = 2u32
+pub const CAT_OPEN_RW_CREATE: u32 = 3u32
+pub const CAT_OPEN_READ_CREATE: u32 = 4u32
+pub const CAT_OPEN_TRUNCATE: u32 = 5u32
+pub const CAT_OPEN_APPEND: u32 = 6u32
+pub const CAT_OPEN_CREATE_NEW: u32 = 7u32
+pub const CAT_OPEN_RW_CREATE_NEW: u32 = 8u32
+pub const CAT_OPEN_RW_CREATE_TRUNC: u32 = 9u32
+
+/// `cat_fs_stat` `kind` field (u32 LE at offset 0).
+pub const CAT_KIND_FILE: u32 = 1u32
+pub const CAT_KIND_DIR: u32 = 2u32
+pub const CAT_KIND_SYMLINK: u32 = 3u32
+pub const CAT_KIND_OTHER: u32 = 4u32
+
+/// `cat_fs_lock` `kind` codes (all non-blocking in a single-threaded worker).
+pub const CAT_LOCK_SHARED: u32 = 0u32
+pub const CAT_LOCK_EXCLUSIVE: u32 = 1u32
+pub const CAT_LOCK_UNLOCK: u32 = 2u32
+pub const CAT_LOCK_RANGE_SHARED: u32 = 3u32
+pub const CAT_LOCK_RANGE_EXCLUSIVE: u32 = 4u32
+pub const CAT_LOCK_RANGE_TEST_EXCL: u32 = 5u32
+pub const CAT_LOCK_RANGE_UNLOCK: u32 = 6u32
+
+/// `cat_fs_sync` `full` flag values.
+pub const CAT_SYNC_ORDERED: u32 = 0u32
+pub const CAT_SYNC_STABLE: u32 = 1u32
+
+/// Canonical `cat_fs_*` wire errno values (matching Blood's `.Wasm` / Darwin table).
+pub const CAT_EPERM: i32 = 1i32
+pub const CAT_ENOENT: i32 = 2i32
+pub const CAT_EIO: i32 = 5i32
+pub const CAT_EBADF: i32 = 9i32
+pub const CAT_ENOMEM: i32 = 12i32
+pub const CAT_EACCES: i32 = 13i32
+pub const CAT_EBUSY: i32 = 16i32
+pub const CAT_EEXIST: i32 = 17i32
+pub const CAT_ENOTDIR: i32 = 20i32
+pub const CAT_EISDIR: i32 = 21i32
+pub const CAT_EINVAL: i32 = 22i32
+pub const CAT_EMFILE: i32 = 24i32
+pub const CAT_EFBIG: i32 = 27i32
+pub const CAT_ENOSPC: i32 = 28i32
+pub const CAT_EROFS: i32 = 30i32
+pub const CAT_EAGAIN: i32 = 35i32
+pub const CAT_ENOTSUP: i32 = 45i32
+pub const CAT_ENAMETOOLONG: i32 = 63i32
+pub const CAT_ENOTEMPTY: i32 = 66i32
+/// Disk quota exceeded (`posix_edquot()` in `bsqlite` is `69` on `.Wasm` and `.MacOs`).
+pub const CAT_EDQUOT: i32 = 69i32
+pub const CAT_ENOSYS: i32 = 78i32
+
+// ---------------------------------------------------------------------------
+// Host import surface (exact 11 `cat_fs_*` symbols)
+// ---------------------------------------------------------------------------
+
+/// Exact 11-symbol `env.cat_fs_*` import surface verified by
+/// `site_build --check-wasm --profile catalog`.
+shareable extern service CatHost {
+    fn fs_open(path: [u8], how: u32, mode: u32) -> i32 = "cat_fs_open"
+    fn fs_close(fd: i32) -> i32 = "cat_fs_close"
+    fn fs_stat(path: [u8], mut out: [u8]) -> i32 = "cat_fs_stat"
+    fn fs_stat_fd(fd: i32, mut out: [u8]) -> i32 = "cat_fs_stat_fd"
+    fn fs_remove(path: [u8]) -> i32 = "cat_fs_remove"
+    fn fs_mkdir_all(path: [u8]) -> i32 = "cat_fs_mkdir_all"
+    fn fs_read_at(fd: i32, at: u64, mut dst: [u8]) -> i64 = "cat_fs_read_at"
+    fn fs_write_at(fd: i32, at: u64, src: [u8]) -> i64 = "cat_fs_write_at"
+    fn fs_truncate(fd: i32, len: u64) -> i32 = "cat_fs_truncate"
+    fn fs_sync(fd: i32, full: u32) -> i32 = "cat_fs_sync"
+    fn fs_lock(fd: i32, kind: u32, start: u64, len: u64) -> i32 = "cat_fs_lock"
+}
+
+/// Internal seam mirroring `CatHost` so `OpfsFs` can be tested natively with
+/// an in-memory SAH-pool double while production WASM binds `WasmCatFsBackend`.
+pub shareable service CatFsBackend {
+    fn fs_open(path: [u8], how: u32, mode: u32) -> i32
+    fn fs_close(fd: i32) -> i32
+    fn fs_stat(path: [u8], mut out: [u8]) -> i32
+    fn fs_stat_fd(fd: i32, mut out: [u8]) -> i32
+    fn fs_remove(path: [u8]) -> i32
+    fn fs_mkdir_all(path: [u8]) -> i32
+    fn fs_read_at(fd: i32, at: u64, mut dst: [u8]) -> i64
+    fn fs_write_at(fd: i32, at: u64, src: [u8]) -> i64
+    fn fs_truncate(fd: i32, len: u64) -> i32
+    fn fs_sync(fd: i32, full: u32) -> i32
+    fn fs_lock(fd: i32, kind: u32, start: u64, len: u64) -> i32
+}
+
+/// Production `CatFsBackend` forwarding 1:1 to `env.cat_fs_*`.
+pub layer WasmCatFsBackend: CatFsBackend needs { CatHost } {
+    fn fs_open(path: [u8], how: u32, mode: u32) -> i32 { CatHost.fs_open(path, how, mode) }
+    fn fs_close(fd: i32) -> i32 { CatHost.fs_close(fd) }
+    fn fs_stat(path: [u8], mut out: [u8]) -> i32 { CatHost.fs_stat(path, mut out) }
+    fn fs_stat_fd(fd: i32, mut out: [u8]) -> i32 { CatHost.fs_stat_fd(fd, mut out) }
+    fn fs_remove(path: [u8]) -> i32 { CatHost.fs_remove(path) }
+    fn fs_mkdir_all(path: [u8]) -> i32 { CatHost.fs_mkdir_all(path) }
+    fn fs_read_at(fd: i32, at: u64, mut dst: [u8]) -> i64 { CatHost.fs_read_at(fd, at, mut dst) }
+    fn fs_write_at(fd: i32, at: u64, src: [u8]) -> i64 { CatHost.fs_write_at(fd, at, src) }
+    fn fs_truncate(fd: i32, len: u64) -> i32 { CatHost.fs_truncate(fd, len) }
+    fn fs_sync(fd: i32, full: u32) -> i32 { CatHost.fs_sync(fd, full) }
+    fn fs_lock(fd: i32, kind: u32, start: u64, len: u64) -> i32 { CatHost.fs_lock(fd, kind, start, len) }
+}
+
+// ---------------------------------------------------------------------------
+// Wire encoding / decoding helpers
+// ---------------------------------------------------------------------------
+
+/// Maps `std.sys.OpenHow` to its portable `CAT_OPEN_*` wire code.
+pub fn encode_open_how(how: std.sys.OpenHow) -> u32 {
+    match how {
+        .Read | .ReadNonBlock | .ReadNonBlockNoFollow => CAT_OPEN_READ,
+        .WriteOnly | .WriteOnlyNoFollow => CAT_OPEN_WRITE_ONLY,
+        .ReadWrite | .ReadWriteNoFollow => CAT_OPEN_READ_WRITE,
+        .ReadWriteCreate | .ReadWriteCreateNoFollow => CAT_OPEN_RW_CREATE,
+        .ReadCreate => CAT_OPEN_READ_CREATE,
+        .Truncate => CAT_OPEN_TRUNCATE,
+        .Append => CAT_OPEN_APPEND,
+        .CreateNew => CAT_OPEN_CREATE_NEW,
+        .ReadWriteCreateNew => CAT_OPEN_RW_CREATE_NEW,
+        .ReadWriteCreateTrunc => CAT_OPEN_RW_CREATE_TRUNC,
+    }
+}
+
+/// Returns `true` when `how` permits reads on the opened descriptor.
+pub fn open_how_readable(how: u32) -> bool {
+    how == CAT_OPEN_READ
+        || how == CAT_OPEN_READ_WRITE
+        || how == CAT_OPEN_RW_CREATE
+        || how == CAT_OPEN_READ_CREATE
+        || how == CAT_OPEN_RW_CREATE_NEW
+        || how == CAT_OPEN_RW_CREATE_TRUNC
+}
+
+/// Returns `true` when `how` permits writes on the opened descriptor.
+pub fn open_how_writable(how: u32) -> bool {
+    how == CAT_OPEN_WRITE_ONLY
+        || how == CAT_OPEN_READ_WRITE
+        || how == CAT_OPEN_RW_CREATE
+        || how == CAT_OPEN_TRUNCATE
+        || how == CAT_OPEN_APPEND
+        || how == CAT_OPEN_CREATE_NEW
+        || how == CAT_OPEN_RW_CREATE_NEW
+        || how == CAT_OPEN_RW_CREATE_TRUNC
+}
+
+/// Target `EDQUOT` errno expected by `bsqlite`'s `posix_edquot()` (`69` on `.Wasm`/`.MacOs`).
+pub fn target_edquot_errno() -> i32 {
+    match std.os.target() {
+        .Linux => 122i32,
+        .MacOs | .Wasm => CAT_EDQUOT,
+        .Windows => std.os.ENOSPC,
+    }
+}
+
+/// Maps a positive `cat_fs_*` wire errno into a `std.sys.IoError` for the current target.
+pub fn cat_errno_to_io(wire_errno: i32, path: str) -> std.sys.IoError {
+    let code = if wire_errno <= 0i32 { CAT_EIO } else { wire_errno }
+    if code == CAT_ENOENT { return std.sys.io(.NotFound, path) }
+    if code == CAT_EACCES { return std.sys.io(.Denied, path) }
+    if code == CAT_EPERM { return std.sys.io(.NotPermitted, path) }
+    if code == CAT_EEXIST { return std.sys.io(.Exists, path) }
+    if code == CAT_ENOTDIR { return std.sys.io(.NotDir, path) }
+    if code == CAT_EISDIR { return std.sys.io(.IsDir, path) }
+    if code == CAT_ENOTEMPTY { return std.sys.io(.NotEmpty, path) }
+    if code == CAT_EINVAL { return std.sys.io(.Invalid, path) }
+    if code == CAT_EAGAIN { return std.sys.io(.WouldBlock, path) }
+    if code == CAT_EDQUOT { return std.sys.io(.Other { code: target_edquot_errno() }, path) }
+    if code == CAT_ENOSPC { return std.sys.io(.Other { code: std.os.ENOSPC }, path) }
+    if code == CAT_EBADF { return std.sys.io(.Other { code: std.os.EBADF }, path) }
+    if code == CAT_EBUSY { return std.sys.io(.Other { code: std.os.EBUSY }, path) }
+    if code == CAT_EROFS { return std.sys.io(.Other { code: std.os.EROFS }, path) }
+    if code == CAT_ENOSYS { return std.sys.io(.Other { code: std.os.ENOSYS }, path) }
+    if code == CAT_ENOTSUP { return std.sys.io(.Other { code: std.os.ENOTSUP }, path) }
+    if code == CAT_ENAMETOOLONG { return std.sys.io(.Other { code: std.os.ENAMETOOLONG }, path) }
+    if code == CAT_EMFILE { return std.sys.io(.Other { code: std.os.EMFILE }, path) }
+    if code == CAT_EFBIG { return std.sys.io(.Other { code: std.os.EFBIG }, path) }
+    if code == CAT_ENOMEM { return std.sys.io(.Other { code: std.os.ENOMEM }, path) }
+    std.sys.io(.Other { code: std.os.EIO }, path)
+}
+
+/// Converts a negative `cat_fs_*` return value (`i32`) into a `std.sys.IoError`.
+priv fn cat_rc_err(rc: i32, path: str) -> std.sys.IoError {
+    let pos = if rc == -2147483648i32 { CAT_EIO } else { 0i32 - rc }
+    cat_errno_to_io(pos, path)
+}
+
+/// Converts a negative `cat_fs_*` return value (`i64`) into a `std.sys.IoError`.
+priv fn cat_rc64_err(rc: i64, path: str) -> std.sys.IoError {
+    if rc < -10000i64 || rc >= 0i64 { return cat_errno_to_io(CAT_EIO, path) }
+    cat_errno_to_io((0i64 - rc).to_i32(), path)
+}
+
+/// Decodes a 32-byte little-endian `cat_fs_stat` buffer into `std.sys.Stat`.
+/// Sets `mode = 0u16` and `dev = 0u64` (virtual single-volume contract).
+pub fn decode_cat_stat(buf: [u8], path: str) -> std.sys.Stat fails { std.sys.IoError } {
+    if buf.len() < CAT_STAT_BYTES {
+        fail cat_errno_to_io(CAT_EIO, path)
+    }
+    let raw_kind = std.bytes.load_u32_le(buf, 0u64)
+    let kind: std.sys.FileKind = match raw_kind {
+        CAT_KIND_FILE => .File,
+        CAT_KIND_DIR => .Dir,
+        CAT_KIND_SYMLINK => .Symlink,
+        CAT_KIND_OTHER => .Other,
+        _ => fail cat_errno_to_io(CAT_EIO, path),
+    }
+    let nlink = std.bytes.load_u32_le(buf, 4u64).to_u64()
+    let len = std.bytes.load_u64_le(buf, 8u64)
+    let inode = std.bytes.load_u64_le(buf, 16u64)
+    let mtime_ns = std.bytes.load_i64_le(buf, 24u64)
+    std.sys.Stat {
+        kind,
+        len,
+        modified: std.time.Timestamp { ns: mtime_ns },
+        inode,
+        inode_hi: 0u64,
+        mode: 0u16,
+        dev: 0u64,
+        changed: std.time.Timestamp { ns: 0i64 },
+        nlink,
+    }
+}
+
+/// Encodes a 32-byte little-endian `cat_fs_stat` buffer (used by the inline mock backend).
+pub fn encode_cat_stat(mut out: [u8], kind: u32, nlink: u32, len: u64, inode: u64, mtime_ns: i64) -> bool {
+    if out.len() < CAT_STAT_BYTES { return false }
+    let b = std.bytes.Bytes.with_capacity(CAT_STAT_BYTES)
+    b.push_u32_le(kind)
+    b.push_u32_le(nlink)
+    b.push_u64_le(len)
+    b.push_u64_le(inode)
+    b.push_u64_le(mtime_ns.to_u64())
+    let v = b.view_of()
+    for i in 0u64..CAT_STAT_BYTES { out[i] = v[i] }
+    true
+}
+
+/// Encodes `std.os.FlockMode` as `(kind, start, len)` for `cat_fs_lock`.
+pub fn encode_lock_mode(how: std.os.FlockMode) -> (u32, u64, u64) {
+    match how {
+        .Shared | .SharedNonBlocking => (CAT_LOCK_SHARED, 0u64, 0u64),
+        .Exclusive | .ExclusiveNonBlocking => (CAT_LOCK_EXCLUSIVE, 0u64, 0u64),
+        .Unlock => (CAT_LOCK_UNLOCK, 0u64, 0u64),
+        .RangeShared { start, len } => (CAT_LOCK_RANGE_SHARED, start, len),
+        .RangeExclusive { start, len } => (CAT_LOCK_RANGE_EXCLUSIVE, start, len),
+        .RangeTestExclusive { start, len } => (CAT_LOCK_RANGE_TEST_EXCL, start, len),
+        .RangeUnlock { start, len } => (CAT_LOCK_RANGE_UNLOCK, start, len),
+    }
+}
+
+priv fn validate_path_bytes(path: [u8], label: str) fails { std.sys.IoError } {
+    if path.len() == 0u64 {
+        fail std.sys.io(.NotFound, label)
+    }
+    if path.len() > CAT_MAX_PATH_BYTES {
+        fail cat_errno_to_io(CAT_ENAMETOOLONG, label)
+    }
+    for i in 0u64..path.len() {
+        if path[i] == 0u8 {
+            fail std.sys.io(.Invalid, label)
+        }
+    }
+}
+
+priv fn os_path_to_str(path: std.path.OsPath) -> str fails { std.sys.IoError } {
+    let raw = path.view_of()
+    if raw.len() == 0u64 { return "" }
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            fail std.sys.io(.Invalid, path.display_safe())
+        }
+    }
+    try { std.text.from_utf8_slice(raw)?.clone() } catch {
+        _ => fail std.sys.io(.Invalid, path.display_safe()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-inode, per-fd advisory whole-file + byte-range lock table
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum WholeLock {
+    Free
+    Shared
+    Exclusive
+}
+
+@derive(Copy, Eq, Show)
+pub struct RangeLock {
+    pub fd: i32
+    pub inode: u64
+    pub start: u64
+    pub len: u64
+    pub exclusive: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct WholeLockEntry {
+    pub fd: i32
+    pub inode: u64
+    pub mode: WholeLock
+}
+
+/// Non-blocking per-inode, per-fd advisory lock table matching `std.sim.mem_tree_lock`:
+/// - Whole-file locks (`flock`) and OFD byte-range locks live in independent tables
+///   (so `bsqlite`'s non-macOS `RangeExclusive` + `ExclusiveNonBlocking` on the same
+///   fd never self-conflicts, while two distinct fds on the same inode conflict with
+///   `CAT_EAGAIN`).
+/// - Same-fd upgrades, downgrades, and partial unlocks split/replace cleanly without
+///   self-conflict.
+/// - `RangeTestExclusive` probes without mutating state.
+pub struct LockTable {
+    priv whole: Vec<WholeLockEntry> = []
+    priv ranges: Vec<RangeLock> = []
+}
+
+@inline
+priv fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    a_start < b_start + b_len && b_start < a_start + a_len
+}
+
+priv fn subtract_range(ranges: Vec<RangeLock>, fd: i32, inode: u64, start: u64, len: u64) -> Vec<RangeLock> {
+    let end = start + len
+    let kept: Vec<RangeLock> = Vec.with_capacity(ranges.len())
+    for i in 0u64..ranges.len() {
+        let r = ranges[i]
+        if r.fd != fd || r.inode != inode || !ranges_overlap(r.start, r.len, start, len) {
+            kept.push(r)
+        } else {
+            let r_end = r.start + r.len
+            if r.start < start {
+                kept.push(RangeLock { fd, inode, start: r.start, len: start - r.start, exclusive: r.exclusive })
+            }
+            if r_end > end {
+                kept.push(RangeLock { fd, inode, start: end, len: r_end - end, exclusive: r.exclusive })
+            }
+        }
+    }
+    kept
+}
+
+/// Checks and applies a `CAT_LOCK_*` operation for `fd` on `inode`.
+/// Returns `0` on success or a positive `CAT_E*` errno on failure without mutating state.
+pub fn LockTable.apply(
+    mut lt: LockTable,
+    fd: i32,
+    inode: u64,
+    how: u32,
+    is_dir: bool,
+    kind: u32,
+    start: u64,
+    len: u64,
+) -> i32 {
+    if kind == CAT_LOCK_RANGE_SHARED
+        || kind == CAT_LOCK_RANGE_EXCLUSIVE
+        || kind == CAT_LOCK_RANGE_TEST_EXCL
+        || kind == CAT_LOCK_RANGE_UNLOCK
+    {
+        if is_dir { return CAT_EISDIR }
+        if start > std.sys.MAX_FILE_LEN || len == 0u64 || len > std.sys.MAX_FILE_LEN - start {
+            return CAT_EINVAL
+        }
+        if kind == CAT_LOCK_RANGE_SHARED && !open_how_readable(how) {
+            return CAT_EBADF
+        }
+        if kind == CAT_LOCK_RANGE_EXCLUSIVE && !open_how_writable(how) {
+            return CAT_EBADF
+        }
+        if kind == CAT_LOCK_RANGE_UNLOCK {
+            lt.ranges = subtract_range(lt.ranges, fd, inode, start, len)
+            return 0i32
+        }
+        let need_excl = kind == CAT_LOCK_RANGE_EXCLUSIVE || kind == CAT_LOCK_RANGE_TEST_EXCL
+        for i in 0u64..lt.ranges.len() {
+            let r = lt.ranges[i]
+            if r.fd != fd && r.inode == inode && ranges_overlap(r.start, r.len, start, len) {
+                if r.exclusive || need_excl {
+                    return CAT_EAGAIN
+                }
+            }
+        }
+        if kind == CAT_LOCK_RANGE_TEST_EXCL { return 0i32 }
+        let kept = subtract_range(lt.ranges, fd, inode, start, len)
+        kept.push(RangeLock {
+            fd,
+            inode,
+            start,
+            len,
+            exclusive: kind == CAT_LOCK_RANGE_EXCLUSIVE,
+        })
+        lt.ranges = move kept
+        return 0i32
+    }
+
+    let want: WholeLock = match kind {
+        CAT_LOCK_SHARED => .Shared,
+        CAT_LOCK_EXCLUSIVE => .Exclusive,
+        CAT_LOCK_UNLOCK => .Free,
+        _ => return CAT_EINVAL,
+    }
+    if want != .Free {
+        for i in 0u64..lt.whole.len() {
+            let e = lt.whole[i]
+            if e.fd != fd && e.inode == inode {
+                let clash = e.mode == .Exclusive || (e.mode == .Shared && want == .Exclusive)
+                if clash { return CAT_EAGAIN }
+            }
+        }
+    }
+    let kept: Vec<WholeLockEntry> = Vec.with_capacity(lt.whole.len() + 1u64)
+    for i in 0u64..lt.whole.len() {
+        let e = lt.whole[i]
+        if e.fd != fd { kept.push(e) }
+    }
+    if want != .Free {
+        kept.push(WholeLockEntry { fd, inode, mode: want })
+    }
+    lt.whole = move kept
+    0i32
+}
+
+/// Checks whether a `CAT_LOCK_*` operation would succeed without modifying `lt`.
+pub fn LockTable.check(
+    lt: LockTable,
+    fd: i32,
+    inode: u64,
+    how: u32,
+    is_dir: bool,
+    kind: u32,
+    start: u64,
+    len: u64,
+) -> i32 {
+    if kind == CAT_LOCK_RANGE_SHARED
+        || kind == CAT_LOCK_RANGE_EXCLUSIVE
+        || kind == CAT_LOCK_RANGE_TEST_EXCL
+        || kind == CAT_LOCK_RANGE_UNLOCK
+    {
+        if is_dir { return CAT_EISDIR }
+        if start > std.sys.MAX_FILE_LEN || len == 0u64 || len > std.sys.MAX_FILE_LEN - start {
+            return CAT_EINVAL
+        }
+        if kind == CAT_LOCK_RANGE_SHARED && !open_how_readable(how) { return CAT_EBADF }
+        if kind == CAT_LOCK_RANGE_EXCLUSIVE && !open_how_writable(how) { return CAT_EBADF }
+        if kind == CAT_LOCK_RANGE_UNLOCK { return 0i32 }
+        let need_excl = kind == CAT_LOCK_RANGE_EXCLUSIVE || kind == CAT_LOCK_RANGE_TEST_EXCL
+        for i in 0u64..lt.ranges.len() {
+            let r = lt.ranges[i]
+            if r.fd != fd && r.inode == inode && ranges_overlap(r.start, r.len, start, len) {
+                if r.exclusive || need_excl { return CAT_EAGAIN }
+            }
+        }
+        return 0i32
+    }
+    let want: WholeLock = match kind {
+        CAT_LOCK_SHARED => .Shared,
+        CAT_LOCK_EXCLUSIVE => .Exclusive,
+        CAT_LOCK_UNLOCK => return 0i32,
+        _ => return CAT_EINVAL,
+    }
+    for i in 0u64..lt.whole.len() {
+        let e = lt.whole[i]
+        if e.fd != fd && e.inode == inode {
+            if e.mode == .Exclusive || (e.mode == .Shared && want == .Exclusive) {
+                return CAT_EAGAIN
+            }
+        }
+    }
+    0i32
+}
+
+/// Releases all whole-file and byte-range locks held by `fd`.
+pub fn LockTable.release_fd(mut lt: LockTable, fd: i32) {
+    let kw: Vec<WholeLockEntry> = Vec.with_capacity(lt.whole.len())
+    for i in 0u64..lt.whole.len() {
+        if lt.whole[i].fd != fd { kw.push(lt.whole[i]) }
+    }
+    lt.whole = move kw
+    let kr: Vec<RangeLock> = Vec.with_capacity(lt.ranges.len())
+    for i in 0u64..lt.ranges.len() {
+        if lt.ranges[i].fd != fd { kr.push(lt.ranges[i]) }
+    }
+    lt.ranges = move kr
+}
+
+pub fn LockTable.range_count(lt: LockTable) -> u64 { lt.ranges.len() }
+pub fn LockTable.whole_count(lt: LockTable) -> u64 { lt.whole.len() }
+
+// ---------------------------------------------------------------------------
+// Per-instance `OpfsFs` descriptor cursor, lock-table & temp-seed state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct OpfsFdMeta {
+    fd: i32
+    inode: u64
+    how: u32
+    is_dir: bool
+    cursor: u64
+}
+
+pub struct OpfsState {
+    priv fds: Vec<OpfsFdMeta> = []
+    priv locks: LockTable = LockTable {}
+    priv seed_base: u64 = 1u64
+    priv seed_seq: u64 = 0u64
+    priv last_errno: i32 = 0i32
+}
+
+/// Copyable handle to a `std.hot`-stored `OpfsState` (zero mutex/pthread imports on wasm32).
+@derive(Copy, Eq, Show)
+pub struct OpfsHandle {
+    priv raw: u64
+}
+
+pub fn OpfsHandle.new(seed_base: u64) -> Option<OpfsHandle> {
+    let st = OpfsState { seed_base: if seed_base == 0u64 { 0x9e37_79b9_7f4a_7c15u64 } else { seed_base } }
+    match std.hot.try_box_new<OpfsState>(move st) {
+        .Ok(raw) => .Some(OpfsHandle { raw }),
+        .Err(_) => .None,
+    }
+}
+
+pub fn OpfsHandle.close(h: OpfsHandle) {
+    if h.raw != 0u64 {
+        let _ = std.hot.try_box_drop<OpfsState>(h.raw)
+    }
+}
+
+pub fn OpfsHandle.last_errno(h: OpfsHandle) -> i32 {
+    let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else { return 0i32 }
+    let e = st.last_errno
+    let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+    e
+}
+
+pub fn OpfsHandle.clear_last_errno(h: OpfsHandle) {
+    let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else { return }
+    st.last_errno = 0i32
+    let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+}
+
+pub fn OpfsHandle.open_fd_count(h: OpfsHandle) -> u64 {
+    let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else { return 0u64 }
+    let n = st.fds.len()
+    let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+    n
+}
+
+priv fn opfs_note_errno(h: OpfsHandle, wire_errno: i32) {
+    let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else { return }
+    st.last_errno = wire_errno
+    let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+}
+
+priv fn opfs_fail_rc(h: OpfsHandle, rc: i32, path: str) -> std.sys.IoError {
+    let pos = if rc == -2147483648i32 { CAT_EIO } else { 0i32 - rc }
+    opfs_note_errno(h, pos)
+    cat_rc_err(rc, path)
+}
+
+priv fn opfs_fail_rc64(h: OpfsHandle, rc: i64, path: str) -> std.sys.IoError {
+    let pos = if rc < -10000i64 || rc >= 0i64 { CAT_EIO } else { (0i64 - rc).to_i32() }
+    opfs_note_errno(h, pos)
+    cat_rc64_err(rc, path)
+}
+
+priv fn opfs_register_fd(h: OpfsHandle, fd: i32, inode: u64, how: u32, is_dir: bool) {
+    let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else { return }
+    for i in 0u64..st.fds.len() {
+        if st.fds[i].fd == fd {
+            st.fds[i] = OpfsFdMeta { fd, inode, how, is_dir, cursor: 0u64 }
+            let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+            return
+        }
+    }
+    st.fds.push(OpfsFdMeta { fd, inode, how, is_dir, cursor: 0u64 })
+    let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+}
+
+priv fn opfs_lookup_fd(h: OpfsHandle, fd: i32) -> Option<OpfsFdMeta> {
+    let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else { return .None }
+    let found: Option<OpfsFdMeta> = .None
+    for i in 0u64..st.fds.len() {
+        if st.fds[i].fd == fd {
+            found = .Some(st.fds[i])
+            break
+        }
+    }
+    let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+    found
+}
+
+priv fn opfs_set_cursor(h: OpfsHandle, fd: i32, cursor: u64) {
+    let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else { return }
+    for i in 0u64..st.fds.len() {
+        if st.fds[i].fd == fd {
+            st.fds[i].cursor = cursor
+            break
+        }
+    }
+    let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+}
+
+priv fn opfs_forget_fd(h: OpfsHandle, fd: i32) {
+    let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else { return }
+    st.locks.release_fd(fd)
+    let kept: Vec<OpfsFdMeta> = Vec.with_capacity(st.fds.len())
+    for i in 0u64..st.fds.len() {
+        if st.fds[i].fd != fd { kept.push(st.fds[i]) }
+    }
+    st.fds = move kept
+    let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+}
+
+priv fn opfs_next_temp_seed(h: OpfsHandle) -> (i32, u64) {
+    let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else { return (1i32, 1u64) }
+    st.seed_seq = st.seed_seq.wrapping_add(1u64)
+    // SplitMix64 step so consecutive temp names and WAL salts are well-dispersed and unique.
+    let z = st.seed_base.wrapping_add(st.seed_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15u64))
+    let z1 = (z ^ (z >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    let out = z2 ^ (z2 >> 31u64)
+    let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+    (1i32, out)
+}
+
+// ---------------------------------------------------------------------------
+// Core `OpfsFs` operations
+// ---------------------------------------------------------------------------
+
+priv fn opfs_stat_path(h: OpfsHandle, path: str) -> std.sys.Stat needs { CatFsBackend } fails { std.sys.IoError } {
+    validate_path_bytes(path, path)?
+    let buf: [u8; 32] = [0u8; 32]
+    let rc = CatFsBackend.fs_stat(path, mut buf)
+    if rc < 0i32 { fail opfs_fail_rc(h, rc, path) }
+    decode_cat_stat(buf, path)?
+}
+
+priv fn opfs_stat_raw_fd(h: OpfsHandle, raw: i32) -> std.sys.Stat needs { CatFsBackend } fails { std.sys.IoError } {
+    if raw < CAT_FD_BASE { fail cat_errno_to_io(CAT_EBADF, "") }
+    let buf: [u8; 32] = [0u8; 32]
+    let rc = CatFsBackend.fs_stat_fd(raw, mut buf)
+    if rc < 0i32 { fail opfs_fail_rc(h, rc, "") }
+    decode_cat_stat(buf, "")?
+}
+
+priv fn opfs_open_path(h: OpfsHandle, path: str, how: std.sys.OpenHow, mode: u32) -> std.os.Fd needs { CatFsBackend } fails { std.sys.IoError } {
+    validate_path_bytes(path, path)?
+    let wire_how = encode_open_how(how)
+    let rc = CatFsBackend.fs_open(path, wire_how, mode)
+    if rc < 0i32 { fail opfs_fail_rc(h, rc, path) }
+    if rc < CAT_FD_BASE {
+        let _ = CatFsBackend.fs_close(rc)
+        fail cat_errno_to_io(CAT_EIO, path)
+    }
+    let st = try { opfs_stat_raw_fd(h, rc)? } catch {
+        e => {
+            let _ = CatFsBackend.fs_close(rc)
+            fail e
+        }
+    }
+    opfs_register_fd(h, rc, st.inode, wire_how, st.kind is .Dir)
+    std.os.from_raw(rc)
+}
+
+priv fn opfs_close_fd(h: OpfsHandle, move fd: std.os.Fd) needs { CatFsBackend } fails { std.sys.IoError } {
+    let raw = std.os.into_raw(move fd)
+    opfs_forget_fd(h, raw)
+    if raw < CAT_FD_BASE { fail cat_errno_to_io(CAT_EBADF, "") }
+    let rc = CatFsBackend.fs_close(raw)
+    if rc < 0i32 { fail opfs_fail_rc(h, rc, "") }
+}
+
+priv fn opfs_read_at_raw(h: OpfsHandle, raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { CatFsBackend } fails { std.sys.IoError } {
+    if raw < CAT_FD_BASE { fail cat_errno_to_io(CAT_EBADF, "") }
+    if at > std.sys.MAX_FILE_LEN { fail std.sys.io(.Invalid, "") }
+    if opfs_lookup_fd(h, raw) is .Some(meta) {
+        if meta.is_dir { fail std.sys.io(.IsDir, "") }
+        if !open_how_readable(meta.how) { fail cat_errno_to_io(CAT_EBADF, "") }
+    }
+    if len == 0u64 { return 0u64 }
+    let orig_len = into.len()
+    let cap_len = if len > std.sys.MAX_FILE_LEN - at { std.sys.MAX_FILE_LEN - at } else { len }
+    let chunk_cap = if cap_len < CAT_IO_CHUNK_BYTES { cap_len } else { CAT_IO_CHUNK_BYTES }
+    let scratch: Vec<u8> = Vec.filled<u8>(chunk_cap, 0u8)
+    let total = 0u64
+    while total < cap_len {
+        let rem = cap_len - total
+        let take = if rem < chunk_cap { rem } else { chunk_cap }
+        let rc = CatFsBackend.fs_read_at(raw, at + total, mut scratch[0u64..take])
+        if rc < 0i64 {
+            into.truncate(orig_len)
+            fail opfs_fail_rc64(h, rc, "")
+        }
+        let got = rc.to_u64()
+        if got == 0u64 { break }
+        if got > take {
+            into.truncate(orig_len)
+            fail cat_errno_to_io(CAT_EIO, "")
+        }
+        into.push_bytes(scratch[0u64..got])
+        total += got
+        if got < take { break }
+    }
+    total
+}
+
+priv fn opfs_write_at_raw(h: OpfsHandle, raw: i32, at: u64, bytes: [u8], allow_append: bool) -> u64 needs { CatFsBackend } fails { std.sys.IoError } {
+    if raw < CAT_FD_BASE { fail cat_errno_to_io(CAT_EBADF, "") }
+    if at > std.sys.MAX_FILE_LEN || bytes.len() > std.sys.MAX_FILE_LEN - at {
+        fail std.sys.io(.Invalid, "")
+    }
+    if opfs_lookup_fd(h, raw) is .Some(meta) {
+        if meta.is_dir { fail std.sys.io(.IsDir, "") }
+        if !open_how_writable(meta.how) { fail cat_errno_to_io(CAT_EBADF, "") }
+        if !allow_append && meta.how == CAT_OPEN_APPEND { fail std.sys.io(.Invalid, "") }
+    }
+    if bytes.len() == 0u64 {
+        let rc = CatFsBackend.fs_write_at(raw, at, [])
+        if rc < 0i64 { fail opfs_fail_rc64(h, rc, "") }
+        return 0u64
+    }
+    let done = 0u64
+    while done < bytes.len() {
+        let rem = bytes.len() - done
+        let take = if rem < CAT_IO_CHUNK_BYTES { rem } else { CAT_IO_CHUNK_BYTES }
+        let rc = CatFsBackend.fs_write_at(raw, at + done, bytes[done..done + take])
+        if rc < 0i64 { fail opfs_fail_rc64(h, rc, "") }
+        let wrote = rc.to_u64()
+        if wrote == 0u64 || wrote > take { fail cat_errno_to_io(CAT_EIO, "") }
+        done += wrote
+    }
+    done
+}
+
+priv fn opfs_lock_raw(h: OpfsHandle, raw: i32, how: std.os.FlockMode) needs { CatFsBackend } fails { std.sys.IoError } {
+    if raw < CAT_FD_BASE { fail cat_errno_to_io(CAT_EBADF, "") }
+    let (kind, start, len) = encode_lock_mode(how)
+    let meta = match opfs_lookup_fd(h, raw) {
+        .Some(m) => m,
+        .None => {
+            let st = opfs_stat_raw_fd(h, raw)?
+            OpfsFdMeta { fd: raw, inode: st.inode, how: CAT_OPEN_READ_WRITE, is_dir: st.kind is .Dir, cursor: 0u64 }
+        }
+    }
+    // Validate against the local lock table before contacting the host.
+    let pre = {
+        let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else {
+            fail cat_errno_to_io(CAT_EIO, "")
+        }
+        let r = st.locks.check(raw, meta.inode, meta.how, meta.is_dir, kind, start, len)
+        let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+        r
+    }
+    if pre != 0i32 {
+        opfs_note_errno(h, pre)
+        fail cat_errno_to_io(pre, "")
+    }
+    let rc = CatFsBackend.fs_lock(raw, kind, start, len)
+    if rc < 0i32 { fail opfs_fail_rc(h, rc, "") }
+    let .Some(st) = std.hot.try_box_take<OpfsState>(h.raw) else {
+        fail cat_errno_to_io(CAT_EIO, "")
+    }
+    let applied = st.locks.apply(raw, meta.inode, meta.how, meta.is_dir, kind, start, len)
+    let _ = std.hot.try_box_put<OpfsState>(h.raw, move st)
+    if applied != 0i32 {
+        opfs_note_errno(h, applied)
+        fail cat_errno_to_io(applied, "")
+    }
+}
+
+priv fn opfs_exists_path(h: OpfsHandle, path: str) -> bool needs { CatFsBackend } fails { std.sys.IoError } {
+    match (try opfs_stat_path(h, path)) {
+        .Ok(_) => true,
+        .Err(e) => {
+            if e.kind is .NotFound | .NotDir { false } else { fail e }
+        }
+    }
+}
+
+priv fn opfs_remove_path(h: OpfsHandle, path: str) needs { CatFsBackend } fails { std.sys.IoError } {
+    validate_path_bytes(path, path)?
+    let rc = CatFsBackend.fs_remove(path)
+    if rc < 0i32 { fail opfs_fail_rc(h, rc, path) }
+}
+
+priv fn opfs_mkdir_all(h: OpfsHandle, path: str) needs { CatFsBackend } fails { std.sys.IoError } {
+    validate_path_bytes(path, path)?
+    let rc = CatFsBackend.fs_mkdir_all(path)
+    if rc < 0i32 { fail opfs_fail_rc(h, rc, path) }
+}
+
+priv fn opfs_read_into_path(h: OpfsHandle, path: str, mut into: std.bytes.Bytes) needs { CatFsBackend } fails { std.sys.IoError } {
+    let fd = opfs_open_path(h, path, .Read, 0u32)?
+    let raw = fd.borrow().raw_fd()
+    let orig = into.len()
+    let res: Result<(), std.sys.IoError> = try {
+        let st = opfs_stat_raw_fd(h, raw)?
+        if st.kind is .Dir { fail std.sys.io(.IsDir, path) }
+        if st.len > 0u64 {
+            let _ = opfs_read_at_raw(h, raw, 0u64, st.len, mut into)?
+        }
+        ()
+    }
+    let close_res = try opfs_close_fd(h, move fd)
+    if close_res is .Err(_) { () }
+    if res is .Err(e) {
+        into.truncate(orig)
+        fail e
+    }
+}
+
+priv fn opfs_enosys(path: str) -> std.sys.IoError {
+    std.sys.io_of(std.os.ENOSYS, path)
+}
+
+/// `std.sys.Fs` layer routing `bsqlite` file operations onto `CatFsBackend` (`cat_fs_*`).
+pub layer OpfsFs(h: OpfsHandle): std.sys.Fs needs { CatFsBackend } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        opfs_open_path(h, path, how, 0o644u32)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let s = os_path_to_str(path)?
+        opfs_open_path(h, s, how, mode)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        opfs_close_fd(h, move fd)?
+    }
+
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        opfs_stat_path(h, path)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let s = os_path_to_str(path)?
+        opfs_stat_path(h, s)?
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        // The OPFS SAH pool has no symlinks, so `stat` and `lstat` match.
+        let s = os_path_to_str(path)?
+        opfs_stat_path(h, s)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        opfs_stat_raw_fd(h, fd.borrow().raw_fd())?
+    }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        opfs_stat_raw_fd(h, fd.borrow().raw_fd())?.len
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        opfs_exists_path(h, path)?
+    }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+        let s = os_path_to_str(path)?
+        opfs_exists_path(h, s)?
+    }
+
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        opfs_mkdir_all(h, path)?
+    }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } {
+        if opfs_exists_path(h, path)? { fail std.sys.io(.Exists, path) }
+        opfs_mkdir_all(h, path)?
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } {
+        let s = os_path_to_str(path)?
+        if opfs_exists_path(h, s)? { fail std.sys.io(.Exists, s) }
+        opfs_mkdir_all(h, s)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        opfs_remove_path(h, path)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let s = os_path_to_str(path)?
+        opfs_remove_path(h, s)?
+    }
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        opfs_read_at_raw(h, fd.borrow().raw_fd(), at, len, mut into)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        opfs_write_at_raw(h, fd.borrow().raw_fd(), at, bytes, false)?
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let cur = match opfs_lookup_fd(h, raw) {
+            .Some(m) => m.cursor,
+            .None => 0u64,
+        }
+        let got = opfs_read_at_raw(h, raw, cur, std.sys.READ_SPARE, mut into)?
+        opfs_set_cursor(h, raw, cur + got)
+        got
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let .Some(meta) = opfs_lookup_fd(h, raw) else {
+            fail cat_errno_to_io(CAT_EBADF, "")
+        }
+        let at = if meta.how == CAT_OPEN_APPEND {
+            opfs_stat_raw_fd(h, raw)?.len
+        } else {
+            meta.cursor
+        }
+        let wrote = opfs_write_at_raw(h, raw, at, bytes, meta.how == CAT_OPEN_APPEND)?
+        opfs_set_cursor(h, raw, at + wrote)
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if raw < CAT_FD_BASE { fail cat_errno_to_io(CAT_EBADF, "") }
+        if len > std.sys.MAX_FILE_LEN { fail std.sys.io(.Invalid, "") }
+        if opfs_lookup_fd(h, raw) is .Some(meta) {
+            if meta.is_dir { fail std.sys.io(.IsDir, "") }
+            if !open_how_writable(meta.how) { fail cat_errno_to_io(CAT_EBADF, "") }
+        }
+        let rc = CatFsBackend.fs_truncate(raw, len)
+        if rc < 0i32 { fail opfs_fail_rc(h, rc, "") }
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if raw < CAT_FD_BASE { fail cat_errno_to_io(CAT_EBADF, "") }
+        let full = match how {
+            .Ordered => CAT_SYNC_ORDERED,
+            .Stable => CAT_SYNC_STABLE,
+        }
+        let rc = CatFsBackend.fs_sync(raw, full)
+        if rc < 0i32 { fail opfs_fail_rc(h, rc, "") }
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let s = os_path_to_str(dir)?
+        if !s.is_empty() && s != "." {
+            let st = opfs_stat_path(h, s)?
+            if !(st.kind is .Dir) { fail std.sys.io(.NotDir, s) }
+        }
+        let rc = CatFsBackend.fs_sync(CAT_FD_DIR_SYNC, CAT_SYNC_STABLE)
+        if rc < 0i32 { fail opfs_fail_rc(h, rc, s) }
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        opfs_lock_raw(h, fd.borrow().raw_fd(), how)?
+    }
+    fn temp_seed(_leaf: str) -> (i32, u64) {
+        opfs_next_temp_seed(h)
+    }
+
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let b = std.bytes.Bytes.new()
+        opfs_read_into_path(h, path, mut b)?
+        std.bytes.Bytes.into_vec(move b)
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        opfs_read_into_path(h, path, mut into)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        let s = os_path_to_str(path)?
+        opfs_read_into_path(h, s, mut into)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let b = std.bytes.Bytes.new()
+        opfs_read_into_path(h, path, mut b)?
+        std.text.from_utf8_slice(b.view_of())?.clone()
+    }
+
+    // Unsupported on the OPFS SAH pool; fail explicitly with ENOSYS.
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } { fail opfs_enosys(path) }
+    fn write_os(path: std.path.OsPath, _bytes: Vec<u8>) fails { std.sys.IoError } { fail opfs_enosys(path.display_safe()) }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { fail opfs_enosys(dir) }
+    fn rename(from: str, _to: str) fails { std.sys.IoError } { fail opfs_enosys(from) }
+    fn rename_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail opfs_enosys(from.display_safe()) }
+    fn link_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail opfs_enosys(from.display_safe()) }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { fail opfs_enosys(path) }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { fail opfs_enosys(path) }
+    fn remove_tree(path: str) fails { std.sys.IoError } { fail opfs_enosys(path) }
+    fn copy_file_with(from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail opfs_enosys(from) }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { fail opfs_enosys(path.display_safe()) }
+    fn mmap_ro_fd(_fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { fail opfs_enosys("") }
+    fn mmap_shm_ro_fd(_fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { fail opfs_enosys("") }
+}
+
+/// Self-contained `OpfsFs` invariant probe exercised by `OP_CAT_FS_PROBE` and inline tests:
+/// dual-fd open on one inode, unlink-while-open (`nlink` 1 -> 0), read-after-unlink,
+/// monotonic inode after recreate, and whole-file + byte-range lock conflict/upgrade/split.
+pub fn run_opfs_probe() -> Result<(u32, u64), str> needs { std.sys.Fs } {
+    let p = "/cat/tmp/.bd-opfs-probe"
+    let r: Result<(u32, u64), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(CAT_TMP_DIR)?
+        if std.sys.Fs.exists(p)? {
+            std.sys.Fs.remove(p)?
+        }
+        // 1. CreateNew + dual-fd reopen (matches bsqlite `ws_unlinked` and `create_exclusive_file`).
+        let wfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .CreateNew, 0o600u32)?
+        defer std.sys.close_quiet(move wfd)
+        let st_w = std.sys.Fs.stat_fd(wfd)?
+        let st_p = std.sys.Fs.stat(p)?
+        if !(st_w.kind is .File) || st_w.inode == 0u64 || st_w.inode != st_p.inode || st_w.nlink != 1u64 {
+            fail std.sys.io(.Invalid, "identity")
+        }
+        let rfd = std.sys.Fs.open(p, .Read)?
+        defer std.sys.close_quiet(move rfd)
+        let rwfd = std.sys.Fs.open(p, .ReadWrite)?
+        defer std.sys.close_quiet(move rwfd)
+        let st_r = std.sys.Fs.stat_fd(rfd)?
+        if st_r.inode != st_w.inode || st_r.nlink != 1u64 {
+            fail std.sys.io(.Invalid, "dual-fd-inode")
+        }
+        // 2. Byte-range lock: shared on rfd blocks exclusive on rwfd, allows test after unlock, splits.
+        std.sys.Fs.lock(rfd, .RangeShared { start: 120u64, len: 8u64 })?
+        let blocked = try std.sys.Fs.lock(rwfd, .RangeExclusive { start: 124u64, len: 4u64 })
+        if !(blocked is .Err(be) && be.kind is .WouldBlock) {
+            fail std.sys.io(.Invalid, "range-conflict")
+        }
+        std.sys.Fs.lock(rfd, .RangeUnlock { start: 123u64, len: 2u64 })?
+        std.sys.Fs.lock(rwfd, .RangeTestExclusive { start: 123u64, len: 2u64 })?
+        let still_lo = try std.sys.Fs.lock(rwfd, .RangeTestExclusive { start: 121u64, len: 1u64 })
+        if !(still_lo is .Err(le) && le.kind is .WouldBlock) {
+            fail std.sys.io(.Invalid, "range-split-lo")
+        }
+        std.sys.Fs.lock(rfd, .RangeUnlock { start: 120u64, len: 8u64 })?
+        // Same-fd upgrade shared -> exclusive + independent whole-file lock (non-macOS bsqlite path).
+        std.sys.Fs.lock(rwfd, .RangeShared { start: 0x4000_0000u64, len: 512u64 })?
+        std.sys.Fs.lock(rwfd, .RangeExclusive { start: 0x4000_0000u64, len: 512u64 })?
+        std.sys.Fs.lock(rwfd, .ExclusiveNonBlocking)?
+        let whole_blk = try std.sys.Fs.lock(rfd, .SharedNonBlocking)
+        if !(whole_blk is .Err(we) && we.kind is .WouldBlock) {
+            fail std.sys.io(.Invalid, "whole-conflict")
+        }
+        std.sys.Fs.lock(rwfd, .Unlock)?
+        std.sys.Fs.lock(rwfd, .RangeUnlock { start: 0x4000_0000u64, len: 512u64 })?
+        // 3. Unlink while wfd/rfd/rwfd remain open; write & read still succeed and nlink == 0.
+        std.sys.Fs.remove(p)?
+        if std.sys.Fs.exists(p)? {
+            fail std.sys.io(.Invalid, "still-visible")
+        }
+        let st_u = std.sys.Fs.stat_fd(rfd)?
+        if st_u.inode != st_w.inode || st_u.nlink != 0u64 {
+            fail std.sys.io(.Invalid, "unlinked-nlink")
+        }
+        let _ = std.sys.Fs.write_at(wfd, 0u64, b"bleed-opfs-ok")?
+        std.sys.Fs.sync(wfd, .Stable)?
+        let got = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(rfd, 0u64, 64u64, mut got)?
+        if n != 13u64 || !got.view_of().eq(b"bleed-opfs-ok") {
+            fail std.sys.io(.Invalid, "read-after-unlink")
+        }
+        // 4. Recreating the same path gets a strictly higher inode without clobbering old fds.
+        let fd2 = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .CreateNew, 0o600u32)?
+        defer std.sys.close_quiet(move fd2)
+        let st2 = std.sys.Fs.stat_fd(fd2)?
+        if st2.inode <= st_w.inode || st2.len != 0u64 || st2.nlink != 1u64 {
+            fail std.sys.io(.Invalid, "inode-monotonic")
+        }
+        let _ = std.sys.Fs.write_at(fd2, 0u64, b"new")?
+        let got_old = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(rfd, 0u64, 64u64, mut got_old)?
+        if !got_old.view_of().eq(b"bleed-opfs-ok") {
+            fail std.sys.io(.Invalid, "recreate-alias")
+        }
+        std.sys.Fs.remove(p)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(CAT_TMP_DIR))?
+        (4u32, st2.inode)
+    }
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(if e.path.is_empty() { e.kind.message() } else { e.path }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests (pure-Blood lock table, stat/errno codec, and mock SAH backend)
+// ---------------------------------------------------------------------------
+
+test "opfs_fs: errno mapping preserves EDQUOT=69 and WouldBlock" {
+    let q = cat_errno_to_io(CAT_EDQUOT, "/cat/catalog.db")
+    assert q.kind == .Other { code: target_edquot_errno() }
+    if std.os.target() is .MacOs | .Wasm {
+        assert target_edquot_errno() == 69i32
+    }
+    assert cat_errno_to_io(CAT_EAGAIN, "").kind is .WouldBlock
+    assert cat_errno_to_io(CAT_ENOENT, "").kind is .NotFound
+    assert cat_errno_to_io(CAT_EEXIST, "").kind is .Exists
+    assert cat_errno_to_io(CAT_ENOSPC, "").kind == .Other { code: std.os.ENOSPC }
+    assert cat_errno_to_io(CAT_ENOSYS, "").kind == .Other { code: std.os.ENOSYS }
+
+    let buf: [u8; 32] = [0u8; 32]
+    assert encode_cat_stat(mut buf, CAT_KIND_FILE, 1u32, 8192u64, 42u64, 1_700_000_000i64)
+    let st = decode_cat_stat(buf, "/cat/catalog.db")?
+    assert st.kind is .File && st.nlink == 1u64 && st.len == 8192u64 && st.inode == 42u64
+    assert st.mode == 0u16 && st.dev == 0u64 && st.modified.ns == 1_700_000_000i64
+    assert st.file_id() is .Some(_)
+}
+
+test "opfs_fs: LockTable handles range split, upgrade, test, access mode, and whole-file locks" {
+    let lt = LockTable {}
+    // Write-only fd cannot take shared range lock; read-only fd cannot take exclusive range lock.
+    assert lt.apply(100, 1, CAT_OPEN_CREATE_NEW, false, CAT_LOCK_RANGE_SHARED, 0, 10) == CAT_EBADF
+    assert lt.apply(101, 1, CAT_OPEN_READ, false, CAT_LOCK_RANGE_EXCLUSIVE, 0, 10) == CAT_EBADF
+    // Zero-length or overflowing range rejected with EINVAL.
+    assert lt.apply(100, 1, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_SHARED, 0, 0) == CAT_EINVAL
+    assert lt.apply(100, 1, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_SHARED, std.sys.MAX_FILE_LEN, 1) == CAT_EINVAL
+    // Directory rejected with EISDIR.
+    assert lt.apply(100, 1, CAT_OPEN_READ, true, CAT_LOCK_RANGE_SHARED, 0, 1) == CAT_EISDIR
+
+    // Shared + shared across two fds allowed; exclusive blocked.
+    assert lt.apply(100, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_SHARED, 100, 20) == 0
+    assert lt.apply(101, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_SHARED, 105, 10) == 0
+    assert lt.apply(100, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_EXCLUSIVE, 100, 20) == CAT_EAGAIN
+    assert lt.apply(102, 7, CAT_OPEN_READ, false, CAT_LOCK_RANGE_TEST_EXCL, 110, 1) == CAT_EAGAIN
+    // Different inode never conflicts.
+    assert lt.apply(102, 8, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_EXCLUSIVE, 100, 20) == 0
+
+    // Release fd 101; fd 100 upgrades in place and splits on partial unlock.
+    lt.release_fd(101)
+    assert lt.apply(100, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_EXCLUSIVE, 100, 20) == 0
+    assert lt.apply(100, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_UNLOCK, 105, 5) == 0
+    assert lt.apply(102, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_TEST_EXCL, 105, 5) == 0
+    assert lt.apply(102, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_TEST_EXCL, 104, 1) == CAT_EAGAIN
+    assert lt.apply(102, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_RANGE_TEST_EXCL, 110, 1) == CAT_EAGAIN
+
+    // Whole-file lock is independent of range lock on the same fd, conflicts across fds.
+    assert lt.apply(100, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_EXCLUSIVE, 0, 0) == 0
+    assert lt.apply(102, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_SHARED, 0, 0) == CAT_EAGAIN
+    assert lt.apply(100, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_SHARED, 0, 0) == 0
+    assert lt.apply(102, 7, CAT_OPEN_READ_WRITE, false, CAT_LOCK_SHARED, 0, 0) == 0
+    lt.release_fd(100)
+    lt.release_fd(102)
+    assert lt.range_count() == 0u64 && lt.whole_count() == 0u64
+}
+
+priv struct MockInode {
+    inode: u64
+    path: str
+    unlinked: bool
+    refcount: u32
+    data: Vec<u8>
+}
+
+@derive(Copy)
+priv struct MockFd {
+    fd: i32
+    inode: u64
+    how: u32
+}
+
+priv struct MockSahState {
+    inodes: Vec<MockInode> = []
+    dirs: Vec<str> = []
+    fds: Vec<MockFd> = []
+    locks: LockTable = LockTable {}
+    next_inode: u64 = 1u64
+    next_fd: i32 = CAT_FD_BASE
+    quota_bytes: u64 = 0u64 // 0 = unlimited
+    fail_enosys: bool = false
+}
+
+priv fn mock_used_bytes(s: MockSahState) -> u64 {
+    let total = 0u64
+    for i in 0u64..s.inodes.len() { total += s.inodes[i].data.len() }
+    total
+}
+
+priv fn mock_find_path(s: MockSahState, p: str) -> Option<u64> {
+    for i in 0u64..s.inodes.len() {
+        if !s.inodes[i].unlinked && s.inodes[i].path == p { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mock_find_ino(s: MockSahState, ino: u64) -> Option<u64> {
+    for i in 0u64..s.inodes.len() {
+        if s.inodes[i].inode == ino { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mock_find_fd(s: MockSahState, fd: i32) -> Option<u64> {
+    for i in 0u64..s.fds.len() {
+        if s.fds[i].fd == fd { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mock_has_dir(s: MockSahState, p: str) -> bool {
+    if p == "/" { return true }
+    for i in 0u64..s.dirs.len() {
+        if s.dirs[i] == p { return true }
+    }
+    false
+}
+
+priv fn mock_open_creates(how: u32) -> bool {
+    how == CAT_OPEN_RW_CREATE || how == CAT_OPEN_READ_CREATE || how == CAT_OPEN_TRUNCATE
+        || how == CAT_OPEN_APPEND || how == CAT_OPEN_CREATE_NEW
+        || how == CAT_OPEN_RW_CREATE_NEW || how == CAT_OPEN_RW_CREATE_TRUNC
+}
+
+priv fn mock_open_excl(how: u32) -> bool {
+    how == CAT_OPEN_CREATE_NEW || how == CAT_OPEN_RW_CREATE_NEW
+}
+
+priv fn mock_open_trunc(how: u32) -> bool {
+    how == CAT_OPEN_TRUNCATE || how == CAT_OPEN_RW_CREATE_TRUNC
+}
+
+priv layer MockCatFs(raw_h: u64): CatFsBackend {
+    fn fs_open(path: [u8], how: u32, _mode: u32) -> i32 {
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0 - CAT_EIO }
+        let rc = if s.fail_enosys {
+            0 - CAT_ENOSYS
+        } else {
+            let p = std.text.from_utf8_lossy(path)
+            if mock_has_dir(s, p) {
+                0 - CAT_EISDIR
+            } else if mock_find_path(s, p) is .Some(idx) {
+                if mock_open_excl(how) {
+                    0 - CAT_EEXIST
+                } else {
+                    if mock_open_trunc(how) { s.inodes[idx].data = [] }
+                    s.inodes[idx].refcount += 1u32
+                    let fd = s.next_fd
+                    s.next_fd += 1i32
+                    s.fds.push(MockFd { fd, inode: s.inodes[idx].inode, how })
+                    fd
+                }
+            } else if !mock_open_creates(how) {
+                0 - CAT_ENOENT
+            } else {
+                let ino = s.next_inode
+                s.next_inode += 1u64
+                s.inodes.push(MockInode { inode: ino, path: p, unlinked: false, refcount: 1u32, data: [] })
+                let fd = s.next_fd
+                s.next_fd += 1i32
+                s.fds.push(MockFd { fd, inode: ino, how })
+                fd
+            }
+        }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+    fn fs_close(fd: i32) -> i32 {
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0 - CAT_EIO }
+        let rc = if mock_find_fd(s, fd) is .Some(fi) {
+            let ino = s.fds[fi].inode
+            let _ = try s.fds.swap_remove(fi)
+            s.locks.release_fd(fd)
+            if mock_find_ino(s, ino) is .Some(ii) {
+                if s.inodes[ii].refcount > 0u32 { s.inodes[ii].refcount -= 1u32 }
+                if s.inodes[ii].refcount == 0u32 && s.inodes[ii].unlinked {
+                    let _ = try s.inodes.swap_remove(ii)
+                }
+            }
+            0i32
+        } else {
+            0 - CAT_EBADF
+        }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+    fn fs_stat(path: [u8], mut out: [u8]) -> i32 {
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0 - CAT_EIO }
+        let p = std.text.from_utf8_lossy(path)
+        let rc = if s.fail_enosys {
+            0 - CAT_ENOSYS
+        } else if mock_has_dir(s, p) {
+            let _ = encode_cat_stat(mut out, CAT_KIND_DIR, 2u32, 0u64, 0x4000_0001u64, 0i64)
+            0i32
+        } else if mock_find_path(s, p) is .Some(ii) {
+            let _ = encode_cat_stat(mut out, CAT_KIND_FILE, 1u32, s.inodes[ii].data.len(), s.inodes[ii].inode, 100i64)
+            0i32
+        } else {
+            0 - CAT_ENOENT
+        }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+    fn fs_stat_fd(fd: i32, mut out: [u8]) -> i32 {
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0 - CAT_EIO }
+        let rc = if mock_find_fd(s, fd) is .Some(fi) {
+            let ino = s.fds[fi].inode
+            if mock_find_ino(s, ino) is .Some(ii) {
+                let nl = if s.inodes[ii].unlinked { 0u32 } else { 1u32 }
+                let _ = encode_cat_stat(mut out, CAT_KIND_FILE, nl, s.inodes[ii].data.len(), ino, 100i64)
+                0i32
+            } else { 0 - CAT_EBADF }
+        } else { 0 - CAT_EBADF }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+    fn fs_remove(path: [u8]) -> i32 {
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0 - CAT_EIO }
+        let p = std.text.from_utf8_lossy(path)
+        let rc = if mock_find_path(s, p) is .Some(ii) {
+            s.inodes[ii].unlinked = true
+            s.inodes[ii].path = ""
+            if s.inodes[ii].refcount == 0u32 { let _ = try s.inodes.swap_remove(ii) }
+            0i32
+        } else { 0 - CAT_ENOENT }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+    fn fs_mkdir_all(path: [u8]) -> i32 {
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0 - CAT_EIO }
+        let rc = if s.fail_enosys {
+            0 - CAT_ENOSYS
+        } else {
+            let p = std.text.from_utf8_lossy(path)
+            if !mock_has_dir(s, p) { s.dirs.push(p) }
+            0i32
+        }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+    fn fs_read_at(fd: i32, at: u64, mut dst: [u8]) -> i64 {
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0i64 - CAT_EIO.to_i64() }
+        let rc: i64 = if mock_find_fd(s, fd) is .Some(fi) {
+            if !open_how_readable(s.fds[fi].how) {
+                0i64 - CAT_EBADF.to_i64()
+            } else if mock_find_ino(s, s.fds[fi].inode) is .Some(ii) {
+                let dlen = s.inodes[ii].data.len()
+                if at >= dlen {
+                    0i64
+                } else {
+                    let avail = dlen - at
+                    let take = if dst.len() < avail { dst.len() } else { avail }
+                    for i in 0u64..take { dst[i] = s.inodes[ii].data[at + i] }
+                    take.to_i64()
+                }
+            } else { 0i64 - CAT_EBADF.to_i64() }
+        } else { 0i64 - CAT_EBADF.to_i64() }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+    fn fs_write_at(fd: i32, at: u64, src: [u8]) -> i64 {
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0i64 - CAT_EIO.to_i64() }
+        let rc: i64 = if mock_find_fd(s, fd) is .Some(fi) {
+            if !open_how_writable(s.fds[fi].how) {
+                0i64 - CAT_EBADF.to_i64()
+            } else if mock_find_ino(s, s.fds[fi].inode) is .Some(ii) {
+                let end = at + src.len()
+                let cur = s.inodes[ii].data.len()
+                let grow = if end > cur { end - cur } else { 0u64 }
+                if s.quota_bytes > 0u64 && mock_used_bytes(s) + grow > s.quota_bytes {
+                    0i64 - CAT_EDQUOT.to_i64()
+                } else {
+                    while s.inodes[ii].data.len() < end { s.inodes[ii].data.push(0u8) }
+                    for i in 0u64..src.len() { s.inodes[ii].data[at + i] = src[i] }
+                    src.len().to_i64()
+                }
+            } else { 0i64 - CAT_EBADF.to_i64() }
+        } else { 0i64 - CAT_EBADF.to_i64() }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+    fn fs_truncate(fd: i32, len: u64) -> i32 {
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0 - CAT_EIO }
+        let rc = if mock_find_fd(s, fd) is .Some(fi) {
+            if !open_how_writable(s.fds[fi].how) {
+                0 - CAT_EBADF
+            } else if mock_find_ino(s, s.fds[fi].inode) is .Some(ii) {
+                let cur = s.inodes[ii].data.len()
+                if len > cur && s.quota_bytes > 0u64 && mock_used_bytes(s) + (len - cur) > s.quota_bytes {
+                    0 - CAT_EDQUOT
+                } else {
+                    let b = std.bytes.Bytes.with_capacity(len)
+                    let keep = if cur < len { cur } else { len }
+                    if keep > 0u64 { b.push_bytes(s.inodes[ii].data[0u64..keep]) }
+                    if len > keep { b.resize(len, 0u8) }
+                    s.inodes[ii].data = std.bytes.Bytes.into_vec(move b)
+                    0i32
+                }
+            } else { 0 - CAT_EBADF }
+        } else { 0 - CAT_EBADF }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+    fn fs_sync(fd: i32, _full: u32) -> i32 {
+        if fd == CAT_FD_DIR_SYNC { return 0i32 }
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0 - CAT_EIO }
+        let rc = if mock_find_fd(s, fd) is .Some(_) { 0i32 } else { 0 - CAT_EBADF }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+    fn fs_lock(fd: i32, kind: u32, start: u64, len: u64) -> i32 {
+        let .Some(s) = std.hot.try_box_take<MockSahState>(raw_h) else { return 0 - CAT_EIO }
+        let rc = if mock_find_fd(s, fd) is .Some(fi) {
+            let e = s.locks.apply(fd, s.fds[fi].inode, s.fds[fi].how, false, kind, start, len)
+            if e == 0i32 { 0i32 } else { 0 - e }
+        } else { 0 - CAT_EBADF }
+        let _ = std.hot.try_box_put<MockSahState>(raw_h, move s)
+        rc
+    }
+}
+
+test "opfs_fs: dual-fd mux, unlink-while-open, write_all cursor, and EDQUOT -> Error.Full" {
+    let mh = std.hot.box_new<MockSahState>(MockSahState {})
+    defer { let _ = std.hot.try_box_drop<MockSahState>(mh) }
+    let .Some(fh) = OpfsHandle.new(0x1234_5678u64) else { assert false; return }
+    defer fh.close()
+
+    provide { MockCatFs(mh) } {
+        provide { OpfsFs(fh) } {
+            let .Ok((passed, ino1)) = run_opfs_probe() else { assert false; return }
+            assert passed == 4u32 && ino1 >= 2u64
+            assert fh.open_fd_count() == 0u64
+
+            // Sequential write_all + Append + read_text.
+            {
+                let afd = std.sys.Fs.open("/cat/tmp/seq", .CreateNew)?
+                defer std.sys.close_quiet(move afd)
+                std.sys.Fs.write_all(afd, b"hello ")?
+                std.sys.Fs.write_all(afd, b"world")?
+            }
+            {
+                let ap = std.sys.Fs.open("/cat/tmp/seq", .Append)?
+                defer std.sys.close_quiet(move ap)
+                assert (try std.sys.Fs.write_at(ap, 0u64, b"x")) is .Err(_)
+                std.sys.Fs.write_all(ap, b"!")?
+            }
+            assert std.sys.Fs.read_text("/cat/tmp/seq")? == "hello world!"
+            std.sys.Fs.remove("/cat/tmp/seq")?
+
+            // bsqlite over OpfsFs: WAL insert, then EDQUOT=69 maps to Error.Full and preserves prior row.
+            let key = derive_sip_key([7u8; 16], 11u64, 22u64)
+            let cat = open_file_catalog("/cat/catalog.db", .ExclusiveWal, false, false, 0i64, 0i32, 4096u32, key, 0u8)?
+            defer Catalog.close(move cat)
+            let _ = cat.db.exec_params(
+                "INSERT INTO spike_items (id, rating, name, payload, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [bsqlite.OwnedVal.Int(1), bsqlite.OwnedVal.Int(4), bsqlite.OwnedVal.text("keep"), bsqlite.OwnedVal.blob(b"ok"), bsqlite.OwnedVal.Int(1)],
+            )?
+            // Lock quota at current usage so the next large write hits CAT_EDQUOT (69).
+            if std.hot.try_box_take<MockSahState>(mh) is .Some(ms) {
+                ms.quota_bytes = mock_used_bytes(ms) + 128u64
+                let _ = std.hot.try_box_put<MockSahState>(mh, move ms)
+            }
+            let big: Vec<u8> = Vec.filled<u8>(8192u64, 0x42u8)
+            let full_res = try cat.db.exec_params(
+                "INSERT INTO spike_items (id, rating, name, payload, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [bsqlite.OwnedVal.Int(2), bsqlite.OwnedVal.Int(1), bsqlite.OwnedVal.text("overflow"), bsqlite.OwnedVal.blob(big.view_of()), bsqlite.OwnedVal.Int(2)],
+            )
+            assert full_res is .Err(bsqlite.Error.Full)
+            assert fh.last_errno() == CAT_EDQUOT
+            // Lift quota and verify prior committed row survives and DB is healthy (or reopenable).
+            if std.hot.try_box_take<MockSahState>(mh) is .Some(ms) {
+                ms.quota_bytes = 0u64
+                let _ = std.hot.try_box_put<MockSahState>(mh, move ms)
+            }
+            if !cat.db.is_poisoned() {
+                assert query_i64(mut cat.db, "SELECT COUNT(*) FROM spike_items")? == 1i64
+            }
+        }
+    }
+    assert fh.open_fd_count() == 0u64
+}

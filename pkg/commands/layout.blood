@@ -1,0 +1,1929 @@
+/// Workspace layout model, default toolkits (Essentials matching today's exact
+/// belt + 5th workspace cell, plus Full and starter presets), shared
+/// `shell_insets`, `fit_slots`, and deterministic `place_quick_bar`.
+namespace commands
+
+// ============================================================================
+// Shared shell geometry tokens (11 §2.1, 12 §1.2, §1.9, 00-MASTER-PLAN §1.9)
+// ============================================================================
+
+pub const RAIL_W: f64 = 56.0
+pub const HAIRLINE_W: f64 = 1.0
+pub const PANEL_MIN_W: f64 = 240.0
+pub const PANEL_MAX_W: f64 = 500.0
+pub const DEV_LEFT_DEFAULT_W: f64 = 240.0
+pub const DEV_LEFT_MIN_W: f64 = 240.0
+pub const DEV_LEFT_MAX_W: f64 = 420.0
+pub const DEV_LEFT_COLLAPSE_W: f64 = 1180.0
+pub const DEV_RIGHT_DEFAULT_W: f64 = 304.0
+pub const DEV_RIGHT_MIN_W: f64 = 264.0
+pub const DEV_RIGHT_MAX_W: f64 = 420.0
+pub const DEV_TOPBAR_H: f64 = 48.0
+pub const DEV_FILMSTRIP_H: f64 = 104.0
+pub const DEV_FILMSTRIP_MIN_H: f64 = 72.0
+pub const DEV_FILMSTRIP_MAX_H: f64 = 200.0
+pub const DEV_FILMSTRIP_COLLAPSED_H: f64 = 28.0
+
+pub const STAGE_MIN_W: f64 = 480.0
+pub const NARROW_MAX_W: f64 = 900.0
+pub const PHONE_MAX_W: f64 = 640.0
+pub const BELT_COMPACT_STAGE_W: f64 = 639.0
+
+pub const BELT_H: f64 = 48.0
+pub const BELT_TOUCH_H: f64 = 56.0
+pub const BELT_GAP: f64 = 12.0
+pub const BELT_NARROW_GAP: f64 = 8.0
+pub const BELT_TOOLS_W: f64 = 447.0
+pub const BELT_COMPACT_TOOLS_W: f64 = 284.0
+pub const BELT_QUICK_TOOLS_W: f64 = 228.0
+/// Five 28 px cells (Vector, Design, Photo, Code, workspace menu), gap 2, pad 2.
+pub const BELT_MODE_CELLS: u32 = 5u32
+pub const BELT_MODES_WELL_W: f64 = 152.0
+/// 1 px divider + 8 px pad + 152 px well + 8 px pad (was 139 with 4 cells).
+pub const BELT_MODES_W: f64 = 169.0
+pub const BELT_WIDE_W: f64 = 616.0
+pub const BELT_QUICK_W: f64 = 397.0
+pub const BELT_COMPACT_W: f64 = 453.0
+
+pub const STRIP_1_W: f64 = 40.0
+pub const STRIP_2_W: f64 = 72.0
+pub const STRIP_TOUCH_1_W: f64 = 48.0
+pub const STRIP_TOUCH_2_W: f64 = 88.0
+pub const STRIP_SLOT_SZ: f64 = 32.0
+pub const TOUCH_SLOT_SZ: f64 = 40.0
+pub const STRIP_GAP: f64 = 2.0
+pub const STRIP_PAD_Y: f64 = 8.0
+pub const STRIP_DIV_H: f64 = 9.0
+pub const STRIP_AUTO_SLACK: f64 = 24.0
+pub const MORE_TOOLS_PITCH: f64 = 34.0
+
+pub const OPTBAR_DOCK_H: f64 = 36.0
+pub const OPTBAR_FLOAT_H: f64 = 40.0
+pub const PSTRIP_W: f64 = 40.0
+pub const MENUBAR_H: f64 = 28.0
+pub const TITLE_STRIP_H: f64 = 28.0
+pub const TRAFFIC_LIGHT_LEFT_W: f64 = 88.0
+pub const RULER_SIZE: f64 = 20.0
+pub const MOBILE_BAR_Y: f64 = 8.0
+pub const MOBILE_BAR_H: f64 = 44.0
+pub const FLOAT_INSET: f64 = 12.0
+
+pub const QUICK_BAR_H: f64 = 40.0
+pub const QUICK_BAR_SEL_PAD: f64 = 16.0
+pub const QUICK_BAR_SEL_PAD_BOTTOM: f64 = 30.0
+pub const QUICK_BAR_STAGE_INSET: f64 = 12.0
+pub const QUICK_BAR_GAP: f64 = 8.0
+
+pub const DRAWER_MIN_W: f64 = 280.0
+pub const DRAWER_MAX_W: f64 = 640.0
+pub const DRAWER_MIN_H: f64 = 240.0
+pub const DRAWER_MAX_H: f64 = 4096.0
+
+// ============================================================================
+// Enums & data model (11 §2.10)
+// ============================================================================
+
+/// The six built-in workspace bases: four editor modes plus Develop and Library screens.
+@derive(Copy, Eq, Show)
+pub enum WorkBase {
+    Vector
+    Design
+    Photo
+    Code
+    Develop
+    Library
+}
+
+pub fn WorkBase.tag(b: WorkBase) -> str {
+    match b {
+        .Vector => "vector",
+        .Design => "design",
+        .Photo => "photo",
+        .Code => "code",
+        .Develop => "develop",
+        .Library => "library",
+    }
+}
+
+/// Legacy/editor wire tag (`draw` for Vector, `dev` for Code).
+pub fn WorkBase.wire_tag(b: WorkBase) -> str {
+    match b {
+        .Vector => "draw",
+        .Design => "design",
+        .Photo => "photo",
+        .Code => "dev",
+        .Develop => "develop",
+        .Library => "library",
+    }
+}
+
+pub fn WorkBase.parse_tag(s: str) -> Option<WorkBase> {
+    match s {
+        "vector" | "draw" => .Some(.Vector),
+        "design" => .Some(.Design),
+        "photo" => .Some(.Photo),
+        "code" | "dev" => .Some(.Code),
+        "develop" => .Some(.Develop),
+        "library" => .Some(.Library),
+        _ => .None,
+    }
+}
+
+pub fn WorkBase.label(b: WorkBase) -> str {
+    match b {
+        .Vector => LABEL_VECTOR,
+        .Design => "Design",
+        .Photo => "Photo",
+        .Code => "Code",
+        .Develop => "Develop",
+        .Library => LABEL_LIBRARY,
+    }
+}
+
+pub fn WorkBase.icon(b: WorkBase) -> str {
+    match b {
+        .Vector => "mode-draw",
+        .Design => "mode-design",
+        .Photo => "mode-photo",
+        .Code => "mode-dev",
+        .Develop => "mode-develop",
+        .Library => "library",
+    }
+}
+
+pub fn WorkBase.key_scope(b: WorkBase) -> KeyScope {
+    match b {
+        .Vector => .Vector,
+        .Design => .Design,
+        .Photo => .Photo,
+        .Code => .Code,
+        .Develop => .Develop,
+        .Library => .Library,
+    }
+}
+
+pub fn WorkBase.is_editor_mode(b: WorkBase) -> bool {
+    match b {
+        .Vector | .Design | .Photo | .Code => true,
+        .Develop | .Library => false,
+    }
+}
+
+pub fn all_work_bases() -> [WorkBase; 6] {
+    [.Vector, .Design, .Photo, .Code, .Develop, .Library]
+}
+
+@derive(Copy, Eq, Show)
+pub enum BarSurface { Belt, Strip, PanelStrip }
+
+pub fn BarSurface.tag(s: BarSurface) -> str {
+    match s { .Belt => "belt", .Strip => "strip", .PanelStrip => "panel_strip" }
+}
+
+pub fn BarSurface.parse_tag(s: str) -> Option<BarSurface> {
+    match s {
+        "belt" => .Some(.Belt),
+        "strip" => .Some(.Strip),
+        "panel_strip" => .Some(.PanelStrip),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Toolkit { Essentials, Full }
+
+pub fn Toolkit.tag(t: Toolkit) -> str {
+    match t { .Essentials => "essentials", .Full => "full" }
+}
+
+pub fn Toolkit.parse_tag(s: str) -> Option<Toolkit> {
+    match s {
+        "essentials" => .Some(.Essentials),
+        "full" => .Some(.Full),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BeltStyle { Wide, Quick, Off }
+
+pub fn BeltStyle.tag(b: BeltStyle) -> str {
+    match b { .Wide => "wide", .Quick => "quick", .Off => "off" }
+}
+
+pub fn BeltStyle.parse_tag(s: str) -> Option<BeltStyle> {
+    match s {
+        "wide" => .Some(.Wide),
+        "quick" => .Some(.Quick),
+        "off" => .Some(.Off),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StripSide { Off, Left, Right }
+
+pub fn StripSide.tag(s: StripSide) -> str {
+    match s { .Off => "off", .Left => "left", .Right => "right" }
+}
+
+pub fn StripSide.parse_tag(s: str) -> Option<StripSide> {
+    match s {
+        "off" => .Some(.Off),
+        "left" => .Some(.Left),
+        "right" => .Some(.Right),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StripCols { Auto, One, Two }
+
+pub fn StripCols.tag(c: StripCols) -> str {
+    match c { .Auto => "auto", .One => "1", .Two => "2" }
+}
+
+pub fn StripCols.parse_tag(s: str) -> Option<StripCols> {
+    match s {
+        "auto" => .Some(.Auto),
+        "1" => .Some(.One),
+        "2" => .Some(.Two),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SlotKind { Item, Stack, Divider }
+
+@derive(Copy, Eq, Show)
+pub enum QuickPlace { InOptions, NearSelection, Off }
+
+pub fn QuickPlace.tag(q: QuickPlace) -> str {
+    match q { .InOptions => "options", .NearSelection => "near", .Off => "off" }
+}
+
+pub fn QuickPlace.parse_tag(s: str) -> Option<QuickPlace> {
+    match s {
+        "options" => .Some(.InOptions),
+        "near" => .Some(.NearSelection),
+        "off" => .Some(.Off),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Side { Below, Above, Right, Left }
+
+/// Left-rail section tab (mirrors `apps/editor/msg.blood`'s 5-item `RailTab`).
+@derive(Copy, Eq, Show)
+pub enum RailTab { File, Agents, Assets, Tools, Variables }
+
+pub fn RailTab.tag(r: RailTab) -> str {
+    match r {
+        .File => "file",
+        .Agents => "agents",
+        .Assets => "assets",
+        .Tools => "tools",
+        .Variables => "variables",
+    }
+}
+
+pub fn RailTab.parse_tag(s: str) -> Option<RailTab> {
+    match s {
+        "file" => .Some(.File),
+        "agents" => .Some(.Agents),
+        "assets" => .Some(.Assets),
+        "tools" => .Some(.Tools),
+        "variables" => .Some(.Variables),
+        _ => .None,
+    }
+}
+
+/// One place on a belt or tool strip. `keys` holds stable dotted command keys.
+@derive(Eq, Show)
+pub struct BarSlot {
+    pub kind: SlotKind = .Item
+    pub keys: Vec<str> = []
+    pub shown: u32 = 0u32
+    pub keep: bool = false
+}
+
+pub fn BarSlot.item(key: str) -> BarSlot {
+    BarSlot { kind: .Item, keys: [key.clone()], shown: 0u32, keep: false }
+}
+
+pub fn BarSlot.keep_item(key: str) -> BarSlot {
+    BarSlot { kind: .Item, keys: [key.clone()], shown: 0u32, keep: true }
+}
+
+pub fn BarSlot.stack(keys: [str]) -> BarSlot {
+    let out: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() { out.push(keys[i].clone()) }
+    let kind: SlotKind = if out.len() > 1u64 { .Stack } else { .Item }
+    BarSlot { kind, keys: out, shown: 0u32, keep: false }
+}
+
+pub fn BarSlot.divider() -> BarSlot {
+    BarSlot { kind: .Divider, keys: [], shown: 0u32, keep: false }
+}
+
+pub fn BarSlot.active_key(s: BarSlot) -> str {
+    if s.kind is .Divider || s.keys.is_empty() { return "" }
+    let idx = s.shown.to_u64()
+    if idx < s.keys.len() { s.keys[idx].clone() } else { s.keys[0u64].clone() }
+}
+
+pub fn BarSlot.contains_key(s: BarSlot, key: str) -> bool {
+    if key.is_empty() || s.kind is .Divider { return false }
+    for i in 0u64..s.keys.len() {
+        if s.keys[i] == key { return true }
+    }
+    false
+}
+
+/// Computed placement for the floating quick bar.
+@derive(Copy, Eq, Show)
+pub struct Placed {
+    pub x: f64
+    pub y: f64
+    pub side: Side
+}
+
+pub fn Placed.rect(p: Placed, w: f64, h: f64 = QUICK_BAR_H) -> geom.Rect {
+    geom.Rect { x: p.x, y: p.y, w, h }
+}
+
+/// Saved position and size of one non-modal floating drawer (up to 8 per workspace).
+@derive(Eq, Show)
+pub struct DrawerPlace {
+    pub panel: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// Optional view flags persisted with a workspace (11 §1.4).
+@derive(Copy, Eq, Show)
+pub struct ViewFlags {
+    pub rulers: bool = false
+    pub grids: bool = false
+    pub outlines: bool = false
+    pub checkerboard: bool = false
+}
+
+pub fn ViewFlags.is_default(v: ViewFlags) -> bool {
+    !v.rulers && !v.grids && !v.outlines && !v.checkerboard
+}
+
+/// Complete, document-independent workspace layout (11 §2.10).
+@derive(Eq, Show)
+pub struct WorkspaceLayout {
+    pub base: WorkBase = .Design
+    pub toolkit: Toolkit = .Essentials
+    pub belt: BeltStyle = .Wide
+    pub belt_slots: Vec<BarSlot> = []
+    pub strip: StripSide = .Off
+    pub strip_cols: StripCols = .Auto
+    pub strip_docked: bool = true
+    pub strip_slots: Vec<BarSlot> = []
+    pub strip_colors: bool = false
+    pub strip_quick_mask: bool = false
+    pub options_docked: bool = false
+    pub quick: QuickPlace = .InOptions
+    /// `-1.0` means not pinned (both `quick_pin_x` and `quick_pin_y` must be `-1.0`).
+    pub quick_pin_x: f64 = -1.0
+    pub quick_pin_y: f64 = -1.0
+    pub rail: RailTab = .File
+    pub left_tabs: Vec<str> = []
+    pub right_tabs: Vec<str> = []
+    pub panel_strip: Vec<str> = []
+    pub drawers: Vec<DrawerPlace> = []
+    pub left_w: f64 = PANEL_MIN_W
+    pub right_w: f64 = PANEL_MIN_W
+    pub left_folded: bool = false
+    pub right_folded: bool = false
+    pub keyset: str = "bleed"
+    pub view: ViewFlags = ViewFlags {}
+}
+
+/// Named workspace with both its live (auto-saved) and checkpointed `saved` layout.
+@derive(Eq, Show)
+pub struct Workspace {
+    pub id: str
+    pub name: str
+    pub icon: str
+    pub builtin: bool = false
+    pub live: WorkspaceLayout
+    pub saved: WorkspaceLayout
+}
+
+pub fn Workspace.is_dirty(w: Workspace) -> bool {
+    w.live != w.saved
+}
+
+/// Root payload of `blood-design/v1/prefs/workspaces.json`.
+@derive(Eq, Show)
+pub struct WorkspaceFile {
+    pub v: u32 = 1u32
+    pub active: str = "design"
+    pub list: Vec<Workspace> = []
+}
+
+// ============================================================================
+// Default layouts & presets (11 §3, matching today's exact Essentials belts)
+// ============================================================================
+
+priv fn ly_design_shapes() -> BarSlot {
+    BarSlot.stack([
+        "tool.rect", "tool.line", "tool.arrow", "tool.ellipse",
+        "tool.polygon", "tool.star", "tool.place_image",
+    ])
+}
+
+priv fn ly_design_essentials_belt() -> Vec<BarSlot> {
+    [
+        BarSlot.stack(["tool.move", "tool.direct_select", "tool.hand", "tool.scale"]),
+        BarSlot.stack(["tool.frame", "tool.section", "tool.slice"]),
+        ly_design_shapes(),
+        BarSlot.stack(["tool.pen", "tool.pencil", "tool.bend", "tool.knife"]),
+        BarSlot.item("tool.text"),
+        BarSlot.item("tool.shader"),
+        BarSlot.item("tool.code"),
+        BarSlot.item("tool.comment"),
+        BarSlot.keep_item("ui.actions"),
+    ]
+}
+
+priv fn ly_photo_essentials_belt() -> Vec<BarSlot> {
+    [
+        BarSlot.stack(["tool.move", "tool.hand", "tool.scale"]),
+        BarSlot.stack(["tool.marquee_rect", "tool.marquee_ellipse"]),
+        BarSlot.stack(["tool.lasso", "tool.lasso_poly", "tool.lasso_magnetic"]),
+        BarSlot.stack(["tool.object_select", "tool.quick_select", "tool.magic_wand"]),
+        BarSlot.stack(["tool.brush", "tool.pixel_pencil", "tool.eraser"]),
+        BarSlot.stack(["tool.bucket", "tool.gradient"]),
+        BarSlot.stack(["tool.spot_heal", "tool.heal", "tool.clone_stamp"]),
+        BarSlot.stack(["tool.dodge", "tool.burn", "tool.sponge"]),
+        BarSlot.stack(["tool.smudge", "tool.blur_brush", "tool.sharpen_brush"]),
+        BarSlot.item("tool.crop"),
+        BarSlot.item("ui.color_chip"),
+        BarSlot.keep_item("ui.actions"),
+    ]
+}
+
+priv fn ly_vector_essentials_belt() -> Vec<BarSlot> {
+    [
+        BarSlot.stack(["tool.move", "tool.direct_select", "tool.lasso", "tool.hand", "tool.scale"]),
+        BarSlot.stack(["tool.pen", "tool.bend"]),
+        BarSlot.stack(["tool.pencil", "tool.highlighter"]),
+        BarSlot.stack(["tool.brush", "tool.eraser", "tool.var_width"]),
+        BarSlot.stack(["tool.shape_builder", "tool.bucket", "tool.knife"]),
+        ly_design_shapes(),
+        BarSlot.item("tool.text"),
+        BarSlot.item("tool.eyedropper"),
+        BarSlot.keep_item("ui.actions"),
+    ]
+}
+
+priv fn ly_code_belt() -> Vec<BarSlot> {
+    [
+        BarSlot.stack(["tool.move", "tool.hand", "tool.scale"]),
+        BarSlot.item("tool.measure"),
+        BarSlot.item("tool.eyedropper"),
+        BarSlot.item("tool.comment"),
+        BarSlot.item("ui.ready_stepper"),
+        BarSlot.item("code.copy"),
+        BarSlot.keep_item("ui.actions"),
+    ]
+}
+
+priv fn ly_develop_quick_belt() -> Vec<BarSlot> {
+    [
+        BarSlot.item("develop.auto"),
+        BarSlot.item("view.before_after"),
+        BarSlot.item("develop.copy_settings"),
+        BarSlot.item("develop.paste_settings"),
+        BarSlot.item("file.export"),
+        BarSlot.keep_item("ui.actions"),
+    ]
+}
+
+/// Photo Full strip: exact 20 slots in 4 groups (6, 8, 4, 2) + 3 dividers (11 §3.2).
+priv fn ly_photo_full_strip() -> Vec<BarSlot> {
+    [
+        BarSlot.stack(["tool.move", "tool.frame"]),
+        BarSlot.stack(["tool.marquee_rect", "tool.marquee_ellipse", "tool.marquee_row", "tool.marquee_col"]),
+        BarSlot.stack(["tool.lasso", "tool.lasso_poly", "tool.lasso_magnetic"]),
+        BarSlot.stack(["tool.object_select", "tool.quick_select", "tool.select_brush", "tool.magic_wand"]),
+        BarSlot.stack(["tool.crop", "tool.perspective_crop", "tool.slice", "tool.slice_select"]),
+        BarSlot.stack(["tool.eyedropper", "tool.color_sampler", "tool.measure", "tool.count", "tool.note"]),
+        BarSlot.divider(),
+        BarSlot.stack(["tool.spot_heal", "tool.remove_object", "tool.heal", "tool.patch", "tool.smart_move", "tool.red_eye"]),
+        BarSlot.stack(["tool.brush", "tool.pixel_pencil", "tool.recolor_brush", "tool.mixer_brush"]),
+        BarSlot.stack(["tool.clone_stamp", "tool.pattern_stamp"]),
+        BarSlot.stack(["tool.history_brush", "tool.art_history_brush"]),
+        BarSlot.stack(["tool.eraser", "tool.eraser_bg", "tool.eraser_magic"]),
+        BarSlot.stack(["tool.gradient", "tool.bucket", "tool.pattern_fill"]),
+        BarSlot.stack(["tool.blur_brush", "tool.sharpen_brush", "tool.smudge", "tool.liquify"]),
+        BarSlot.stack(["tool.dodge", "tool.burn", "tool.sponge"]),
+        BarSlot.divider(),
+        BarSlot.stack(["tool.pen", "tool.curve_pen", "tool.freehand_pen", "tool.pen_add", "tool.pen_remove", "tool.point_convert"]),
+        BarSlot.stack(["tool.text", "tool.text_vertical", "tool.text_selection"]),
+        BarSlot.stack(["tool.path_select", "tool.direct_select"]),
+        BarSlot.stack(["tool.rect", "tool.ellipse", "tool.polygon", "tool.star", "tool.line", "tool.arrow", "tool.saved_shape"]),
+        BarSlot.divider(),
+        BarSlot.stack(["tool.hand", "tool.rotate_view"]),
+        BarSlot.item("tool.zoom"),
+    ]
+}
+
+/// Vector Full strip: exact 25 slots in 5 groups (3, 7, 4, 8, 3) + 4 dividers (11 §3.3).
+priv fn ly_vector_full_strip() -> Vec<BarSlot> {
+    [
+        BarSlot.stack(["tool.move", "tool.group_select"]),
+        BarSlot.stack(["tool.direct_select", "tool.lasso"]),
+        BarSlot.item("tool.select_similar"),
+        BarSlot.divider(),
+        BarSlot.stack(["tool.pen", "tool.curve_pen", "tool.pen_add", "tool.pen_remove", "tool.point_convert"]),
+        BarSlot.stack(["tool.text", "tool.text_area", "tool.text_path", "tool.text_vertical", "tool.adjust_letters"]),
+        BarSlot.stack(["tool.line", "tool.arrow", "tool.arc", "tool.spiral", "tool.grid_shape", "tool.polar_grid"]),
+        BarSlot.stack(["tool.rect", "tool.ellipse", "tool.polygon", "tool.star", "tool.quick_shape", "tool.lens_flare"]),
+        BarSlot.stack(["tool.brush", "tool.shape_brush"]),
+        BarSlot.stack(["tool.pencil", "tool.highlighter", "tool.smooth_path", "tool.path_eraser"]),
+        BarSlot.stack(["tool.eraser", "tool.scissors", "tool.knife"]),
+        BarSlot.divider(),
+        BarSlot.stack(["tool.rotate", "tool.reflect"]),
+        BarSlot.stack(["tool.scale", "tool.shear", "tool.reshape"]),
+        BarSlot.stack(["tool.var_width", "tool.sculpt_path"]),
+        BarSlot.stack(["tool.free_transform", "tool.perspective_transform", "tool.pin_warp"]),
+        BarSlot.divider(),
+        BarSlot.stack(["tool.shape_builder", "tool.region_fill", "tool.region_select"]),
+        BarSlot.stack(["tool.perspective_grid", "tool.perspective_select"]),
+        BarSlot.item("tool.mesh"),
+        BarSlot.item("tool.gradient"),
+        BarSlot.stack(["tool.eyedropper", "tool.measure"]),
+        BarSlot.item("tool.blend"),
+        BarSlot.item("tool.scatter"),
+        BarSlot.stack([
+            "tool.chart_column", "tool.chart_stacked_column", "tool.chart_bar",
+            "tool.chart_stacked_bar", "tool.chart_line", "tool.chart_area",
+            "tool.chart_scatter", "tool.chart_pie", "tool.chart_radar",
+        ]),
+        BarSlot.divider(),
+        BarSlot.stack(["tool.frame", "tool.section", "tool.slice", "tool.print_area"]),
+        BarSlot.stack(["tool.hand", "tool.rotate_view"]),
+        BarSlot.item("tool.zoom"),
+    ]
+}
+
+/// Develop Full strip: 10 slots in 3 groups (3, 5, 2) + 2 dividers (11 §3.4; no per-person masks per §1.10).
+priv fn ly_develop_full_strip() -> Vec<BarSlot> {
+    [
+        BarSlot.stack(["tool.hand", "tool.zoom"]),
+        BarSlot.stack(["tool.crop", "tool.straighten", "tool.perspective_guides"]),
+        BarSlot.stack(["tool.smart_remove", "tool.heal", "tool.clone_stamp", "tool.red_eye"]),
+        BarSlot.divider(),
+        BarSlot.item("tool.mask_brush"),
+        BarSlot.item("tool.mask_linear"),
+        BarSlot.item("tool.mask_radial"),
+        BarSlot.stack(["tool.mask_subject", "tool.mask_sky", "tool.mask_background", "tool.mask_object"]),
+        BarSlot.stack(["tool.mask_color_range", "tool.mask_brightness_range", "tool.mask_depth_range"]),
+        BarSlot.divider(),
+        BarSlot.item("tool.wb_picker"),
+        BarSlot.item("tool.on_image_adjust"),
+    ]
+}
+
+/// Returns the default `WorkspaceLayout` for `(base, kit)`.
+/// `Essentials` reproduces today's exact belt rows plus the 5th mode-switcher cell.
+pub fn default_layout(base: WorkBase, kit: Toolkit) -> WorkspaceLayout {
+    match base {
+        .Design => match kit {
+            .Essentials => WorkspaceLayout {
+                base: .Design, toolkit: .Essentials, belt: .Wide,
+                belt_slots: ly_design_essentials_belt(),
+                left_tabs: ["layers"], right_tabs: ["design", "prototype"],
+            },
+            .Full => WorkspaceLayout {
+                base: .Design, toolkit: .Full, belt: .Quick,
+                belt_slots: [
+                    BarSlot.item("object.auto_layout"),
+                    BarSlot.item("object.create_component"),
+                    BarSlot.item("arrange.tidy_up"),
+                    BarSlot.item("agent.lint"),
+                    BarSlot.item("view.present"),
+                    BarSlot.keep_item("ui.actions"),
+                ],
+                strip: .Left, strip_cols: .Auto, strip_docked: true,
+                strip_slots: [
+                    BarSlot.stack(["tool.move", "tool.direct_select", "tool.hand", "tool.scale"]),
+                    BarSlot.stack(["tool.frame", "tool.section", "tool.slice"]),
+                    ly_design_shapes(),
+                    BarSlot.stack(["tool.pen", "tool.pencil", "tool.bend", "tool.knife"]),
+                    BarSlot.item("tool.text"),
+                    BarSlot.item("tool.shader"),
+                    BarSlot.item("tool.code"),
+                    BarSlot.item("tool.comment"),
+                    BarSlot.divider(),
+                    BarSlot.item("tool.eyedropper"),
+                    BarSlot.item("tool.measure"),
+                    BarSlot.divider(),
+                    BarSlot.item("tool.hand"),
+                    BarSlot.item("tool.zoom"),
+                ],
+                strip_colors: true, strip_quick_mask: false,
+                options_docked: true, quick: .NearSelection,
+                left_tabs: ["layers"], right_tabs: ["design", "prototype"],
+                panel_strip: ["align", "styles", "swatches", "history"],
+            },
+        },
+        .Photo => match kit {
+            .Essentials => WorkspaceLayout {
+                base: .Photo, toolkit: .Essentials, belt: .Wide,
+                belt_slots: ly_photo_essentials_belt(),
+                left_tabs: ["layers"], right_tabs: ["photo", "design"],
+            },
+            .Full => WorkspaceLayout {
+                base: .Photo, toolkit: .Full, belt: .Quick,
+                belt_slots: [
+                    BarSlot.item("select.subject"),
+                    BarSlot.item("image.remove_bg"),
+                    BarSlot.item("image.auto_tone"),
+                    BarSlot.item("adjust.curves"),
+                    BarSlot.item("filter.develop"),
+                    BarSlot.keep_item("ui.actions"),
+                ],
+                strip: .Left, strip_cols: .Auto, strip_docked: true,
+                strip_slots: ly_photo_full_strip(),
+                strip_colors: true, strip_quick_mask: true,
+                options_docked: true, quick: .NearSelection,
+                left_tabs: ["layers", "channels", "paths"],
+                right_tabs: ["adjust", "design"],
+                panel_strip: ["histogram", "info", "navigator", "history", "macros", "brushes", "colors"],
+            },
+        },
+        .Vector => match kit {
+            .Essentials => WorkspaceLayout {
+                base: .Vector, toolkit: .Essentials, belt: .Wide,
+                belt_slots: ly_vector_essentials_belt(),
+                left_tabs: ["layers"], right_tabs: ["design"],
+            },
+            .Full => WorkspaceLayout {
+                base: .Vector, toolkit: .Full, belt: .Quick,
+                belt_slots: [
+                    BarSlot.item("vector.combine.union"),
+                    BarSlot.item("vector.trace"),
+                    BarSlot.item("vector.recolor"),
+                    BarSlot.item("vector.outline_stroke"),
+                    BarSlot.item("vector.expand"),
+                    BarSlot.keep_item("ui.actions"),
+                ],
+                strip: .Left, strip_cols: .Auto, strip_docked: true,
+                strip_slots: ly_vector_full_strip(),
+                strip_colors: true, strip_quick_mask: false,
+                options_docked: true, quick: .NearSelection,
+                left_tabs: ["layers", "paths"],
+                right_tabs: ["stack", "design"],
+                panel_strip: ["swatches", "brushes", "styles", "combine", "align", "glyphs", "macros", "navigator"],
+            },
+        },
+        .Code => WorkspaceLayout {
+            base: .Code, toolkit: kit, belt: .Wide,
+            belt_slots: ly_code_belt(),
+            left_tabs: ["layers"], right_tabs: ["code"],
+            panel_strip: if kit is .Full { ["tokens", "assets", "accessibility"] } else { [] },
+        },
+        .Develop => WorkspaceLayout {
+            base: .Develop, toolkit: kit, belt: .Quick,
+            belt_slots: ly_develop_quick_belt(),
+            strip: if kit is .Full { .Left } else { .Off },
+            strip_cols: .One, strip_docked: true,
+            strip_slots: if kit is .Full { ly_develop_full_strip() } else { [] },
+            strip_colors: false, strip_quick_mask: false,
+            options_docked: false, quick: .Off,
+            left_tabs: ["presets", "snapshots", "history"],
+            right_tabs: ["develop"],
+            left_w: DEV_LEFT_DEFAULT_W, right_w: DEV_RIGHT_DEFAULT_W,
+        },
+        .Library => WorkspaceLayout {
+            base: .Library, toolkit: kit, belt: .Off,
+            belt_slots: [], strip: .Off, strip_slots: [],
+            options_docked: false, quick: .Off,
+            left_tabs: ["library"], right_tabs: ["metadata"],
+        },
+    }
+}
+
+/// Returns the 6 built-in workspaces, each starting in `Essentials`.
+pub fn builtin_workspaces() -> Vec<Workspace> {
+    let bases = all_work_bases()
+    let out: Vec<Workspace> = Vec.with_capacity(6u64)
+    for i in 0u64..6u64 {
+        let b = bases[i]
+        let lay = default_layout(b, .Essentials)
+        out.push(Workspace {
+            id: b.tag(),
+            name: b.label(),
+            icon: b.icon(),
+            builtin: true,
+            live: lay.clone(),
+            saved: lay,
+        })
+    }
+    out
+}
+
+/// Returns the optional starter preset workspaces named in 11 (§1.1, §1.5, §2.10):
+/// `Retouch` (Photo-based) and `Poster work` (Vector-based).
+pub fn preset_workspaces() -> Vec<Workspace> {
+    let retouch = WorkspaceLayout {
+        base: .Photo, toolkit: .Full, belt: .Quick,
+        belt_slots: [
+            BarSlot.item("select.subject"),
+            BarSlot.item("image.auto_tone"),
+            BarSlot.item("edit.smart_fill"),
+            BarSlot.item("adjust.curves"),
+            BarSlot.item("filter.develop"),
+            BarSlot.keep_item("ui.actions"),
+        ],
+        strip: .Left, strip_cols: .Auto, strip_docked: true,
+        strip_slots: [
+            BarSlot.item("tool.move"),
+            BarSlot.stack(["tool.spot_heal", "tool.remove_object", "tool.heal", "tool.patch"]),
+            BarSlot.item("tool.clone_stamp"),
+            BarSlot.stack(["tool.dodge", "tool.burn", "tool.sponge"]),
+            BarSlot.stack(["tool.blur_brush", "tool.sharpen_brush", "tool.smudge", "tool.liquify"]),
+            BarSlot.divider(),
+            BarSlot.stack(["tool.brush", "tool.eraser"]),
+            BarSlot.stack(["tool.object_select", "tool.quick_select", "tool.lasso"]),
+            BarSlot.item("tool.crop"),
+            BarSlot.divider(),
+            BarSlot.item("tool.hand"),
+            BarSlot.item("tool.zoom"),
+        ],
+        strip_colors: true, strip_quick_mask: true,
+        options_docked: true, quick: .NearSelection,
+        left_tabs: ["layers", "channels", "paths"],
+        right_tabs: ["photo", "design"],
+        panel_strip: ["histogram", "history", "info"],
+    }
+    let poster = WorkspaceLayout {
+        base: .Vector, toolkit: .Full, belt: .Quick,
+        belt_slots: [
+            BarSlot.item("vector.combine.union"),
+            BarSlot.item("vector.recolor"),
+            BarSlot.item("vector.outline_stroke"),
+            BarSlot.item("vector.trace"),
+            BarSlot.item("file.export"),
+            BarSlot.keep_item("ui.actions"),
+        ],
+        strip: .Left, strip_cols: .Auto, strip_docked: true,
+        strip_slots: [
+            BarSlot.stack(["tool.move", "tool.direct_select"]),
+            BarSlot.stack(["tool.frame", "tool.slice"]),
+            BarSlot.divider(),
+            BarSlot.stack(["tool.pen", "tool.curve_pen", "tool.bend"]),
+            BarSlot.stack(["tool.rect", "tool.ellipse", "tool.polygon", "tool.star", "tool.line"]),
+            BarSlot.stack(["tool.text", "tool.text_area", "tool.text_path", "tool.adjust_letters"]),
+            BarSlot.stack(["tool.shape_builder", "tool.region_fill"]),
+            BarSlot.item("tool.gradient"),
+            BarSlot.item("tool.eyedropper"),
+            BarSlot.divider(),
+            BarSlot.item("tool.free_transform"),
+            BarSlot.item("tool.hand"),
+            BarSlot.item("tool.zoom"),
+        ],
+        strip_colors: true, strip_quick_mask: false,
+        options_docked: true, quick: .NearSelection,
+        left_tabs: ["layers", "paths"],
+        right_tabs: ["stack", "design"],
+        panel_strip: ["swatches", "styles", "align", "glyphs", "combine"],
+    }
+    [
+        Workspace { id: "retouch", name: "Retouch", icon: "healing", builtin: false, live: retouch.clone(), saved: retouch },
+        Workspace { id: "poster-work", name: "Poster work", icon: "mode-draw", builtin: false, live: poster.clone(), saved: poster },
+    ]
+}
+
+/// Returns the default `WorkspaceFile` containing the 6 built-in workspaces with `design` active.
+pub fn default_workspace_file() -> WorkspaceFile {
+    WorkspaceFile { v: 1u32, active: "design", list: builtin_workspaces() }
+}
+
+// ============================================================================
+// Shared shell geometry (`shell_insets` & `shell_insets_with`)
+// ============================================================================
+
+/// Host and transient chrome state feeding `shell_insets_with`.
+@derive(Copy, Eq, Show)
+pub struct ShellEnv {
+    /// macOS traffic lights occupy the top-left 28 pt strip (and 88 pt of full-width top bars).
+    pub traffic_lights: bool = false
+    /// In-window 28 px menu bar (Windows/Linux desktop default; ignored when `traffic_lights` is true).
+    pub menu_bar: bool = false
+    /// Left/right docks float 12 px inside the window.
+    pub floating_panels: bool = false
+    /// Panels are minimized (`⌘\`).
+    pub minimized: bool = false
+    /// Canvas-only mode (all chrome hidden).
+    pub canvas_only: bool = false
+    /// Right dock peeks while minimized because a layer is selected.
+    pub peek_right: bool = false
+    /// Canvas rulers are visible (pushes floating options bar down 20 px).
+    pub show_rulers: bool = false
+    /// Center the belt on the window (clamped inside the stage) instead of on the stage.
+    pub belt_window_center: bool = true
+    /// Develop filmstrip height (`-1.0` = default 104 px in Develop, 0 elsewhere; `0.0` = hidden; `28.0` = collapsed).
+    pub filmstrip_h: f64 = -1.0
+    /// Bottom safe-area inset for narrow/touch screens.
+    pub safe_bottom: f64 = 0.0
+    /// Previous strip column count (`0`, `1`, or `2`) for 24 px Auto hysteresis.
+    pub prev_cols: u32 = 0u32
+    /// Coarse pointer / large controls (40 px slots, strip 48/88, belt 56).
+    pub coarse_pointer: bool = false
+    /// Active top-of-stage banner height (typically 0 or 32 px).
+    pub banner_h: f64 = 0.0
+}
+
+/// Shared shell geometry consumed by both web CSS properties and native `ShellLayout`.
+@derive(Copy, Eq, Show)
+pub struct ShellInsets {
+    /// Stage left edge (`--bd-view-l` / `stage_x`).
+    pub left: f64 = 0.0
+    /// Stage top edge (`--bd-view-t` / `stage_y`: 0, 37, 28, or 65 in standard editor).
+    pub top: f64 = 0.0
+    /// Stage right inset from `win_w` (`--bd-view-r`).
+    pub right: f64 = 0.0
+    /// Stage bottom inset from `win_h` (e.g. filmstrip height in Develop).
+    pub bottom: f64 = 0.0
+    pub stage_w: f64 = 0.0
+    pub stage_h: f64 = 0.0
+
+    pub left_on: bool = false
+    pub right_on: bool = false
+    pub left_w: f64 = 0.0
+    pub right_w: f64 = 0.0
+    pub left_dock_y: f64 = 0.0
+    pub left_dock_top_pad: f64 = 0.0
+    /// Right edge of rail + left panel (used by macOS `titlebar_at`, never includes the tool strip).
+    pub dock_right: f64 = 0.0
+    pub right_x: f64 = 0.0
+    /// Left inset reserved inside full-width top bars (Develop/Library) for macOS traffic lights.
+    pub topbar_left_inset: f64 = 0.0
+    pub menubar_h: f64 = 0.0
+    pub title_strip_h: f64 = 0.0
+
+    pub options_docked: bool = false
+    pub options_x: f64 = 0.0
+    pub options_y: f64 = 0.0
+    pub options_w: f64 = 0.0
+    pub options_h: f64 = 0.0
+
+    pub strip_visible: bool = false
+    pub strip_docked: bool = false
+    pub strip_side: StripSide = .Off
+    pub strip_x: f64 = 0.0
+    pub strip_y: f64 = 0.0
+    pub strip_w: f64 = 0.0
+    pub strip_h: f64 = 0.0
+    pub cols: u32 = 0u32
+
+    pub pstrip: bool = false
+    pub pstrip_x: f64 = 0.0
+    pub pstrip_w: f64 = 0.0
+
+    pub belt_x: f64 = 0.0
+    pub belt_y: f64 = 0.0
+    pub belt_w: f64 = 0.0
+    pub belt_h: f64 = 0.0
+    pub belt_compact: bool = false
+    pub belt_scrolls: bool = false
+    pub belt_mode_cells: u32 = 0u32
+
+    pub filmstrip_y: f64 = 0.0
+    pub filmstrip_h: f64 = 0.0
+    /// Bottom inset from `win_h` clearing both the filmstrip and the floating belt + 12 px margin.
+    pub content_bottom: f64 = 0.0
+
+    pub banner_y: f64 = 0.0
+    pub banner_h: f64 = 0.0
+    pub narrow: bool = false
+    pub floating: bool = false
+}
+
+pub fn ShellInsets.stage_rect(s: ShellInsets) -> geom.Rect {
+    geom.Rect { x: s.left, y: s.top, w: s.stage_w, h: s.stage_h }
+}
+
+pub fn ShellInsets.belt_rect(s: ShellInsets) -> geom.Rect {
+    if s.belt_w <= 0.0 || s.belt_h <= 0.0 { return geom.Rect.zero() }
+    geom.Rect { x: s.belt_x, y: s.belt_y, w: s.belt_w, h: s.belt_h }
+}
+
+pub fn ShellInsets.strip_rect(s: ShellInsets) -> geom.Rect {
+    if !s.strip_visible || s.strip_w <= 0.0 || s.strip_h <= 0.0 { return geom.Rect.zero() }
+    geom.Rect { x: s.strip_x, y: s.strip_y, w: s.strip_w, h: s.strip_h }
+}
+
+pub fn ShellInsets.banner_rect(s: ShellInsets) -> geom.Rect {
+    if s.banner_h <= 0.0 || s.stage_w <= 0.0 { return geom.Rect.zero() }
+    geom.Rect { x: s.left, y: s.banner_y, w: s.stage_w, h: s.banner_h }
+}
+
+/// Returns stage-overlapping chrome rects (belt, floating strip, banner) for `place_quick_bar`.
+pub fn ShellInsets.avoid_rects(s: ShellInsets) -> Vec<geom.Rect> {
+    let out: Vec<geom.Rect> = Vec.with_capacity(4u64)
+    let br = s.belt_rect()
+    if br.w > 0.0 && br.h > 0.0 { out.push(br) }
+    if s.strip_visible && !s.strip_docked {
+        let sr = s.strip_rect()
+        if sr.w > 0.0 && sr.h > 0.0 { out.push(sr) }
+    }
+    let bn = s.banner_rect()
+    if bn.w > 0.0 && bn.h > 0.0 { out.push(bn) }
+    out
+}
+
+@inline
+priv fn ly_round_half_up(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+@inline
+priv fn ly_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if !std.f64.is_finite(x) { return lo }
+    let top = if hi < lo { lo } else { hi }
+    if x < lo { lo } else if x > top { top } else { x }
+}
+
+/// Exact vertical height needed by a tool strip (11 §2.6).
+/// For Photo's 20 slots in 4 groups with colors + quick mask in 1 column:
+/// `640 + 32 + 27 + 135 + 16 = 850` px.
+pub fn strip_needed_height(
+    slots: [BarSlot],
+    cols: u32,
+    colors: bool,
+    quick_mask: bool,
+    slot_sz: f64 = STRIP_SLOT_SZ,
+) -> f64 {
+    let c: u64 = if cols >= 2u32 { 2u64 } else { 1u64 }
+    let h: f64 = STRIP_PAD_Y * 2.0
+    let run: u64 = 0u64
+    let seen_group = false
+    for i in 0u64..slots.len() {
+        if slots[i].kind is .Divider {
+            if run > 0u64 {
+                let rows = (run + c - 1u64) / c
+                h += rows.to_f64() * slot_sz + (rows - 1u64).to_f64() * STRIP_GAP
+                run = 0u64
+                seen_group = true
+            }
+            if seen_group && i + 1u64 < slots.len() {
+                h += STRIP_DIV_H
+                seen_group = false
+            }
+        } else {
+            run += 1u64
+        }
+    }
+    if run > 0u64 {
+        let rows = (run + c - 1u64) / c
+        h += rows.to_f64() * slot_sz + (rows - 1u64).to_f64() * STRIP_GAP
+    }
+    // Fixed foot (divider + optional color chip/swap + optional quick mask + workspace cell).
+    let foot: f64 = if c == 1u64 {
+        let f = STRIP_DIV_H + slot_sz
+        if colors { f += slot_sz + STRIP_GAP + 24.0 + STRIP_GAP }
+        if quick_mask { f += slot_sz + STRIP_GAP }
+        f
+    } else {
+        let f = STRIP_DIV_H + slot_sz
+        if colors { f += 48.0 + STRIP_GAP }
+        f
+    }
+    h + foot
+}
+
+priv fn ly_pick_cols(l: WorkspaceLayout, avail_h: f64, prev_cols: u32, slot_sz: f64) -> u32 {
+    match l.strip_cols {
+        .One => 1u32,
+        .Two => 2u32,
+        .Auto => {
+            let need1 = strip_needed_height(l.strip_slots.view_of(), 1u32, l.strip_colors, l.strip_quick_mask, slot_sz)
+            if prev_cols == 2u32 {
+                if need1 + STRIP_AUTO_SLACK <= avail_h { 1u32 } else { 2u32 }
+            } else {
+                if need1 <= avail_h { 1u32 } else { 2u32 }
+            }
+        },
+    }
+}
+
+priv fn ly_belt_x(win_w: f64, stage_x: f64, stage_w: f64, belt_w: f64, window_center: bool) -> f64 {
+    if belt_w <= 0.0 { return 0.0 }
+    let half = belt_w * 0.5
+    let mid = if window_center {
+        let lo = stage_x + half + 8.0
+        let hi = stage_x + stage_w - half - 8.0
+        if hi < lo { stage_x + stage_w * 0.5 } else { ly_clamp(win_w * 0.5, lo, hi) }
+    } else {
+        stage_x + stage_w * 0.5
+    }
+    ly_round_half_up(mid - half)
+}
+
+/// Keeps the mode switcher under the pointer when a click changes belt width (11 §2.2).
+pub fn belt_anchor_x(old_x: f64, old_w: f64, new_w: f64) -> f64 {
+    old_x + old_w - new_w
+}
+
+/// Computes shared shell insets using default web-desktop environment settings (11 §2.10).
+pub fn shell_insets(l: WorkspaceLayout, win_w: f64, win_h: f64) -> ShellInsets {
+    shell_insets_with(l, win_w, win_h, ShellEnv {})
+}
+
+/// Computes shared shell insets for web, macOS (traffic lights), and Windows/Linux (menu bar).
+pub fn shell_insets_with(l: WorkspaceLayout, raw_w: f64, raw_h: f64, env: ShellEnv) -> ShellInsets {
+    let win_w = if std.f64.is_finite(raw_w) && raw_w > 0.0 { raw_w } else { 0.0 }
+    let win_h = if std.f64.is_finite(raw_h) && raw_h > 0.0 { raw_h } else { 0.0 }
+    let title_h = if env.traffic_lights { TITLE_STRIP_H } else { 0.0 }
+    let menubar_h = if env.menu_bar && !env.traffic_lights { MENUBAR_H } else { 0.0 }
+    let tl_left = if env.traffic_lights { TRAFFIC_LIGHT_LEFT_W } else { 0.0 }
+    let slot_sz = if env.coarse_pointer { TOUCH_SLOT_SZ } else { STRIP_SLOT_SZ }
+    let s1_w = if env.coarse_pointer { STRIP_TOUCH_1_W } else { STRIP_1_W }
+    let s2_w = if env.coarse_pointer { STRIP_TOUCH_2_W } else { STRIP_2_W }
+    let belt_h_tok = if env.coarse_pointer { BELT_TOUCH_H } else { BELT_H }
+    let safe_b = if std.f64.is_finite(env.safe_bottom) && env.safe_bottom > 0.0 { env.safe_bottom } else { 0.0 }
+    let banner_h = if std.f64.is_finite(env.banner_h) && env.banner_h > 0.0 { env.banner_h } else { 0.0 }
+
+    if env.canvas_only {
+        return ShellInsets {
+            top: menubar_h,
+            stage_w: win_w,
+            stage_h: geom.max_f64(0.0, win_h - menubar_h),
+            right_x: win_w,
+            topbar_left_inset: tl_left,
+            menubar_h,
+            title_strip_h: title_h,
+            filmstrip_y: win_h,
+            banner_y: menubar_h,
+        }
+    }
+
+    // Library is the Home-side catalog screen: top bar, no belt, no tool strip.
+    if l.base is .Library {
+        let top = menubar_h + DEV_TOPBAR_H
+        let narrow = win_w <= NARROW_MAX_W
+        let left_on = !narrow && !env.minimized && !l.left_folded
+        let right_on = !narrow && !env.minimized && !l.right_folded
+        let lw = if left_on { ly_clamp(l.left_w, PANEL_MIN_W, PANEL_MAX_W) } else { 0.0 }
+        let rw = if right_on { ly_clamp(l.right_w, PANEL_MIN_W, PANEL_MAX_W) } else { 0.0 }
+        let vl = if left_on { lw + HAIRLINE_W } else { 0.0 }
+        let vr = if right_on { rw + HAIRLINE_W } else { 0.0 }
+        return ShellInsets {
+            left: vl, top, right: vr, bottom: 0.0,
+            stage_w: geom.max_f64(0.0, win_w - vl - vr),
+            stage_h: geom.max_f64(0.0, win_h - top),
+            left_on, right_on, left_w: lw, right_w: rw,
+            left_dock_y: top, dock_right: vl, right_x: win_w - vr,
+            topbar_left_inset: tl_left, menubar_h, title_strip_h: title_h,
+            filmstrip_y: win_h, banner_y: top, banner_h, narrow,
+        }
+    }
+
+    let is_dev = l.base is .Develop
+    let fh = if !is_dev || env.minimized { 0.0 }
+        else if !std.f64.is_finite(env.filmstrip_h) || env.filmstrip_h < 0.0 { DEV_FILMSTRIP_H }
+        else if env.filmstrip_h == 0.0 { 0.0 }
+        else { ly_clamp(env.filmstrip_h, DEV_FILMSTRIP_COLLAPSED_H, DEV_FILMSTRIP_MAX_H) }
+    let film_y = geom.max_f64(0.0, win_h - fh)
+
+    // Narrow windows (<= 900 px): docks become drawers, stage spans the full window (11 §2.5).
+    if win_w <= NARROW_MAX_W {
+        let top = if is_dev { menubar_h + DEV_TOPBAR_H } else { menubar_h }
+        let mob_y = if env.traffic_lights { TITLE_STRIP_H + 8.0 } else { menubar_h + MOBILE_BAR_Y }
+        let opt_y = if is_dev { top + 8.0 } else { mob_y + MOBILE_BAR_H + 8.0 }
+        let want_belt_w = match l.belt {
+            .Off => 0.0,
+            .Quick => BELT_QUICK_W,
+            .Wide => BELT_WIDE_W,
+        }
+        let max_bw = geom.max_f64(0.0, win_w - 16.0)
+        let belt_scrolls = want_belt_w > max_bw
+        let belt_w = if want_belt_w <= 0.0 { 0.0 } else { geom.min_f64(want_belt_w, max_bw) }
+        let belt_h = if belt_w > 0.0 { belt_h_tok } else { 0.0 }
+        let bgap = if fh > 0.0 { BELT_GAP } else { geom.max_f64(BELT_NARROW_GAP, safe_b) }
+        let belt_y = if belt_w > 0.0 { geom.max_f64(top, win_h - fh - bgap - belt_h) } else { win_h - fh }
+        let belt_x = if belt_w > 0.0 { ly_round_half_up((win_w - belt_w) * 0.5) } else { 0.0 }
+
+        let strip_vis = win_w > PHONE_MAX_W && !(l.strip is .Off)
+        let strip_w = if strip_vis { s1_w } else { 0.0 }
+        let strip_y = if strip_vis { opt_y + OPTBAR_FLOAT_H + 8.0 } else { 0.0 }
+        let strip_x = if !strip_vis { 0.0 }
+            else if l.strip is .Right { geom.max_f64(0.0, win_w - 8.0 - strip_w) }
+            else { 8.0 }
+        let strip_bot = if belt_w > 0.0 { fh + 72.0 } else { fh + 12.0 }
+        let strip_h = if strip_vis { geom.max_f64(0.0, win_h - strip_y - strip_bot) } else { 0.0 }
+        let content_b = if belt_w > 0.0 { fh + bgap + belt_h + BELT_GAP } else { fh }
+
+        return ShellInsets {
+            left: 0.0, top, right: 0.0, bottom: fh,
+            stage_w: win_w, stage_h: geom.max_f64(0.0, win_h - top - fh),
+            right_x: win_w, topbar_left_inset: tl_left,
+            menubar_h, title_strip_h: title_h,
+            options_docked: false, options_x: 8.0, options_y: opt_y, options_w: 0.0, options_h: OPTBAR_FLOAT_H,
+            strip_visible: strip_vis, strip_docked: false,
+            strip_side: if strip_vis { l.strip } else { .Off },
+            strip_x, strip_y, strip_w, strip_h,
+            cols: if strip_vis { 1u32 } else { 0u32 },
+            belt_x, belt_y, belt_w, belt_h,
+            belt_compact: false, belt_scrolls,
+            belt_mode_cells: if belt_w > 0.0 { BELT_MODE_CELLS } else { 0u32 },
+            filmstrip_y: film_y, filmstrip_h: fh, content_bottom: content_b,
+            banner_y: top, banner_h, narrow: true, floating: true,
+        }
+    }
+
+    // Wide windows (> 900 px).
+    let floating = env.floating_panels || env.minimized
+    let rail_w = if is_dev { 0.0 } else { RAIL_W }
+    let l_min = if is_dev { DEV_LEFT_MIN_W } else { PANEL_MIN_W }
+    let l_max_cap = if is_dev { DEV_LEFT_MAX_W } else { PANEL_MAX_W }
+    let r_min = if is_dev { DEV_RIGHT_MIN_W } else { PANEL_MIN_W }
+    let r_max_cap = if is_dev { DEV_RIGHT_MAX_W } else { PANEL_MAX_W }
+
+    let left_on = !env.minimized && !l.left_folded && !(is_dev && win_w < DEV_LEFT_COLLAPSE_W)
+    let right_on = if env.minimized { env.peek_right && !is_dev } else { !l.right_folded }
+
+    let l_extra = if !left_on { 0.0 }
+        else if is_dev { if floating { 24.0 } else { HAIRLINE_W } }
+        else if floating { 25.0 } else { 2.0 }
+    let r_extra = if !right_on { 0.0 } else if floating { 24.0 } else { HAIRLINE_W }
+
+    let r_reserve = if right_on { r_min + r_extra } else { 0.0 }
+    let lw = if left_on {
+        let max_l = geom.min_f64(l_max_cap, win_w - rail_w - l_extra - r_reserve - STAGE_MIN_W)
+        ly_clamp(l.left_w, l_min, max_l)
+    } else { 0.0 }
+    let vl = if left_on { rail_w + lw + l_extra } else { 0.0 }
+
+    let rw = if right_on {
+        let max_r = geom.min_f64(r_max_cap, win_w - vl - r_extra - STAGE_MIN_W)
+        ly_clamp(l.right_w, r_min, max_r)
+    } else { 0.0 }
+    let vr = if right_on { rw + r_extra } else { 0.0 }
+
+    let dock_right = vl
+    let right_x = win_w - vr
+    let left_dock_y = if is_dev { menubar_h + DEV_TOPBAR_H }
+        else if !floating { menubar_h }
+        else if env.traffic_lights { TITLE_STRIP_H + 8.0 }
+        else { menubar_h + FLOAT_INSET }
+    let left_dock_top_pad = if !is_dev && !floating && env.traffic_lights { TITLE_STRIP_H } else { 0.0 }
+
+    // Options bar: docks only in editor modes when the left panel is docked and visible (11 §4.1).
+    let opt_docked = !is_dev && l.options_docked && left_on && !floating
+    let opt_h = if opt_docked { OPTBAR_DOCK_H + HAIRLINE_W } else { OPTBAR_FLOAT_H }
+    let top = if is_dev { menubar_h + DEV_TOPBAR_H }
+        else if opt_docked { menubar_h + opt_h }
+        else { menubar_h }
+    let stage_h = geom.max_f64(0.0, win_h - top - fh)
+
+    // Candidate panel strip and tool strip before the 480 px stage give-way ladder (11 §2.5).
+    let pstrip = !is_dev && !floating && right_on && !l.panel_strip.is_empty()
+    let strip_vis = !(l.strip is .Off)
+    let strip_docked = strip_vis && l.strip_docked && !floating
+    let cols = if strip_vis { ly_pick_cols(l, stage_h, env.prev_cols, slot_sz) } else { 0u32 }
+
+    let base_stage = win_w - vl - vr
+    let ps_w = if pstrip { PSTRIP_W + HAIRLINE_W } else { 0.0 }
+    let sd_w = if !strip_docked { 0.0 } else if cols == 2u32 { s2_w + HAIRLINE_W } else { s1_w + HAIRLINE_W }
+
+    // 1. Panel strip yields to "More panels".
+    if pstrip && base_stage - ps_w - sd_w < STAGE_MIN_W {
+        pstrip = false
+        ps_w = 0.0
+    }
+    // 2. Two columns yield to one.
+    if strip_docked && cols == 2u32 && base_stage - ps_w - sd_w < STAGE_MIN_W {
+        cols = 1u32
+        sd_w = s1_w + HAIRLINE_W
+    }
+    // 3. Docked strip floats.
+    if strip_docked && base_stage - ps_w - sd_w < STAGE_MIN_W {
+        strip_docked = false
+        sd_w = 0.0
+    }
+
+    let pstrip_x = right_x - ps_w
+    let left_strip_w = if strip_docked && l.strip is .Left { sd_w } else { 0.0 }
+    let right_strip_w = if strip_docked && l.strip is .Right { sd_w } else { 0.0 }
+    let left = vl + left_strip_w
+    let right = vr + ps_w + right_strip_w
+    let stage_w = geom.max_f64(0.0, win_w - left - right)
+
+    let opt_x = vl
+    let opt_w = if opt_docked { geom.max_f64(0.0, pstrip_x - vl) } else { 0.0 }
+    let opt_y = if opt_docked { menubar_h }
+        else if !is_dev && env.traffic_lights && (!left_on || floating) { TITLE_STRIP_H + 8.0 }
+        else { top + FLOAT_INSET + (if env.show_rulers && !is_dev { RULER_SIZE } else { 0.0 }) }
+
+    // Belt geometry (11 §2.1, §2.5, §3.4: 397 px quick belt, 12 px above filmstrip in Develop).
+    let belt_compact = false
+    let want_bw = match l.belt {
+        .Off => 0.0,
+        .Quick => BELT_QUICK_W,
+        .Wide => {
+            if stage_w <= BELT_COMPACT_STAGE_W {
+                belt_compact = true
+                BELT_COMPACT_W
+            } else {
+                BELT_WIDE_W
+            }
+        },
+    }
+    let belt_scrolls = want_bw > 0.0 && want_bw > geom.max_f64(0.0, stage_w - 16.0)
+    let belt_w = want_bw
+    let belt_h = if belt_w > 0.0 { belt_h_tok } else { 0.0 }
+    let belt_y = if belt_w > 0.0 { geom.max_f64(top, win_h - fh - BELT_GAP - belt_h) } else { film_y }
+    let belt_x = ly_belt_x(win_w, left, stage_w, belt_w, env.belt_window_center)
+
+    // Tool strip placement (11 §2.2, §7.2 traffic-light offsets).
+    let strip_w = if !strip_vis { 0.0 }
+        else if strip_docked { sd_w }
+        else if cols == 2u32 { s2_w } else { s1_w }
+    let strip_y = if !strip_vis { 0.0 }
+        else if strip_docked { top }
+        else if !is_dev && env.traffic_lights && env.minimized { TITLE_STRIP_H + 8.0 + DEV_TOPBAR_H + 8.0 }
+        else if !is_dev && env.traffic_lights && (!left_on || floating) { TITLE_STRIP_H + 8.0 }
+        else if !is_dev && env.minimized { menubar_h + 68.0 }
+        else { top + FLOAT_INSET }
+    let strip_x = if !strip_vis { 0.0 }
+        else if strip_docked {
+            if l.strip is .Left { vl } else { pstrip_x - strip_w }
+        } else {
+            if l.strip is .Left { left + FLOAT_INSET } else { geom.max_f64(left, left + stage_w - FLOAT_INSET - strip_w) }
+        }
+    let strip_h = if !strip_vis { 0.0 }
+        else if strip_docked { stage_h }
+        else {
+            let need = strip_needed_height(l.strip_slots.view_of(), cols, l.strip_colors, l.strip_quick_mask, slot_sz)
+            let max_h = geom.max_f64(0.0, win_h - fh - strip_y - FLOAT_INSET)
+            geom.min_f64(need, max_h)
+        }
+
+    let content_b = if belt_w > 0.0 { fh + BELT_GAP + belt_h + BELT_GAP } else { fh }
+
+    ShellInsets {
+        left, top, right, bottom: fh, stage_w, stage_h,
+        left_on, right_on, left_w: lw, right_w: rw,
+        left_dock_y, left_dock_top_pad, dock_right, right_x,
+        topbar_left_inset: tl_left, menubar_h, title_strip_h: title_h,
+        options_docked: opt_docked, options_x: opt_x, options_y: opt_y, options_w: opt_w, options_h: opt_h,
+        strip_visible: strip_vis, strip_docked,
+        strip_side: if strip_vis { l.strip } else { .Off },
+        strip_x, strip_y, strip_w, strip_h, cols,
+        pstrip, pstrip_x, pstrip_w: ps_w,
+        belt_x, belt_y, belt_w, belt_h, belt_compact, belt_scrolls,
+        belt_mode_cells: if belt_w > 0.0 { BELT_MODE_CELLS } else { 0u32 },
+        filmstrip_y: film_y, filmstrip_h: fh, content_bottom: content_b,
+        banner_y: top, banner_h, narrow: false, floating,
+    }
+}
+
+// ============================================================================
+// Overflow fitting (`fit_slots`, 11 §2.8)
+// ============================================================================
+
+/// Detailed result of fitting `BarSlot`s into `room` pixels.
+@derive(Eq, Show)
+pub struct FitResult {
+    /// Indices into the input `slots` slice, in display order.
+    pub visible: Vec<u32> = []
+    /// Indices moved into the "More tools" flyout (excluding dividers).
+    pub hidden: Vec<u32> = []
+    /// Insertion index inside `visible` where the "More tools" cell goes, if any.
+    pub more_at: Option<u32> = .None
+    pub overflow: bool = false
+}
+
+priv fn fs_span(slots: [BarSlot], shown: [bool], slot_sz: f64, gap: f64) -> f64 {
+    let total: f64 = 0.0
+    let prev_item = false
+    for i in 0u64..slots.len() {
+        if !shown[i] { continue }
+        if slots[i].kind is .Divider {
+            total += STRIP_DIV_H
+            prev_item = false
+        } else {
+            if prev_item { total += gap }
+            total += slot_sz
+            prev_item = true
+        }
+    }
+    total
+}
+
+priv fn fs_trim_dividers(slots: [BarSlot], mut shown: Vec<bool>) {
+    let n = slots.len()
+    let prev_item = false
+    for i in 0u64..n {
+        if !shown[i] { continue }
+        if slots[i].kind is .Divider {
+            if !prev_item { shown[i] = false }
+            prev_item = false
+        } else {
+            prev_item = true
+        }
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if !shown[i] { continue }
+        if slots[i].kind is .Divider { shown[i] = false } else { break }
+    }
+}
+
+/// Fits `slots` into `room` px (11 §2.8), returning visible indices, hidden indices,
+/// and where to place the "More tools" cell.
+pub fn fit_slots_detail(
+    slots: [BarSlot],
+    room: f64,
+    active: str,
+    gap: f64 = STRIP_GAP,
+    slot_sz: f64 = STRIP_SLOT_SZ,
+) -> FitResult {
+    let n = slots.len()
+    if n == 0u64 { return FitResult {} }
+    let budget = if std.f64.is_finite(room) && room > 0.0 { room } else { 0.0 }
+    let shown: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0u64..n { shown.push(true) }
+
+    if fs_span(slots, shown.view_of(), slot_sz, gap) <= budget {
+        let vis: Vec<u32> = Vec.with_capacity(n)
+        for i in 0u64..n { vis.push(i.to_u32()) }
+        return FitResult { visible: vis, hidden: [], more_at: .None, overflow: false }
+    }
+
+    let more_pitch = slot_sz + gap
+    let target = budget - more_pitch
+
+    // Pass 1: hide from the end, skipping slots marked `keep`.
+    let i = n
+    while i > 0u64 && fs_span(slots, shown.view_of(), slot_sz, gap) > target {
+        i -= 1u64
+        if !shown[i] || slots[i].keep { continue }
+        shown[i] = false
+        fs_trim_dividers(slots, mut shown)
+    }
+    // Pass 2: if still over budget, hide `keep` slots from the end so the bar never overflows.
+    let k = n
+    while k > 0u64 && fs_span(slots, shown.view_of(), slot_sz, gap) > target {
+        k -= 1u64
+        if !shown[k] { continue }
+        shown[k] = false
+        fs_trim_dividers(slots, mut shown)
+    }
+    if target < 0.0 {
+        for j in 0u64..n { shown[j] = false }
+    }
+
+    // Build visible list and locate first hidden non-divider slot.
+    let vis: Vec<u32> = []
+    let hid: Vec<u32> = []
+    let more_at: Option<u32> = .None
+    for j in 0u64..n {
+        if shown[j] {
+            vis.push(j.to_u32())
+        } else if !(slots[j].kind is .Divider) {
+            if more_at is .None { more_at = .Some(vis.len().to_u32()) }
+            hid.push(j.to_u32())
+        }
+    }
+
+    // If the active tool was hidden, swap it into the last visible non-keep item slot (or last item).
+    if !active.is_empty() && !vis.is_empty() {
+        let act_h: Option<u64> = .None
+        for h in 0u64..hid.len() {
+            if slots[hid[h].to_u64()].contains_key(active) {
+                act_h = .Some(h)
+                break
+            }
+        }
+        if act_h is .Some(hi) {
+            let swap_v: Option<u64> = .None
+            let v = vis.len()
+            while v > 0u64 {
+                v -= 1u64
+                let si = vis[v].to_u64()
+                if !(slots[si].kind is .Divider) && !slots[si].keep {
+                    swap_v = .Some(v)
+                    break
+                }
+            }
+            if swap_v is .None {
+                let v2 = vis.len()
+                while v2 > 0u64 {
+                    v2 -= 1u64
+                    if !(slots[vis[v2].to_u64()].kind is .Divider) {
+                        swap_v = .Some(v2)
+                        break
+                    }
+                }
+            }
+            if swap_v is .Some(vi) {
+                let displaced = vis[vi]
+                vis[vi] = hid[hi]
+                hid[hi] = displaced
+            }
+        }
+    }
+
+    if more_at is .None && !hid.is_empty() { more_at = .Some(vis.len().to_u32()) }
+    FitResult { visible: vis, hidden: hid, more_at, overflow: true }
+}
+
+/// Returns the visible slot indices in display order (11 §2.10).
+pub fn fit_slots(slots: [BarSlot], room: f64, active: str) -> Vec<u32> {
+    fit_slots_detail(slots, room, active).visible
+}
+
+// ============================================================================
+// Quick bar placement (`place_quick_bar`, 11 §4.2)
+// ============================================================================
+
+@inline
+priv fn qb_touches(a: geom.Rect, b: geom.Rect) -> bool {
+    a.x <= b.x + b.w && a.x + a.w >= b.x && a.y <= b.y + b.h && a.y + a.h >= b.y
+}
+
+priv fn qb_fits(cand: geom.Rect, safe: geom.Rect, stage: geom.Rect, sel: geom.Rect, grown: geom.Rect, avoid: [geom.Rect]) -> bool {
+    if !std.f64.is_finite(cand.x) || !std.f64.is_finite(cand.y) { return false }
+    if !safe.contains_rect(cand) || !stage.contains_rect(cand) { return false }
+    if qb_touches(cand, grown) || qb_touches(cand, sel) { return false }
+    for i in 0u64..avoid.len() {
+        let a = avoid[i]
+        if a.is_valid() && a.w > 0.0 && a.h > 0.0 && qb_touches(cand, a) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn qb_clamp_snap(ideal: f64, lo: f64, hi: f64) -> f64 {
+    let rlo = std.f64.ceil(lo)
+    let rhi = std.f64.floor(hi)
+    if rlo <= rhi {
+        ly_clamp(ly_round_half_up(ideal), rlo, rhi)
+    } else {
+        ly_clamp(ideal, lo, hi)
+    }
+}
+
+priv fn qb_side_order(last: Side) -> [Side; 5] {
+    [last, .Below, .Above, .Right, .Left]
+}
+
+priv fn qb_primary_cand(side: Side, grown: geom.Rect, safe: geom.Rect, bar_w: f64, bar_h: f64) -> geom.Rect {
+    let x_lo = safe.x
+    let x_hi = safe.x + safe.w - bar_w
+    let y_lo = safe.y
+    let y_hi = safe.y + safe.h - bar_h
+    match side {
+        .Below => geom.Rect {
+            x: qb_clamp_snap(grown.cx() - bar_w * 0.5, x_lo, x_hi),
+            y: std.f64.ceil(grown.bottom() + QUICK_BAR_GAP),
+            w: bar_w, h: bar_h,
+        },
+        .Above => geom.Rect {
+            x: qb_clamp_snap(grown.cx() - bar_w * 0.5, x_lo, x_hi),
+            y: std.f64.floor(grown.y - QUICK_BAR_GAP - bar_h),
+            w: bar_w, h: bar_h,
+        },
+        .Right => geom.Rect {
+            x: std.f64.ceil(grown.right() + QUICK_BAR_GAP),
+            y: qb_clamp_snap(grown.cy() - bar_h * 0.5, y_lo, y_hi),
+            w: bar_w, h: bar_h,
+        },
+        .Left => geom.Rect {
+            x: std.f64.floor(grown.x - QUICK_BAR_GAP - bar_w),
+            y: qb_clamp_snap(grown.cy() - bar_h * 0.5, y_lo, y_hi),
+            w: bar_w, h: bar_h,
+        },
+    }
+}
+
+/// Deterministically places the 40 px floating quick bar beside `sel` inside
+/// `stage` (inset by 12 px), never touching `sel` (grown by 16 px, 30 px below
+/// for the size pill) or any rect in `avoid` (belt, floating strip, options bar,
+/// banner, panels). Returns `.None` when no non-overlapping spot exists.
+pub fn place_quick_bar(
+    sel: geom.Rect,
+    stage: geom.Rect,
+    avoid: [geom.Rect],
+    bar_w: f64,
+    last: Side,
+) -> Option<Placed> {
+    place_quick_bar_h(sel, stage, avoid, bar_w, QUICK_BAR_H, last)
+}
+
+/// Same as `place_quick_bar` with an explicit `bar_h`.
+pub fn place_quick_bar_h(
+    sel: geom.Rect,
+    stage: geom.Rect,
+    avoid: [geom.Rect],
+    bar_w: f64,
+    bar_h: f64,
+    last: Side,
+) -> Option<Placed> {
+    if !sel.is_valid() || !stage.is_valid() { return .None }
+    if !std.f64.is_finite(bar_w) || !std.f64.is_finite(bar_h) || bar_w <= 0.0 || bar_h <= 0.0 { return .None }
+    let safe = geom.Rect {
+        x: stage.x + QUICK_BAR_STAGE_INSET,
+        y: stage.y + QUICK_BAR_STAGE_INSET,
+        w: stage.w - QUICK_BAR_STAGE_INSET * 2.0,
+        h: stage.h - QUICK_BAR_STAGE_INSET * 2.0,
+    }
+    if !safe.is_valid() || safe.w < bar_w || safe.h < bar_h { return .None }
+    let grown = geom.Rect {
+        x: sel.x - QUICK_BAR_SEL_PAD,
+        y: sel.y - QUICK_BAR_SEL_PAD,
+        w: sel.w + QUICK_BAR_SEL_PAD * 2.0,
+        h: sel.h + QUICK_BAR_SEL_PAD + QUICK_BAR_SEL_PAD_BOTTOM,
+    }
+    if !grown.is_valid() { return .None }
+
+    let order = qb_side_order(last)
+
+    // Pass 1: exact centered-on-R, clamped-into-S candidate on each side (last side first).
+    for i in 0u64..5u64 {
+        let side = order[i]
+        if i > 0u64 && side == last { continue }
+        let cand = qb_primary_cand(side, grown, safe, bar_w, bar_h)
+        if qb_fits(cand, safe, stage, sel, grown, avoid) {
+            return .Some(Placed { x: cand.x, y: cand.y, side })
+        }
+    }
+
+    // Pass 2: slide along the side axis past blocking `avoid` rects (e.g. a floating strip),
+    // picking the valid position closest to the centered ideal (tie-break: smaller coordinate).
+    for i in 0u64..5u64 {
+        let side = order[i]
+        if i > 0u64 && side == last { continue }
+        let base = qb_primary_cand(side, grown, safe, bar_w, bar_h)
+        let horiz = side is .Below || side is .Above
+        let ideal = if horiz { grown.cx() - bar_w * 0.5 } else { grown.cy() - bar_h * 0.5 }
+        let best_ok = false
+        let best_dist = 1.0e30
+        let best_coord = 0.0
+        for ai in 0u64..avoid.len() {
+            let a = avoid[ai]
+            if !a.is_valid() || a.w <= 0.0 || a.h <= 0.0 { continue }
+            let opts: [f64; 2] = if horiz {
+                [std.f64.floor(a.x - QUICK_BAR_GAP - bar_w), std.f64.ceil(a.right() + QUICK_BAR_GAP)]
+            } else {
+                [std.f64.floor(a.y - QUICK_BAR_GAP - bar_h), std.f64.ceil(a.bottom() + QUICK_BAR_GAP)]
+            }
+            for oi in 0u64..2u64 {
+                let c = opts[oi]
+                let cand = if horiz {
+                    geom.Rect { x: c, y: base.y, w: bar_w, h: bar_h }
+                } else {
+                    geom.Rect { x: base.x, y: c, w: bar_w, h: bar_h }
+                }
+                if qb_fits(cand, safe, stage, sel, grown, avoid) {
+                    let d = std.f64.abs(c - ideal)
+                    if !best_ok || d < best_dist || (d == best_dist && c < best_coord) {
+                        best_ok = true
+                        best_dist = d
+                        best_coord = c
+                    }
+                }
+            }
+        }
+        if best_ok {
+            return if horiz {
+                .Some(Placed { x: best_coord, y: base.y, side })
+            } else {
+                .Some(Placed { x: base.x, y: best_coord, side })
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "commands.layout default_layout Essentials matches today's belt + 5th cell and all keys resolve" {
+    let cmds = all_command_meta()
+    let bases = all_work_bases()
+    let kits: [Toolkit; 2] = [.Essentials, .Full]
+    for bi in 0u64..6u64 {
+        for ki in 0u64..2u64 {
+            let l = default_layout(bases[bi], kits[ki])
+            assert validate_layout(l) is .Ok(_)
+            for si in 0u64..l.belt_slots.len() {
+                let sl = l.belt_slots[si]
+                for xi in 0u64..sl.keys.len() {
+                    let .Some(ci) = find_command_in(cmds.view_of(), sl.keys[xi]) else { assert false; continue }
+                    // All 4 editor-mode Essentials belts contain only currently shipped tools.
+                    if kits[ki] is .Essentials && bases[bi].is_editor_mode() {
+                        assert cmds[ci].shipped
+                    }
+                }
+            }
+            for si in 0u64..l.strip_slots.len() {
+                let sl = l.strip_slots[si]
+                for xi in 0u64..sl.keys.len() {
+                    assert find_command_in(cmds.view_of(), sl.keys[xi]) is .Some(_)
+                }
+            }
+        }
+    }
+
+    // Exact slot counts matching apps/editor/view_shell.blood.
+    let de = default_layout(.Design, .Essentials)
+    assert de.belt_slots.len() == 9u64 && de.belt is .Wide && de.strip is .Off
+    assert de.belt_slots[0u64].keys.len() == 4u64
+    assert de.belt_slots[2u64].keys.len() == 7u64
+    assert de.belt_slots[8u64].active_key() == "ui.actions"
+
+    let pe = default_layout(.Photo, .Essentials)
+    assert pe.belt_slots.len() == 12u64
+    assert pe.belt_slots[0u64].keys.len() == 3u64 // no DirectSelect in Photo
+    assert pe.belt_slots[6u64].keys.len() == 3u64 // SpotHeal, Heal, CloneStamp
+    assert pe.belt_slots[10u64].active_key() == "ui.color_chip"
+    assert pe.belt_slots[11u64].active_key() == "ui.actions"
+
+    let ve = default_layout(.Vector, .Essentials)
+    assert ve.belt_slots.len() == 9u64
+    assert ve.belt_slots[0u64].keys.len() == 5u64
+    assert ve.belt_slots[1u64].keys.len() == 2u64
+    assert ve.belt_slots[4u64].keys.len() == 3u64
+
+    let ce = default_layout(.Code, .Essentials)
+    assert ce.belt_slots.len() == 7u64
+    assert ce.belt_slots[0u64].keys.len() == 3u64
+    assert ce.belt_slots[4u64].active_key() == "ui.ready_stepper"
+    assert ce.belt_slots[5u64].active_key() == "code.copy"
+
+    // 5th mode cell width tokens.
+    assert BELT_MODE_CELLS == 5u32
+    assert BELT_MODES_W == 169.0
+    assert BELT_WIDE_W == BELT_TOOLS_W + BELT_MODES_W
+    assert BELT_QUICK_W == BELT_QUICK_TOOLS_W + BELT_MODES_W
+    assert BELT_COMPACT_W == BELT_COMPACT_TOOLS_W + BELT_MODES_W
+
+    // Photo Full strip = 20 slots + 3 dividers = 850 px in 1 column (11 §2.6).
+    let pf = default_layout(.Photo, .Full)
+    assert pf.strip_slots.len() == 23u64
+    assert strip_needed_height(pf.strip_slots.view_of(), 1u32, true, true) == 850.0
+    assert pf.belt_slots.len() == 6u64
+
+    // Presets and built-ins are valid and clean.
+    let bi = builtin_workspaces()
+    assert bi.len() == 6u64
+    for i in 0u64..bi.len() { assert bi[i].builtin && !bi[i].is_dirty() }
+    let pr = preset_workspaces()
+    assert pr.len() == 2u64
+    for i in 0u64..pr.len() {
+        assert !pr[i].builtin && validate_layout(pr[i].live) is .Ok(_)
+    }
+}
+
+test "commands.layout shell_insets @ 1440, 1280, 1024, 900, 640, traffic lights, menu bar, filmstrip" {
+    let pe = default_layout(.Photo, .Essentials)
+    let pf = default_layout(.Photo, .Full)
+    let pf1 = pf.clone(); pf1.strip_cols = .One
+    let pf2 = pf.clone(); pf2.strip_cols = .Two
+    let vf = default_layout(.Vector, .Full)
+
+    // 1440 x 900 (11 §2.3).
+    let e14 = shell_insets(pe, 1440.0, 900.0)
+    assert e14.left == 298.0 && e14.top == 0.0 && e14.right == 241.0
+    assert e14.stage_w == 901.0 && e14.stage_h == 900.0 && e14.right_x == 1199.0
+    assert e14.belt_x == 412.0 && e14.belt_y == 840.0 && e14.belt_w == 616.0 && e14.belt_h == 48.0
+    assert e14.belt_mode_cells == 5u32 && !e14.options_docked && !e14.pstrip && e14.cols == 0u32
+
+    let f14 = shell_insets(pf, 1440.0, 900.0)
+    assert f14.cols == 1u32 && f14.strip_docked
+    assert f14.dock_right == 298.0
+    assert f14.options_docked && f14.options_x == 298.0 && f14.options_y == 0.0 && f14.options_w == 860.0 && f14.options_h == 37.0
+    assert f14.strip_x == 298.0 && f14.strip_y == 37.0 && f14.strip_w == 41.0 && f14.strip_h == 863.0
+    assert f14.pstrip && f14.pstrip_x == 1158.0 && f14.pstrip_w == 41.0
+    assert f14.left == 339.0 && f14.top == 37.0 && f14.stage_w == 819.0 && f14.stage_h == 863.0
+    assert f14.belt_x == 522.0 && f14.belt_y == 840.0 && f14.belt_w == 397.0
+
+    let f14_2 = shell_insets(pf2, 1440.0, 900.0)
+    assert f14_2.cols == 2u32 && f14_2.left == 371.0 && f14_2.stage_w == 787.0 && f14_2.stage_h == 863.0
+
+    // Vector Full (25 slots) picks 2 columns at 1440 x 900.
+    let v14 = shell_insets(vf, 1440.0, 900.0)
+    assert v14.cols == 2u32 && v14.left == 371.0 && v14.stage_w == 787.0
+
+    // 24 px Auto-column hysteresis: 850 + 24 = 874 > 863, so prev_cols=2 stays 2 at 900, returns to 1 at 920.
+    assert shell_insets_with(pf, 1440.0, 900.0, ShellEnv { prev_cols: 2u32 }).cols == 2u32
+    assert shell_insets_with(pf, 1440.0, 920.0, ShellEnv { prev_cols: 2u32 }).cols == 1u32
+
+    // 1280 x 800 (11 §2.4).
+    let e12 = shell_insets(pe, 1280.0, 800.0)
+    assert e12.left == 298.0 && e12.stage_w == 741.0 && e12.stage_h == 800.0 && e12.right_x == 1039.0
+    assert e12.belt_x == 332.0 && e12.belt_w == 616.0 && e12.belt_y == 740.0
+
+    let f12_1 = shell_insets(pf1, 1280.0, 800.0)
+    assert f12_1.left == 339.0 && f12_1.stage_w == 659.0 && f12_1.stage_h == 763.0
+    assert f12_1.options_x == 298.0 && f12_1.options_w == 700.0 && f12_1.pstrip_x == 998.0
+    assert f12_1.belt_x == 442.0 && f12_1.belt_w == 397.0
+
+    let f12 = shell_insets(pf, 1280.0, 800.0)
+    assert f12.cols == 2u32 && f12.left == 371.0 && f12.stage_w == 627.0 && f12.stage_h == 763.0
+    assert f12.belt_x == 442.0 && f12.belt_w == 397.0 && f12.pstrip_x == 998.0
+
+    // 1024 x 768 give-way ladder (11 §2.5): floating 1-col strip, no panel strip, 485 stage.
+    let f10 = shell_insets(pf, 1024.0, 768.0)
+    assert !f10.pstrip && f10.cols == 1u32 && !f10.strip_docked && f10.strip_visible && f10.stage_w == 485.0
+    let e10 = shell_insets(pe, 1024.0, 768.0)
+    assert e10.belt_compact && e10.belt_w == 453.0
+
+    // 900 x 1200 and 640 x 900 (11 §2.5).
+    let f9 = shell_insets(pf, 900.0, 1200.0)
+    assert f9.narrow && f9.left == 0.0 && f9.right == 0.0 && f9.stage_w == 900.0
+    assert !f9.options_docked && f9.options_y == 60.0 && f9.options_h == 40.0
+    assert f9.strip_visible && !f9.strip_docked && f9.cols == 1u32
+    assert f9.strip_x == 8.0 && f9.strip_y == 108.0 && f9.strip_w == 40.0 && f9.strip_h == 1020.0
+    assert f9.belt_w == 397.0 && f9.belt_y == 1144.0
+    let e9 = shell_insets(pe, 900.0, 1200.0)
+    assert e9.belt_w == 616.0 && !e9.strip_visible
+    let f6 = shell_insets(pf, 640.0, 900.0)
+    assert f6.narrow && !f6.strip_visible && f6.cols == 0u32
+
+    // Windows/Linux in-window menu bar (--bd-view-t = 28 or 65).
+    let me = shell_insets_with(pe, 1440.0, 900.0, ShellEnv { menu_bar: true })
+    assert me.menubar_h == 28.0 && me.top == 28.0 && me.stage_h == 872.0
+    let mf = shell_insets_with(pf, 1440.0, 900.0, ShellEnv { menu_bar: true })
+    assert mf.menubar_h == 28.0 && mf.options_y == 28.0 && mf.top == 65.0 && mf.stage_h == 835.0
+
+    // macOS traffic lights (ignores in-window menu bar; keeps dock_right at 298).
+    let mac = shell_insets_with(pf, 1440.0, 900.0, ShellEnv { traffic_lights: true, menu_bar: true })
+    assert mac.menubar_h == 0.0 && mac.title_strip_h == 28.0 && mac.left_dock_top_pad == 28.0
+    assert mac.dock_right == 298.0 && mac.options_docked && mac.options_x == 298.0 && mac.topbar_left_inset == 88.0
+    let mac_fl = shell_insets_with(pf, 1440.0, 900.0, ShellEnv { traffic_lights: true, floating_panels: true })
+    assert !mac_fl.options_docked && mac_fl.options_y == 36.0 && mac_fl.strip_y == 36.0 && mac_fl.left_dock_y == 36.0
+    let mac_min = shell_insets_with(pf, 1440.0, 900.0, ShellEnv { traffic_lights: true, minimized: true })
+    assert !mac_min.options_docked && mac_min.options_y == 36.0 && mac_min.strip_y == 92.0
+    let web_min = shell_insets_with(pf, 1440.0, 900.0, ShellEnv { minimized: true })
+    assert web_min.strip_y == 68.0
+
+    // Right-side docked strip.
+    let pfr = pf.clone(); pfr.strip = .Right
+    let r14 = shell_insets(pfr, 1440.0, 900.0)
+    assert r14.left == 298.0 && r14.strip_x == 1117.0 && r14.stage_w == 819.0
+
+    // Develop: 397 px belt sits exactly 12 px above 104 px filmstrip, reserves content_bottom & traffic lights.
+    let dv = default_layout(.Develop, .Essentials)
+    let d14 = shell_insets_with(dv, 1440.0, 900.0, ShellEnv { traffic_lights: true })
+    assert d14.left == 241.0 && d14.right == 305.0 && d14.top == 48.0 && d14.topbar_left_inset == 88.0
+    assert d14.filmstrip_h == 104.0 && d14.filmstrip_y == 796.0
+    assert d14.belt_w == 397.0 && d14.belt_y == 736.0 && d14.belt_y + d14.belt_h + 12.0 == d14.filmstrip_y
+    assert d14.content_bottom == 176.0
+    let d_col = shell_insets_with(dv, 1440.0, 900.0, ShellEnv { filmstrip_h: 28.0 })
+    assert d_col.filmstrip_y == 872.0 && d_col.belt_y == 812.0
+    let d_layer = shell_insets_with(dv, 1440.0, 900.0, ShellEnv { filmstrip_h: 0.0 })
+    assert d_layer.filmstrip_h == 0.0 && d_layer.belt_y == 840.0
+    let d_1100 = shell_insets(dv, 1100.0, 800.0)
+    assert !d_1100.left_on && d_1100.left == 0.0 && d_1100.right_on
+
+    // Belt right-edge anchor keeps switcher under pointer.
+    assert belt_anchor_x(412.0, 616.0, 397.0) + 397.0 == 412.0 + 616.0
+}
+
+test "commands.layout fit_slots preserves keep, swaps active, and never overflows" {
+    let slots: Vec<BarSlot> = [
+        BarSlot.item("tool.move"),
+        BarSlot.item("tool.frame"),
+        BarSlot.item("tool.rect"),
+        BarSlot.divider(),
+        BarSlot.item("tool.pen"),
+        BarSlot.item("tool.text"),
+        BarSlot.keep_item("ui.actions"),
+    ]
+    // All fit: 3*32 + 2*2 + 9 + 3*32 + 2*2 = 209.
+    let full = fit_slots_detail(slots.view_of(), 220.0, "")
+    assert !full.overflow && full.visible.len() == 7u64 && full.hidden.is_empty() && full.more_at is .None
+
+    // Tight: room 140 -> target 106 -> keeps ui.actions (idx 6) and drops from end.
+    let tight = fit_slots_detail(slots.view_of(), 140.0, "")
+    assert tight.overflow && tight.more_at is .Some(_)
+    let has_keep = false
+    for i in 0u64..tight.visible.len() { if tight.visible[i] == 6u32 { has_keep = true } }
+    assert has_keep
+
+    // Active hidden tool takes the last visible non-keep slot while keeping ui.actions.
+    let act = fit_slots_detail(slots.view_of(), 140.0, "tool.text")
+    let has_text = false
+    let has_act_keep = false
+    for i in 0u64..act.visible.len() {
+        if act.visible[i] == 5u32 { has_text = true }
+        if act.visible[i] == 6u32 { has_act_keep = true }
+    }
+    assert has_text && has_act_keep
+
+    // Tiny room hides everything cleanly.
+    let zero = fit_slots(slots.view_of(), 10.0, "tool.move")
+    assert zero.is_empty()
+}
+
+test "commands.layout place_quick_bar 500 seeded cases zero overlap and deterministic" {
+    let sides: [Side; 4] = [.Below, .Above, .Right, .Left]
+    let placed_count: u32 = 0u32
+    let none_count: u32 = 0u32
+    let seed: u32 = 0x51a7_c0deu32
+
+    for case_i in 0u32..500u32 {
+        seed = geom.pcg1d(seed ^ geom.pcg1d(case_i))
+        let r0 = geom.pcg1d(seed)
+        let r1 = geom.pcg1d(r0)
+        let r2 = geom.pcg1d(r1)
+        let r3 = geom.pcg1d(r2)
+        let r4 = geom.pcg1d(r3)
+        let r5 = geom.pcg1d(r4)
+        let r6 = geom.pcg1d(r5)
+        let r7 = geom.pcg1d(r6)
+        let r8 = geom.pcg1d(r7)
+        seed = r8
+
+        let sx = (r0 % 380u32).to_f64()
+        let sy = (r1 % 70u32).to_f64()
+        let sw = 240.0 + (r2 % 1200u32).to_f64()
+        let sh = 200.0 + (r3 % 900u32).to_f64()
+        let stage = geom.Rect { x: sx, y: sy, w: sw, h: sh }
+
+        // Selection includes fractional coordinates, off-edge boxes, tiny/line, and huge boxes.
+        let sel_x = sx - 80.0 + (r4 % (sw.to_u32() + 120u32)).to_f64() + 0.25 * (r4 % 4u32).to_f64()
+        let sel_y = sy - 60.0 + (r5 % (sh.to_u32() + 100u32)).to_f64() + 0.5 * (r5 % 2u32).to_f64()
+        let sel_w = (r6 % 620u32).to_f64()
+        let sel_h = (r7 % 520u32).to_f64()
+        let sel = geom.Rect { x: sel_x, y: sel_y, w: sel_w, h: sel_h }
+        let bar_w = 160.0 + (r8 % 280u32).to_f64()
+        let last = sides[(case_i % 4u32).to_u64()]
+
+        // Realistic obstacles: belt, floating options bar, optional floating strip, optional banner.
+        let avoid: Vec<geom.Rect> = []
+        let bw = if (r0 & 1u32) == 0u32 { 397.0 } else { 616.0 }
+        let bwx = geom.min_f64(bw, geom.max_f64(80.0, sw - 16.0))
+        avoid.push(geom.Rect { x: sx + (sw - bwx) * 0.5, y: sy + sh - 60.0, w: bwx, h: 48.0 })
+        if (r1 & 1u32) == 0u32 {
+            let ow = geom.min_f64(360.0, geom.max_f64(80.0, sw - 24.0))
+            avoid.push(geom.Rect { x: sx + (sw - ow) * 0.5, y: sy + 12.0, w: ow, h: 40.0 })
+        }
+        if (r2 & 3u32) == 0u32 {
+            avoid.push(geom.Rect { x: sx + 12.0, y: sy + 12.0, w: 40.0, h: geom.max_f64(40.0, sh - 84.0) })
+        }
+        if (r3 & 3u32) == 0u32 {
+            avoid.push(geom.Rect { x: sx, y: sy, w: sw, h: 32.0 })
+        }
+        if (r4 & 3u32) == 0u32 {
+            avoid.push(geom.Rect { x: sx + sw - 260.0, y: sy + 60.0, w: 240.0, h: 200.0 })
+        }
+
+        let res1 = place_quick_bar(sel, stage, avoid.view_of(), bar_w, last)
+        let res2 = place_quick_bar(sel, stage, avoid.view_of(), bar_w, last)
+        assert res1 == res2
+
+        if res1 is .Some(p) {
+            placed_count += 1u32
+            let pr = p.rect(bar_w)
+            let safe = geom.Rect { x: sx + 12.0, y: sy + 12.0, w: sw - 24.0, h: sh - 24.0 }
+            let grown = geom.Rect { x: sel.x - 16.0, y: sel.y - 16.0, w: sel.w + 32.0, h: sel.h + 46.0 }
+            assert stage.contains_rect(pr)
+            assert safe.contains_rect(pr)
+            assert !pr.intersects(sel)
+            assert !pr.intersects(grown)
+            for ai in 0u64..avoid.len() {
+                assert !pr.intersects(avoid[ai])
+            }
+        } else {
+            none_count += 1u32
+        }
+    }
+    // Ensure the seeded suite exercises both placed and no-room outcomes.
+    assert placed_count >= 100u32
+    assert none_count >= 20u32
+
+    // Last-side stickiness: when both Below and Above fit, `last = .Above` stays Above.
+    let st = geom.Rect { x: 0.0, y: 0.0, w: 900.0, h: 800.0 }
+    let box = geom.Rect { x: 350.0, y: 300.0, w: 200.0, h: 120.0 }
+    let pa = place_quick_bar(box, st, [], 260.0, .Above)
+    assert pa is .Some(_)
+    if pa is .Some(p) { assert p.side is .Above }
+    let pb = place_quick_bar(box, st, [], 260.0, .Below)
+    if pb is .Some(p) { assert p.side is .Below }
+
+    // Invalid inputs return None.
+    assert place_quick_bar(box, st, [], 0.0, .Below) is .None
+    assert place_quick_bar(box, st, [], -10.0, .Below) is .None
+    assert place_quick_bar(geom.Rect.empty(), st, [], 200.0, .Below) is .None
+}

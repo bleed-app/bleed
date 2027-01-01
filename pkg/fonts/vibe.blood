@@ -1,0 +1,3802 @@
+/// Pure-Blood `BDFV` v1 font-vibe binary index, natural-language vibe search,
+/// 32-D int8 embedding + 16-D axis similarity, 2D Vibe Compass / UMAP projection,
+/// offline RGBA screenshot-to-font matching, design-aware matching, contrastive
+/// pairing, clash detection, and agent JSON inspection.
+namespace fonts
+
+// ---------------------------------------------------------------------------
+// BDFV v1 format constants & font flags
+// ---------------------------------------------------------------------------
+
+/// Little-endian magic bytes `"BDFV"` at offset `0..4`.
+pub const BDFV_MAGIC: u32 = 0x5646_4442u32
+/// Supported `BDFV` binary format version.
+pub const BDFV_VERSION: u16 = 1u16
+/// Number of semantic style axes per font record.
+pub const VIBE_AXES: u64 = 16u64
+/// Dimensionality of the quantized `i8` style embedding.
+pub const VIBE_EMB_DIM: u64 = 32u64
+
+/// Font record flag: metrics/embedding derived from a real rendered specimen.
+pub const VF_REAL_RENDER: u16 = 1u16
+/// Font record flag: supports tabular numerals (`tnum`).
+pub const VF_HAS_TNUM: u16 = 2u16
+/// Font record flag: supports standard/coding ligatures (`liga`).
+pub const VF_HAS_LIGA: u16 = 4u16
+/// Font record flag: supports optical sizing (`opsz`).
+pub const VF_HAS_OPSZ: u16 = 8u16
+/// Font record flag: reliable workhorse for dense UI text.
+pub const VF_WORKHORSE_UI: u16 = 16u16
+/// Font record flag: reliable workhorse for long-form body prose.
+pub const VF_WORKHORSE_BODY: u16 = 32u16
+/// Font record flag: suited primarily for large display sizes.
+pub const VF_DISPLAY_ONLY: u16 = 64u16
+/// Font record flag: ubiquitous default often overused in generated designs.
+pub const VF_OVERUSED_AI_DEFAULT: u16 = 128u16
+/// Font record flag: includes Cyrillic coverage.
+pub const VF_HAS_CYRILLIC: u16 = 256u16
+/// Font record flag: includes CJK coverage.
+pub const VF_HAS_CJK: u16 = 512u16
+/// Font record flag: pixel / bitmap letterforms.
+pub const VF_IS_PIXEL: u16 = 1024u16
+/// Font record flag: stencil / cut-bridge letterforms.
+pub const VF_IS_STENCIL: u16 = 2048u16
+/// Font record flag: unicase / all-caps only (no distinct lowercase).
+pub const VF_IS_ALL_CAPS: u16 = 4096u16
+
+priv const VB_HEADER_SIZE: u64 = 32u64
+priv const VB_FONT_REC_SIZE: u64 = 76u64
+priv const VB_VOCAB_REC_SIZE: u64 = 56u64
+priv const VB_SQRT2: f32 = 1.41421356f32
+
+/// Exact 64-bit FNV-1a hash of `s`'s UTF-8 bytes (`offset = 0xcbf29ce484222325`,
+/// `prime = 0x100000001b3`), matching `BDFV` v1 `id_hash`.
+@overflow(wrap)
+pub fn fnv1a_id(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let prime: u64 = 0x0000_0100_0000_01b3u64
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ s.byte(i).to_u64()) * prime
+        i += 1u64
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Public data structures
+// ---------------------------------------------------------------------------
+
+/// Decoded `BDFV` v1 record for one font family.
+@derive(Copy, Eq, Show)
+pub struct FontVibe {
+    pub id_hash: u64
+    pub tier: u8
+    pub subclass: FontSubclass
+    pub flags: u16
+    pub map_x: f32
+    pub map_y: f32
+    pub quality: u8
+    pub weight_count: u8
+    pub axes: [u8; 16]
+    pub geom8: [u8; 8]
+    pub emb: [i8; 32]
+}
+
+/// Decoded `BDFV` v1 vocabulary term (1, 2, or 3 lowercase words).
+@derive(Eq, Show)
+pub struct VibeVocab {
+    pub term: str
+    pub weight: f32
+    pub subclass_hint: u8
+    pub axis_delta: [i8; 16]
+    pub emb: [i8; 32]
+}
+
+/// Query and facet parameters for `VibeIndex.search`.
+@derive(Eq, Show)
+pub struct VibeQuery {
+    pub text: str = ""
+    pub role: FontRole = .Any
+    pub min_tier: u8 = 2u8
+    pub category: FontCategory = .All
+    pub subclass: Option<FontSubclass> = .None
+    pub variable_only: bool = false
+    pub exclude_overused: bool = false
+    pub anchor_family: str = ""
+    pub nudges: [f32; 16] = [0.0f32; 16]
+    pub limit: u64 = 40u64
+}
+
+/// Ranked search/similarity/match result referencing `FontCatalog.entries[cat_idx]`.
+@derive(Eq, Show)
+pub struct VibeHit {
+    pub cat_idx: u64
+    pub name: str
+    pub score: f32
+    pub tier: u8
+    pub subclass: FontSubclass
+    pub reason: str
+    pub matched_paid: str = ""
+    pub map_x: f32 = 0.5f32
+    pub map_y: f32 = 0.5f32
+}
+
+/// Compact 2D point for the interactive UMAP / axis-pair font map.
+@derive(Copy, Eq, Show)
+pub struct MapPoint {
+    pub cat_idx: u64
+    pub x: f32
+    pub y: f32
+    pub tier: u8
+    pub subclass: FontSubclass
+    pub quality: u8
+}
+
+/// Visual cues extracted from an active canvas/frame for "Match my design".
+@derive(Eq, Show)
+pub struct DesignFontHint {
+    pub dark: bool = true
+    pub avg_radius: f32 = 8.0f32
+    pub accent_chroma: f32 = 0.1f32
+    pub warm_palette: bool = false
+    pub density: f32 = 0.4f32
+    pub genre: str = "app-ui"
+    pub existing_fonts: Vec<str> = []
+    pub role: FontRole = .Display
+}
+
+/// Request parameters for Fontjoy-style contrastive pairing (`VibeIndex.pair`).
+@derive(Eq, Show)
+pub struct PairRequest {
+    pub lock_display: str = ""
+    pub lock_body: str = ""
+    pub lock_mono: str = ""
+    pub vibe: str = ""
+    pub genre: str = ""
+    pub contrast: f32 = 0.65f32
+    pub seed: u32 = 0u32
+    pub min_tier: u8 = 2u8
+    pub limit: u64 = 8u64
+}
+
+/// Scored display + body + mono font pairing.
+@derive(Eq, Show)
+pub struct FontPairing {
+    pub display: str
+    pub body: str
+    pub mono: str
+    pub score: f32
+    pub contrast: f32
+    pub harmony: f32
+    pub label: str
+    pub curated: bool
+}
+
+/// In-memory `BDFV` v1 font-vibe index.
+pub struct VibeIndex {
+    pub loaded: bool
+    pub has_ml: bool
+    pub records: Vec<FontVibe>
+    pub by_hash: Map<u64, u64>
+    pub vocab: Vec<VibeVocab>
+    pub vocab_map: Map<str, u64>
+}
+
+// ---------------------------------------------------------------------------
+// Small numeric & text helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn vb_finite(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+@inline
+priv fn vb_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    let v = if std.f32.is_finite(x) { x } else { lo }
+    std.f32.clamp(v, lo, hi)
+}
+
+@inline
+priv fn vb_u8_to_i8_clamped(b: u8) -> i8 {
+    if b == 128u8 { -127i8 } else { b.to_i8() }
+}
+
+@inline
+priv fn vb_axis_norm(v: u8) -> f32 {
+    let d = v.to_f32() - 128.0f32
+    if d < -127.0f32 { -1.0f32 } else { d / 127.0f32 }
+}
+
+@inline
+priv fn vb_map_u8(val: f32, lo: f32, hi: f32) -> u8 {
+    let t = vb_clamp((val - lo) / (hi - lo), 0.0f32, 1.0f32)
+    std.f32.round(t * 255.0f32).to_u8()
+}
+
+@inline
+priv fn vb_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn vb_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 128u8 {
+            if b >= 'A' && b <= 'Z' {
+                out.push_byte(b + 32u8)
+            } else {
+                out.push_byte(b)
+            }
+            i += 1u64
+        } else {
+            let step: u64 = if (b & 0xe0u8) == 0xc0u8 {
+                2u64
+            } else if (b & 0xf0u8) == 0xe0u8 {
+                3u64
+            } else if (b & 0xf8u8) == 0xf0u8 {
+                4u64
+            } else {
+                1u64
+            }
+            let end = if i + step <= n { i + step } else { n }
+            out.push_str_range(s, i, end - i)
+            i = end
+        }
+    }
+    out.finish()
+}
+
+priv fn vb_is_word_sep(b: u8) -> bool {
+    b == ' ' || b == '-' || b == '_' || b == '/' || b == '.'
+}
+
+priv fn vb_has_word_prefix(hay: str, needle: str) -> bool {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0u64 || nlen > hlen { return false }
+    let i: u64 = 0u64
+    while i + nlen <= hlen {
+        if i == 0u64 || vb_is_word_sep(hay.byte(i - 1u64)) {
+            let j: u64 = 0u64
+            let ok = true
+            while j < nlen {
+                if vb_ascii_lower(hay.byte(i + j)) != needle.byte(j) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Fast `i32` dot product over two 32-D `i8` embeddings (max `|dot| = 516,128`).
+@inline
+priv fn vb_dot_i8_32(a: [i8; 32], b: [i8; 32]) -> i32 {
+    let acc: i32 = 0i32
+    let i: u64 = 0u64
+    while i < 32u64 {
+        acc += a[i].to_i32() * b[i].to_i32()
+        i += 1u64
+    }
+    acc
+}
+
+@inline
+priv fn vb_cosine_i8_32(a: [i8; 32], a_norm_sq: i32, b: [i8; 32]) -> f32 {
+    if a_norm_sq <= 0i32 { return 0.0f32 }
+    let dot: i32 = 0i32
+    let b_sq: i32 = 0i32
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let ai = a[i].to_i32()
+        let bi = b[i].to_i32()
+        dot += ai * bi
+        b_sq += bi * bi
+        i += 1u64
+    }
+    if b_sq <= 0i32 { return 0.0f32 }
+    let denom = std.f32.sqrt(a_norm_sq.to_f32() * b_sq.to_f32())
+    if denom <= 0.0001f32 { 0.0f32 } else { vb_clamp(dot.to_f32() / denom, -1.0f32, 1.0f32) }
+}
+
+priv fn vb_quantize_emb(src: [f32; 32]) -> ([i8; 32], i32) {
+    let sq: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let v = vb_finite(src[i], 0.0f32)
+        sq += v * v
+        i += 1u64
+    }
+    let out: [i8; 32] = [0i8; 32]
+    if sq <= 1.0e-8f32 {
+        return (out, 0i32)
+    }
+    let inv = 127.0f32 / std.f32.sqrt(sq)
+    let norm_sq: i32 = 0i32
+    let k: u64 = 0u64
+    while k < 32u64 {
+        let q = std.f32.round(vb_clamp(vb_finite(src[k], 0.0f32) * inv, -127.0f32, 127.0f32)).to_i32()
+        let qc = if q < -127i32 { -127i32 } else if q > 127i32 { 127i32 } else { q }
+        out[k] = qc.to_i8()
+        norm_sq += qc * qc
+        k += 1u64
+    }
+    (out, norm_sq)
+}
+
+@overflow(wrap)
+priv fn vb_hash_jitter(seed: u32, a: u64, b: u64) -> f32 {
+    if seed == 0u32 { return 0.0f32 }
+    let x: u64 = (seed.to_u64() * 0x9e37_79b9_7f4a_7c15u64) ^ (a * 0xbf58_476d_1ce4_e5b9u64) ^ (b * 0x94d0_49bb_1331_11ebu64)
+    x = (x ^ (x >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    x = (x ^ (x >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    x = x ^ (x >> 31u64)
+    let u = (x & 0xffffu64).to_f32() / 65535.0f32
+    (u - 0.5f32) * 2.0f32
+}
+
+priv fn vb_axis_key(axis: u64) -> str {
+    if axis == 0u64 { return "warmth" }
+    if axis == 1u64 { return "sharpness" }
+    if axis == 2u64 { return "expressive" }
+    if axis == 3u64 { return "era" }
+    if axis == 4u64 { return "formality" }
+    if axis == 5u64 { return "luxury" }
+    if axis == 6u64 { return "tech" }
+    if axis == 7u64 { return "contrast" }
+    if axis == 8u64 { return "width" }
+    if axis == 9u64 { return "weight_feel" }
+    if axis == 10u64 { return "x_height" }
+    if axis == 11u64 { return "serifness" }
+    if axis == 12u64 { return "geometric" }
+    if axis == 13u64 { return "readability" }
+    if axis == 14u64 { return "retro" }
+    "brutal"
+}
+
+// ---------------------------------------------------------------------------
+// Construction, BDFV v1 loading & lookup
+// ---------------------------------------------------------------------------
+
+/// Creates an empty, unloaded `VibeIndex`.
+pub fn VibeIndex.new() -> VibeIndex {
+    VibeIndex {
+        loaded: false,
+        has_ml: false,
+        records: [],
+        by_hash: Map.new(),
+        vocab: [],
+        vocab_map: Map.new(),
+    }
+}
+
+/// Parses a `BDFV` v1 binary buffer (`fonts-vibe.bin`) with strict bounds and
+/// UTF-8 validation. Never traps on corrupt or truncated input; leaves `idx`
+/// unchanged on `.Err`. Returns the number of loaded font records.
+pub fn VibeIndex.load_bin(mut idx: VibeIndex, bytes: [u8]) -> Result<u32, str> {
+    let total = bytes.len()
+    if total < VB_HEADER_SIZE {
+        return .Err("BDFV header truncated")
+    }
+    let magic = std.bytes.load_u32_le(bytes, 0u64)
+    if magic != BDFV_MAGIC {
+        return .Err("BDFV bad magic")
+    }
+    let version = std.bytes.load_u16_le(bytes, 4u64)
+    if version != BDFV_VERSION {
+        return .Err("BDFV unsupported version")
+    }
+    let hdr_flags = std.bytes.load_u16_le(bytes, 6u64)
+    let font_count_u32 = std.bytes.load_u32_le(bytes, 8u64)
+    let emb_dim = std.bytes.load_u16_le(bytes, 12u64)
+    let axis_count = std.bytes.load_u16_le(bytes, 14u64)
+    let vocab_count_u32 = std.bytes.load_u32_le(bytes, 16u64)
+    let fonts_off = std.bytes.load_u32_le(bytes, 20u64).to_u64()
+    let vocab_off = std.bytes.load_u32_le(bytes, 24u64).to_u64()
+    let strings_off = std.bytes.load_u32_le(bytes, 28u64).to_u64()
+
+    if emb_dim != 32u16 {
+        return .Err("BDFV unexpected emb_dim")
+    }
+    if axis_count != 16u16 {
+        return .Err("BDFV unexpected axis_count")
+    }
+    if fonts_off < VB_HEADER_SIZE || fonts_off > total {
+        return .Err("BDFV fonts_off out of bounds")
+    }
+    if vocab_off < VB_HEADER_SIZE || vocab_off > total {
+        return .Err("BDFV vocab_off out of bounds")
+    }
+    if strings_off < VB_HEADER_SIZE || strings_off > total {
+        return .Err("BDFV strings_off out of bounds")
+    }
+
+    let font_count = font_count_u32.to_u64()
+    let vocab_count = vocab_count_u32.to_u64()
+
+    if font_count > (total - fonts_off) / VB_FONT_REC_SIZE {
+        return .Err("BDFV font table truncated")
+    }
+    let fonts_end = fonts_off + font_count * VB_FONT_REC_SIZE
+
+    if vocab_count > (total - vocab_off) / VB_VOCAB_REC_SIZE {
+        return .Err("BDFV vocab table truncated")
+    }
+    let vocab_end = vocab_off + vocab_count * VB_VOCAB_REC_SIZE
+
+    if vocab_count > 0u64 && font_count > 0u64 && vocab_off < fonts_end && fonts_off < vocab_end {
+        return .Err("BDFV font and vocab tables overlap")
+    }
+
+    let records: Vec<FontVibe> = Vec.with_capacity(font_count)
+    let by_hash: Map<u64, u64> = Map.with_capacity(font_count)
+
+    let i: u64 = 0u64
+    while i < font_count {
+        let base = fonts_off + i * VB_FONT_REC_SIZE
+        let id_hash = std.bytes.load_u64_le(bytes, base)
+        let tier = bytes[base + 8u64]
+        if tier > 3u8 {
+            return .Err("BDFV invalid font tier")
+        }
+        let sc_raw = bytes[base + 9u64]
+        if sc_raw > 17u8 {
+            return .Err("BDFV invalid font subclass")
+        }
+        let flags = std.bytes.load_u16_le(bytes, base + 10u64)
+        let mx_raw = std.bytes.load_u16_le(bytes, base + 12u64)
+        let my_raw = std.bytes.load_u16_le(bytes, base + 14u64)
+        let q_raw = bytes[base + 16u64]
+        let quality = if q_raw > 100u8 { 100u8 } else { q_raw }
+        let weight_count = bytes[base + 17u64]
+
+        let axes: [u8; 16] = [128u8; 16]
+        let a: u64 = 0u64
+        while a < 16u64 {
+            axes[a] = bytes[base + 20u64 + a]
+            a += 1u64
+        }
+        let geom8: [u8; 8] = [0u8; 8]
+        let g: u64 = 0u64
+        while g < 8u64 {
+            geom8[g] = bytes[base + 36u64 + g]
+            g += 1u64
+        }
+        let emb: [i8; 32] = [0i8; 32]
+        let e: u64 = 0u64
+        while e < 32u64 {
+            emb[e] = vb_u8_to_i8_clamped(bytes[base + 44u64 + e])
+            e += 1u64
+        }
+
+        let rec = FontVibe {
+            id_hash,
+            tier,
+            subclass: FontSubclass.from_u8(sc_raw),
+            flags,
+            map_x: mx_raw.to_f32() / 65535.0f32,
+            map_y: my_raw.to_f32() / 65535.0f32,
+            quality,
+            weight_count,
+            axes,
+            geom8,
+            emb,
+        }
+        by_hash.insert(id_hash, i)
+        records.push(rec)
+        i += 1u64
+    }
+
+    let strings_avail = total - strings_off
+    let vocab: Vec<VibeVocab> = Vec.with_capacity(vocab_count)
+    let vocab_map: Map<str, u64> = Map.with_capacity(vocab_count)
+
+    let vi: u64 = 0u64
+    while vi < vocab_count {
+        let base = vocab_off + vi * VB_VOCAB_REC_SIZE
+        let str_off = std.bytes.load_u32_le(bytes, base).to_u64()
+        let str_len = std.bytes.load_u16_le(bytes, base + 4u64).to_u64()
+        if str_off > strings_avail || str_len > strings_avail - str_off {
+            return .Err("BDFV vocab string out of bounds")
+        }
+        let s_start = strings_off + str_off
+        let s_end = s_start + str_len
+        let decoded = try std.text.from_utf8_slice(bytes[s_start..s_end])
+        let term = match decoded {
+            .Ok(s) => s,
+            .Err(_) => { return .Err("BDFV vocab string invalid UTF-8") },
+        }
+        let w_raw = bytes[base + 6u64]
+        let subclass_hint = bytes[base + 7u64]
+        if subclass_hint != 255u8 && subclass_hint > 17u8 {
+            return .Err("BDFV invalid vocab subclass hint")
+        }
+        let axis_delta: [i8; 16] = [0i8; 16]
+        let a: u64 = 0u64
+        while a < 16u64 {
+            axis_delta[a] = vb_u8_to_i8_clamped(bytes[base + 8u64 + a])
+            a += 1u64
+        }
+        let emb: [i8; 32] = [0i8; 32]
+        let e: u64 = 0u64
+        while e < 32u64 {
+            emb[e] = vb_u8_to_i8_clamped(bytes[base + 24u64 + e])
+            e += 1u64
+        }
+        let key = term.clone()
+        vocab_map.insert(move key, vi)
+        vocab.push(VibeVocab {
+            term,
+            weight: w_raw.to_f32() / 128.0f32,
+            subclass_hint,
+            axis_delta,
+            emb,
+        })
+        vi += 1u64
+    }
+
+    idx.records = records
+    idx.by_hash = by_hash
+    idx.vocab = vocab
+    idx.vocab_map = vocab_map
+    idx.has_ml = (hdr_flags & 1u16) != 0u16
+    idx.loaded = true
+    .Ok(font_count_u32)
+}
+
+/// Looks up a decoded `FontVibe` by exact `fonts-catalog.json` `id`.
+pub fn VibeIndex.get_for_id(idx: VibeIndex, id: str) -> Option<FontVibe> {
+    if !idx.loaded { return .None }
+    let h = fnv1a_id(id)
+    if idx.by_hash.lookup(h) is .Some(pos) {
+        if pos < idx.records.len() {
+            return .Some(idx.records[pos])
+        }
+    }
+    .None
+}
+
+/// Looks up a decoded `FontVibe` for a `FontEntry`.
+pub fn VibeIndex.get_for_entry(idx: VibeIndex, e: FontEntry) -> Option<FontVibe> {
+    idx.get_for_id(e.id)
+}
+
+// ---------------------------------------------------------------------------
+// Fallback vibe synthesis (before fonts-vibe.bin loads, or unindexed fonts)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct VbFallbackMeta {
+    subclass: FontSubclass
+    quality: u8
+}
+
+priv fn vb_build_fallback_map() -> Map<str, VbFallbackMeta> {
+    let list = curated_fallback_names()
+    let m: Map<str, VbFallbackMeta> = Map.with_capacity(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (name, sc, q) = list[i]
+        let key = normalize_name(name)
+        m.insert(move key, VbFallbackMeta { subclass: sc, quality: q })
+        i += 1u64
+    }
+    m
+}
+
+/// Representative 16-D axis defaults per subclass (0..255, 128 = neutral).
+/// Order: warmth, sharpness, expressive, era, formality, luxury, tech, contrast,
+///        width, weight_feel, x_height, serifness, geometric, readability, retro, brutal
+priv fn vb_subclass_axes(sc: FontSubclass) -> [u8; 16] {
+    match sc {
+        .NeoGrotesk =>        [108u8, 165u8, 72u8, 165u8, 165u8, 140u8, 162u8, 76u8, 128u8, 128u8, 172u8, 22u8, 142u8, 218u8, 92u8, 102u8],
+        .HumanistSans =>      [168u8, 122u8, 92u8, 142u8, 142u8, 134u8, 120u8, 98u8, 128u8, 124u8, 164u8, 30u8, 68u8, 222u8, 108u8, 82u8],
+        .GeometricSans =>     [134u8, 152u8, 118u8, 182u8, 128u8, 146u8, 164u8, 68u8, 136u8, 132u8, 156u8, 20u8, 218u8, 194u8, 96u8, 96u8],
+        .RoundedSans =>       [198u8, 42u8, 148u8, 162u8, 64u8, 106u8, 118u8, 64u8, 136u8, 140u8, 166u8, 20u8, 178u8, 182u8, 112u8, 48u8],
+        .CondensedSans =>     [116u8, 168u8, 162u8, 142u8, 146u8, 120u8, 146u8, 96u8, 38u8, 168u8, 168u8, 28u8, 138u8, 106u8, 138u8, 168u8],
+        .OldStyleSerif =>     [186u8, 132u8, 112u8, 52u8, 192u8, 184u8, 48u8, 168u8, 120u8, 112u8, 108u8, 232u8, 54u8, 206u8, 172u8, 68u8],
+        .TransitionalSerif => [156u8, 158u8, 108u8, 78u8, 194u8, 178u8, 64u8, 182u8, 124u8, 124u8, 132u8, 230u8, 86u8, 212u8, 150u8, 76u8],
+        .DidoneSerif =>       [128u8, 196u8, 182u8, 76u8, 208u8, 232u8, 62u8, 238u8, 118u8, 128u8, 118u8, 236u8, 126u8, 92u8, 154u8, 86u8],
+        .EditorialSerif =>    [188u8, 148u8, 174u8, 106u8, 162u8, 196u8, 58u8, 196u8, 116u8, 134u8, 136u8, 226u8, 72u8, 148u8, 158u8, 88u8],
+        .SlabSerif =>         [166u8, 156u8, 138u8, 102u8, 144u8, 118u8, 106u8, 104u8, 138u8, 164u8, 156u8, 216u8, 144u8, 176u8, 162u8, 138u8],
+        .DisplayExpressive => [146u8, 154u8, 222u8, 164u8, 96u8, 148u8, 132u8, 148u8, 154u8, 172u8, 138u8, 96u8, 156u8, 64u8, 146u8, 156u8],
+        .BrutalistExp =>      [92u8, 204u8, 228u8, 152u8, 104u8, 78u8, 158u8, 118u8, 176u8, 206u8, 146u8, 78u8, 152u8, 58u8, 136u8, 232u8],
+        .MonoCode =>          [96u8, 172u8, 98u8, 184u8, 144u8, 102u8, 232u8, 62u8, 134u8, 126u8, 172u8, 48u8, 168u8, 214u8, 108u8, 128u8],
+        .MonoRetroPixel =>    [118u8, 208u8, 198u8, 112u8, 88u8, 72u8, 216u8, 58u8, 132u8, 138u8, 152u8, 74u8, 198u8, 96u8, 218u8, 176u8],
+        .Script =>            [204u8, 72u8, 216u8, 68u8, 152u8, 198u8, 28u8, 188u8, 124u8, 112u8, 98u8, 110u8, 36u8, 48u8, 176u8, 42u8],
+        .Handwritten =>       [214u8, 68u8, 202u8, 124u8, 42u8, 76u8, 36u8, 92u8, 124u8, 126u8, 128u8, 52u8, 38u8, 84u8, 142u8, 56u8],
+        .BlackletterDecor =>  [112u8, 224u8, 232u8, 24u8, 178u8, 132u8, 38u8, 206u8, 104u8, 192u8, 122u8, 176u8, 64u8, 38u8, 228u8, 192u8],
+        .SymbolOther =>       [128u8, 128u8, 128u8, 128u8, 128u8, 100u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 40u8, 128u8, 128u8],
+    }
+}
+
+priv fn vb_subclass_geom8(sc: FontSubclass) -> [u8; 8] {
+    match sc {
+        .NeoGrotesk =>        [168u8, 42u8, 108u8, 118u8, 16u8, 110u8, 118u8, 178u8],
+        .HumanistSans =>      [154u8, 68u8, 104u8, 112u8, 24u8, 110u8, 132u8, 152u8],
+        .GeometricSans =>     [148u8, 28u8, 118u8, 110u8, 12u8, 110u8, 168u8, 162u8],
+        .RoundedSans =>       [158u8, 24u8, 118u8, 122u8, 10u8, 110u8, 204u8, 132u8],
+        .CondensedSans =>     [166u8, 44u8, 48u8, 148u8, 16u8, 110u8, 86u8, 208u8],
+        .OldStyleSerif =>     [108u8, 148u8, 98u8, 98u8, 188u8, 110u8, 126u8, 136u8],
+        .TransitionalSerif => [128u8, 172u8, 102u8, 108u8, 198u8, 110u8, 122u8, 152u8],
+        .DidoneSerif =>       [116u8, 232u8, 98u8, 112u8, 224u8, 110u8, 118u8, 172u8],
+        .EditorialSerif =>    [132u8, 186u8, 96u8, 116u8, 204u8, 110u8, 134u8, 148u8],
+        .SlabSerif =>         [152u8, 68u8, 118u8, 142u8, 212u8, 110u8, 96u8, 196u8],
+        .DisplayExpressive => [136u8, 118u8, 132u8, 152u8, 72u8, 110u8, 142u8, 140u8],
+        .BrutalistExp =>      [148u8, 82u8, 164u8, 186u8, 48u8, 110u8, 72u8, 196u8],
+        .MonoCode =>          [164u8, 28u8, 112u8, 108u8, 56u8, 110u8, 98u8, 192u8],
+        .MonoRetroPixel =>    [148u8, 20u8, 110u8, 124u8, 64u8, 110u8, 42u8, 236u8],
+        .Script =>            [96u8, 168u8, 104u8, 92u8, 42u8, 188u8, 210u8, 64u8],
+        .Handwritten =>       [124u8, 52u8, 104u8, 88u8, 24u8, 142u8, 176u8, 86u8],
+        .BlackletterDecor =>  [122u8, 188u8, 88u8, 176u8, 148u8, 110u8, 56u8, 124u8],
+        .SymbolOther =>       [128u8, 64u8, 128u8, 100u8, 32u8, 110u8, 128u8, 128u8],
+    }
+}
+
+priv fn vb_guess_subclass(e: FontEntry) -> FontSubclass {
+    let n = e.norm
+    if n.contains("pixel") || n.contains("vt323") || n.contains("silkscreen") || n.contains("pressstart") || n.contains("bitcount") {
+        return .MonoRetroPixel
+    }
+    if e.category is .Mono || n.contains("mono") || n.contains("code") {
+        if n.contains("courier") || n.contains("typewriter") || n.contains("cutive") {
+            return .MonoRetroPixel
+        }
+        return .MonoCode
+    }
+    if e.category is .Handwriting {
+        if n.contains("script") || n.contains("vibes") || n.contains("brush") || n.contains("cursive") {
+            return .Script
+        }
+        return .Handwritten
+    }
+    if e.category is .Serif {
+        if n.contains("slab") || n.contains("bitter") || n.contains("arvo") || n.contains("rokkitt") { return .SlabSerif }
+        if n.contains("bodoni") || n.contains("didot") || n.contains("playfair") || n.contains("didone") { return .DidoneSerif }
+        if n.contains("garamond") || n.contains("caslon") || n.contains("goudy") || n.contains("crimson") { return .OldStyleSerif }
+        if n.contains("instrument") || n.contains("newsreader") || n.contains("fraunces") || n.contains("editorial") { return .EditorialSerif }
+        return .TransitionalSerif
+    }
+    if e.category is .Sans {
+        if n.contains("round") || n.contains("runde") || n.contains("nunito") || n.contains("fredoka") || n.contains("quicksand") { return .RoundedSans }
+        if n.contains("condensed") || n.contains("narrow") || n.contains("gothic") || n.contains("bebas") || n.contains("oswald") { return .CondensedSans }
+        if n.contains("grotesk") || n.contains("inter") || n.contains("geist") || n.contains("switzer") || n.contains("roboto") || n.contains("archivo") { return .NeoGrotesk }
+        if n.contains("jakarta") || n.contains("satoshi") || n.contains("dmsans") || n.contains("outfit") || n.contains("jost") || n.contains("poppins") || n.contains("montserrat") { return .GeometricSans }
+        return .HumanistSans
+    }
+    if e.category is .Display {
+        if n.contains("fraktur") || n.contains("gotisch") || n.contains("blackletter") || n.contains("jacquard") { return .BlackletterDecor }
+        if n.contains("stencil") || n.contains("expanded") || n.contains("panchang") || n.contains("brutal") { return .BrutalistExp }
+        if n.contains("playfair") || n.contains("bodoni") || n.contains("abril") { return .DidoneSerif }
+        if n.contains("condensed") || n.contains("shoulders") || n.contains("bebas") || n.contains("anton") { return .CondensedSans }
+        return .DisplayExpressive
+    }
+    .SymbolOther
+}
+
+priv fn vb_is_overused_norm(norm: str) -> bool {
+    norm == "inter" || norm == "roboto" || norm == "opensans" || norm == "poppins" || norm == "montserrat"
+}
+
+priv fn vb_synth_vibe(e: FontEntry, fb_map: Map<str, VbFallbackMeta>) -> FontVibe {
+    let sc = vb_guess_subclass(e)
+    let tier: u8 = if e.category is .Other { 0u8 } else { 1u8 }
+    let quality: u8 = 48u8
+    if fb_map.lookup_str(e.norm) is .Some(meta) {
+        sc = meta.subclass
+        tier = 3u8
+        quality = meta.quality
+    } else if e.source is .Bundled || e.source is .Fontshare {
+        tier = 2u8
+        quality = 74u8
+    } else if e.source is .Google && (e.variable || e.weights.len() >= 4u64) {
+        tier = 2u8
+        quality = 68u8
+    }
+    let axes = vb_subclass_axes(sc)
+    let geom8 = vb_subclass_geom8(sc)
+    let wc_u64 = if e.variable && e.weights.len() >= 6u64 { 9u64 } else if e.weights.len() > 9u64 { 9u64 } else if e.weights.len() == 0u64 { 1u64 } else { e.weights.len() }
+    let flags: u16 = 0u16
+    if sc is .NeoGrotesk || sc is .HumanistSans || sc is .GeometricSans || sc is .RoundedSans {
+        if wc_u64 >= 4u64 { flags = flags | VF_WORKHORSE_UI | VF_WORKHORSE_BODY }
+    } else if sc is .OldStyleSerif || sc is .TransitionalSerif {
+        if wc_u64 >= 3u64 { flags = flags | VF_WORKHORSE_BODY }
+    } else if sc is .DisplayExpressive || sc is .BrutalistExp || sc is .DidoneSerif || sc is .Script || sc is .BlackletterDecor {
+        flags = flags | VF_DISPLAY_ONLY
+    } else if sc is .MonoRetroPixel && (e.norm.contains("pixel") || e.norm.contains("silkscreen") || e.norm.contains("vt323") || e.norm.contains("departure")) {
+        flags = flags | VF_IS_PIXEL
+    }
+    let ai: u64 = 0u64
+    while ai < e.axes.len() {
+        if e.axes[ai] == "opsz" { flags = flags | VF_HAS_OPSZ }
+        ai += 1u64
+    }
+    if vb_is_overused_norm(e.norm) {
+        flags = flags | VF_OVERUSED_AI_DEFAULT
+    }
+    let h = fnv1a_id(e.id)
+    let jx = (((h & 0xffu64).to_f32() / 255.0f32) - 0.5f32) * 0.08f32
+    let jy = ((((h >> 8u64) & 0xffu64).to_f32() / 255.0f32) - 0.5f32) * 0.08f32
+    let mx = vb_clamp(axes[11].to_f32() / 255.0f32 + jx, 0.02f32, 0.98f32)
+    let my = vb_clamp(axes[2].to_f32() / 255.0f32 + jy, 0.02f32, 0.98f32)
+    FontVibe {
+        id_hash: h,
+        tier,
+        subclass: sc,
+        flags,
+        map_x: mx,
+        map_y: my,
+        quality,
+        weight_count: wc_u64.to_u8(),
+        axes,
+        geom8,
+        emb: [0i8; 32],
+    }
+}
+
+priv fn vb_resolve_vibe(idx: VibeIndex, e: FontEntry, fb_map: Map<str, VbFallbackMeta>) -> FontVibe {
+    if idx.loaded {
+        if idx.get_for_entry(e) is .Some(fv) {
+            return fv
+        }
+        // Unindexed local/custom/new font when index is loaded.
+        let sv = vb_synth_vibe(e, fb_map)
+        if e.source is .Custom || e.source is .Local {
+            sv.tier = 2u8
+        }
+        return sv
+    }
+    vb_synth_vibe(e, fb_map)
+}
+
+// ---------------------------------------------------------------------------
+// Vibe description & role / subclass helpers
+// ---------------------------------------------------------------------------
+
+priv fn vb_axis_word(axis: u64, high: bool) -> str {
+    if axis == 0u64 { return if high { "Warm" } else { "Cool" } }
+    if axis == 1u64 { return if high { "Sharp" } else { "Soft" } }
+    if axis == 2u64 { return if high { "Expressive" } else { "Quiet" } }
+    if axis == 3u64 { return if high { "Modern" } else { "Classic" } }
+    if axis == 4u64 { return if high { "Formal" } else { "Playful" } }
+    if axis == 5u64 { return if high { "Refined" } else { "Utilitarian" } }
+    if axis == 6u64 { return if high { "Technical" } else { "Organic" } }
+    if axis == 7u64 { return if high { "High contrast" } else { "Monoline" } }
+    if axis == 8u64 { return if high { "Extended" } else { "Condensed" } }
+    if axis == 9u64 { return if high { "Heavy" } else { "Delicate" } }
+    if axis == 10u64 { return if high { "Tall x-height" } else { "Low x-height" } }
+    if axis == 11u64 { return if high { "Serif" } else { "Sans" } }
+    if axis == 12u64 { return if high { "Geometric" } else { "Humanist" } }
+    if axis == 13u64 { return if high { "UI-ready" } else { "Display" } }
+    if axis == 14u64 { return if high { "Retro" } else { "Contemporary" } }
+    if high { "Brutalist" } else { "Gentle" }
+}
+
+priv fn vb_short_subclass(sc: FontSubclass) -> str {
+    match sc {
+        .NeoGrotesk => "Neo-Grotesk",
+        .HumanistSans => "Humanist",
+        .GeometricSans => "Geometric",
+        .RoundedSans => "Rounded",
+        .CondensedSans => "Condensed",
+        .OldStyleSerif => "Old-Style",
+        .TransitionalSerif => "Transitional",
+        .DidoneSerif => "Didone",
+        .EditorialSerif => "Editorial",
+        .SlabSerif => "Slab",
+        .DisplayExpressive => "Display",
+        .BrutalistExp => "Brutalist",
+        .MonoCode => "Mono",
+        .MonoRetroPixel => "Retro Mono",
+        .Script => "Script",
+        .Handwritten => "Handwritten",
+        .BlackletterDecor => "Blackletter",
+        .SymbolOther => "Symbol",
+    }
+}
+
+/// Summarizes a `FontVibe` into 2–3 crisp standout descriptors,
+/// e.g. `"Warm · High contrast · Editorial"`.
+pub fn describe_vibe(fv: FontVibe) -> str {
+    let best_a: [u64; 3] = [0u64, 0u64, 0u64]
+    let best_d: [i32; 3] = [-1i32, -1i32, -1i32]
+    let a: u64 = 0u64
+    while a < 16u64 {
+        // Skip raw serifness (11) when picking evocative descriptors; subclass carries it.
+        if a != 11u64 {
+            let raw = fv.axes[a].to_i32() - 128i32
+            let dev = if raw < 0i32 { -raw } else { raw }
+            if dev > best_d[0] {
+                best_d[2] = best_d[1]; best_a[2] = best_a[1]
+                best_d[1] = best_d[0]; best_a[1] = best_a[0]
+                best_d[0] = dev; best_a[0] = a
+            } else if dev > best_d[1] {
+                best_d[2] = best_d[1]; best_a[2] = best_a[1]
+                best_d[1] = dev; best_a[1] = a
+            } else if dev > best_d[2] {
+                best_d[2] = dev; best_a[2] = a
+            }
+        }
+        a += 1u64
+    }
+
+    let parts: Vec<str> = Vec.with_capacity(3u64)
+    let sc_short = vb_short_subclass(fv.subclass)
+    if best_d[0] >= 24i32 {
+        let w0 = vb_axis_word(best_a[0], fv.axes[best_a[0]] >= 128u8)
+        parts.push(w0)
+    }
+    if best_d[1] >= 28i32 {
+        let w1 = vb_axis_word(best_a[1], fv.axes[best_a[1]] >= 128u8)
+        parts.push(w1)
+    }
+    if parts.len() == 2u64 {
+        if best_d[2] >= 52i32 {
+            let w2 = vb_axis_word(best_a[2], fv.axes[best_a[2]] >= 128u8)
+            parts.push(w2)
+        } else if parts[0] != sc_short && parts[1] != sc_short {
+            parts.push(sc_short)
+        }
+    } else if parts.len() == 1u64 {
+        if parts[0] != sc_short {
+            parts.push(sc_short)
+        }
+    } else {
+        parts.push("Balanced")
+        parts.push(sc_short)
+    }
+
+    let out = std.text.with_capacity(48u64)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 { out.push(" · ") }
+        out.push(parts[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn vb_is_mono(fv: FontVibe, e: FontEntry) -> bool {
+    fv.subclass is .MonoCode || fv.subclass is .MonoRetroPixel || e.category is .Mono
+}
+
+priv fn vb_is_serif_sc(sc: FontSubclass) -> bool {
+    sc is .OldStyleSerif || sc is .TransitionalSerif || sc is .DidoneSerif || sc is .EditorialSerif || sc is .SlabSerif
+}
+
+priv fn vb_is_sans_sc(sc: FontSubclass) -> bool {
+    sc is .NeoGrotesk || sc is .HumanistSans || sc is .GeometricSans || sc is .RoundedSans || sc is .CondensedSans
+}
+
+priv fn vb_is_loud_sc(sc: FontSubclass) -> bool {
+    sc is .DisplayExpressive || sc is .BrutalistExp || sc is .Script || sc is .Handwritten || sc is .BlackletterDecor
+}
+
+priv fn vb_role_fit(fv: FontVibe, e: FontEntry, role: FontRole) -> f32 {
+    if role is .Any { return 0.0f32 }
+    if fv.subclass is .SymbolOther { return -0.8f32 }
+    let read = vb_axis_norm(fv.axes[13])
+    let expr = vb_axis_norm(fv.axes[2])
+    let xh = vb_axis_norm(fv.axes[10])
+    let contr = vb_axis_norm(fv.axes[7])
+    let disp_only = (fv.flags & VF_DISPLAY_ONLY) != 0u16
+    let all_caps = (fv.flags & VF_IS_ALL_CAPS) != 0u16
+    let is_pixel = (fv.flags & VF_IS_PIXEL) != 0u16
+    let is_stencil = (fv.flags & VF_IS_STENCIL) != 0u16
+
+    match role {
+        .Any => 0.0f32,
+        .Display => {
+            let s: f32 = expr * 0.14f32 + std.f32.max(0.0f32, contr) * 0.08f32
+            if disp_only { s += 0.08f32 }
+            if fv.subclass is .EditorialSerif || fv.subclass is .DidoneSerif || fv.subclass is .DisplayExpressive || fv.subclass is .CondensedSans || fv.subclass is .BrutalistExp {
+                s += 0.10f32
+            }
+            if fv.subclass is .MonoCode { s -= 0.10f32 }
+            s
+        },
+        .Body => {
+            let s: f32 = read * 0.18f32 - std.f32.max(0.0f32, expr) * 0.10f32
+            if (fv.flags & VF_WORKHORSE_BODY) != 0u16 { s += 0.14f32 }
+            if (fv.flags & VF_HAS_OPSZ) != 0u16 { s += 0.05f32 }
+            if fv.weight_count >= 4u8 { s += 0.04f32 }
+            if disp_only || all_caps || is_pixel || is_stencil { s -= 0.35f32 }
+            if vb_is_loud_sc(fv.subclass) || fv.subclass is .DidoneSerif || fv.subclass is .CondensedSans || fv.subclass is .MonoRetroPixel {
+                s -= 0.25f32
+            }
+            if fv.subclass is .MonoCode { s -= 0.18f32 }
+            s
+        },
+        .Ui => {
+            let s: f32 = read * 0.18f32 + xh * 0.08f32 - std.f32.max(0.0f32, expr) * 0.12f32
+            if (fv.flags & VF_WORKHORSE_UI) != 0u16 { s += 0.16f32 }
+            if (fv.flags & VF_HAS_TNUM) != 0u16 { s += 0.05f32 }
+            if (fv.flags & VF_HAS_OPSZ) != 0u16 { s += 0.04f32 }
+            if fv.weight_count >= 4u8 { s += 0.04f32 }
+            if fv.subclass is .NeoGrotesk || fv.subclass is .HumanistSans || fv.subclass is .GeometricSans || fv.subclass is .RoundedSans {
+                s += 0.08f32
+            } else if vb_is_serif_sc(fv.subclass) {
+                s -= 0.14f32
+            }
+            if disp_only || all_caps || is_pixel || is_stencil || vb_is_loud_sc(fv.subclass) {
+                s -= 0.38f32
+            }
+            s
+        },
+        .Mono => {
+            if fv.subclass is .MonoCode {
+                0.28f32 + read * 0.08f32
+            } else if fv.subclass is .MonoRetroPixel || e.category is .Mono {
+                0.20f32
+            } else {
+                -0.65f32
+            }
+        },
+    }
+}
+
+priv fn vb_role_allows_curated(fv: FontVibe, e: FontEntry, role: FontRole) -> bool {
+    match role {
+        .Any => true,
+        .Mono => vb_is_mono(fv, e),
+        .Ui => {
+            let ok_sc = fv.subclass is .NeoGrotesk || fv.subclass is .HumanistSans || fv.subclass is .GeometricSans || fv.subclass is .RoundedSans
+            ok_sc && (fv.flags & (VF_DISPLAY_ONLY | VF_IS_ALL_CAPS | VF_IS_PIXEL | VF_IS_STENCIL)) == 0u16
+        },
+        .Body => {
+            let ok_sc = fv.subclass is .NeoGrotesk || fv.subclass is .HumanistSans || fv.subclass is .GeometricSans || fv.subclass is .RoundedSans || fv.subclass is .OldStyleSerif || fv.subclass is .TransitionalSerif || fv.subclass is .EditorialSerif || fv.subclass is .SlabSerif
+            ok_sc && (fv.flags & (VF_DISPLAY_ONLY | VF_IS_ALL_CAPS | VF_IS_PIXEL | VF_IS_STENCIL)) == 0u16
+        },
+        .Display => {
+            if fv.subclass is .SymbolOther || fv.subclass is .MonoCode { return false }
+            if (fv.flags & (VF_DISPLAY_ONLY | VF_IS_ALL_CAPS | VF_IS_PIXEL | VF_IS_STENCIL)) != 0u16 {
+                return true
+            }
+            if e.category is .Display { return true }
+            fv.subclass is .DisplayExpressive
+                || fv.subclass is .BrutalistExp
+                || fv.subclass is .BlackletterDecor
+                || fv.subclass is .DidoneSerif
+                || fv.subclass is .EditorialSerif
+                || fv.subclass is .CondensedSans
+                || fv.subclass is .Script
+                || fv.subclass is .Handwritten
+        },
+    }
+}
+
+priv fn vb_cat_matches(e: FontEntry, fv: FontVibe, cat_filter: FontCategory) -> bool {
+    match cat_filter {
+        .All => true,
+        .Mono => e.category is .Mono || fv.subclass is .MonoCode || fv.subclass is .MonoRetroPixel,
+        .Sans => e.category is .Sans,
+        .Serif => e.category is .Serif,
+        .Display => e.category is .Display,
+        .Handwriting => e.category is .Handwriting,
+        .Other => e.category is .Other,
+    }
+}
+
+priv fn vb_quality_prior(fv: FontVibe) -> f32 {
+    let q = (fv.quality.to_f32() / 100.0f32) * 0.14f32
+    let tb = if fv.tier == 3u8 { 0.06f32 } else if fv.tier == 2u8 { 0.02f32 } else { 0.0f32 }
+    q + tb
+}
+
+priv fn vb_sort_hits(mut hits: Vec<VibeHit>) {
+    hits.sort_unstable_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.tier > b.tier {
+            .Less
+        } else if a.tier < b.tier {
+            .Greater
+        } else {
+            let nc = std.text.cmp(a.name, b.name)
+            if nc is .Equal {
+                if a.cat_idx < b.cat_idx { .Less } else if a.cat_idx > b.cat_idx { .Greater } else { .Equal }
+            } else {
+                nc
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Curated list (works before and after load_bin)
+// ---------------------------------------------------------------------------
+
+/// Returns elite `tier == 3` fonts ordered by quality and role fit (never
+/// alphabetical catalog junk like `!CRASS ROOTS Alt`). Works immediately before
+/// `load_bin` via `curated_fallback_names()`.
+pub fn VibeIndex.curated_list(
+    idx: VibeIndex,
+    cat: FontCatalog,
+    category: FontCategory,
+    role: FontRole,
+    limit: u64,
+) -> Vec<VibeHit> {
+    if limit == 0u64 || cat.entries.len() == 0u64 { return [] }
+    let hits: Vec<VibeHit> = []
+
+    if idx.loaded && idx.records.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < cat.entries.len() {
+            if idx.get_for_entry(cat.entries[i]) is .Some(fv) {
+                if fv.tier == 3u8
+                    && (!(fv.subclass is .SymbolOther) || category is .Other)
+                    && vb_cat_matches(cat.entries[i], fv, category)
+                    && vb_role_allows_curated(fv, cat.entries[i], role)
+                {
+                    let sc = (fv.quality.to_f32() / 100.0f32) + vb_role_fit(fv, cat.entries[i], role)
+                    if cat.entries[i].variable { sc += 0.03f32 }
+                    if cat.entries[i].favorite { sc += 0.08f32 }
+                    if cat.entries[i].loaded { sc += 0.02f32 }
+                    hits.push(VibeHit {
+                        cat_idx: i,
+                        name: cat.entries[i].name.clone(),
+                        score: sc,
+                        tier: 3u8,
+                        subclass: fv.subclass,
+                        reason: describe_vibe(fv),
+                        matched_paid: "",
+                        map_x: fv.map_x,
+                        map_y: fv.map_y,
+                    })
+                }
+            }
+            i += 1u64
+        }
+    } else {
+        let fb = curated_fallback_names()
+        let empty_map: Map<str, VbFallbackMeta> = Map.new()
+        let i: u64 = 0u64
+        while i < fb.len() {
+            let (name, sub, qual) = fb[i]
+            if cat.find_by_name(name) is .Some(ci) {
+                let fv = vb_synth_vibe(cat.entries[ci], empty_map)
+                fv.tier = 3u8
+                fv.subclass = sub
+                fv.quality = qual
+                fv.axes = vb_subclass_axes(sub)
+                if vb_cat_matches(cat.entries[ci], fv, category)
+                    && vb_role_allows_curated(fv, cat.entries[ci], role)
+                {
+                    let sc = (qual.to_f32() / 100.0f32) + vb_role_fit(fv, cat.entries[ci], role)
+                    if cat.entries[ci].variable { sc += 0.02f32 }
+                    if cat.entries[ci].favorite { sc += 0.08f32 }
+                    if cat.entries[ci].loaded { sc += 0.015f32 }
+                    hits.push(VibeHit {
+                        cat_idx: ci,
+                        name: cat.entries[ci].name.clone(),
+                        score: sc,
+                        tier: 3u8,
+                        subclass: sub,
+                        reason: describe_vibe(fv),
+                        matched_paid: "",
+                        map_x: fv.map_x,
+                        map_y: fv.map_y,
+                    })
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    vb_sort_hits(mut hits)
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Natural-language query parser & built-in lexical fallback
+// ---------------------------------------------------------------------------
+
+priv struct VbParsedQuery {
+    raw_lower: str
+    raw_norm: str
+    is_like: bool
+    has_anchor: bool
+    anchor_exclude_idx: Option<u64>
+    anchor_axes: [f32; 16]
+    anchor_emb: [i8; 32]
+    anchor_emb_sq: i32
+    anchor_label: str
+    matched_paid: str
+    paid_alt_norms: Vec<str>
+    axis_delta: [f32; 16]
+    axis_weight_sum: f32
+    q_emb: [i8; 32]
+    q_emb_sq: i32
+    sc_boost: [f32; 18]
+    cat_hint: Option<FontCategory>
+    flag_boost: u16
+    excl_norms: Vec<str>
+    excl_serif: bool
+    excl_sans: bool
+    excl_mono: bool
+    excl_display: bool
+    excl_hand: bool
+    excl_sc: [bool; 18]
+    excl_flags: u16
+    has_vibe_signal: bool
+    has_modifiers: bool
+}
+
+priv fn vb_new_parsed(raw_lower: str, raw_norm: str) -> VbParsedQuery {
+    VbParsedQuery {
+        raw_lower: raw_lower.clone(),
+        raw_norm: raw_norm.clone(),
+        is_like: false,
+        has_anchor: false,
+        anchor_exclude_idx: .None,
+        anchor_axes: [0.0f32; 16],
+        anchor_emb: [0i8; 32],
+        anchor_emb_sq: 0i32,
+        anchor_label: "",
+        matched_paid: "",
+        paid_alt_norms: [],
+        axis_delta: [0.0f32; 16],
+        axis_weight_sum: 0.0f32,
+        q_emb: [0i8; 32],
+        q_emb_sq: 0i32,
+        sc_boost: [0.0f32; 18],
+        cat_hint: .None,
+        flag_boost: 0u16,
+        excl_norms: [],
+        excl_serif: false,
+        excl_sans: false,
+        excl_mono: false,
+        excl_display: false,
+        excl_hand: false,
+        excl_sc: [false; 18],
+        excl_flags: 0u16,
+        has_vibe_signal: false,
+        has_modifiers: false,
+    }
+}
+
+priv fn vb_is_tok_sep(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' || b == ';' || b == '/' || b == '(' || b == ')' || b == ':' || b == '"' || b == '&' || b == '+' || b == '|'
+}
+
+priv fn vb_tokenize(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && vb_is_tok_sep(s.byte(i)) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && !vb_is_tok_sep(s.byte(i)) {
+            i += 1u64
+        }
+        let end = i
+        while end > start {
+            let b = s.byte(end - 1u64)
+            if b == '.' || b == '!' || b == '?' {
+                end -= 1u64
+            } else {
+                break
+            }
+        }
+        if end > start {
+            out.push(s[start..end].clone())
+        }
+    }
+    out
+}
+
+priv fn vb_join_tokens(toks: [str], from: u64, to: u64) -> str {
+    let out = std.text.with_capacity(32u64)
+    let i = from
+    while i < to && i < toks.len() {
+        if i > from { out.push_byte(' ') }
+        out.push(toks[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn vb_is_stopword(w: str) -> bool {
+    w == "a" || w == "an" || w == "the" || w == "and" || w == "or" || w == "but"
+        || w == "with" || w == "for" || w == "of" || w == "to" || w == "in"
+        || w == "yet" || w == "font" || w == "fonts" || w == "typeface"
+        || w == "type" || w == "style" || w == "vibe" || w == "feel"
+        || w == "feeling" || w == "looking" || w == "something" || w == "please"
+        || w == "make" || w == "it" || w == "like" || w == "similar"
+}
+
+priv fn vb_is_mod_split(w: str) -> bool {
+    w == "but" || w == "yet" || w == "with" || w == "except" || w == "without" || w == "not" || w == "no"
+}
+
+priv fn vb_is_vowel(b: u8) -> bool {
+    b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u'
+}
+
+priv fn vb_lookup_vocab_stem(idx: VibeIndex, word: str) -> Option<u64> {
+    if idx.vocab_map.lookup_str(word) is .Some(vi) { return .Some(vi) }
+    let n = word.len()
+    if n < 4u64 { return .None }
+    // Ensure ASCII-only before suffix manipulation.
+    let k: u64 = 0u64
+    while k < n {
+        if word.byte(k) >= 128u8 { return .None }
+        k += 1u64
+    }
+    if n >= 5u64 && word.ends_with("iest") {
+        let cand = word[0u64..(n - 4u64)]
+        cand.push_byte('y')
+        if idx.vocab_map.lookup_str(cand) is .Some(vi) { return .Some(vi) }
+    }
+    if n >= 5u64 && word.ends_with("ier") {
+        let cand = word[0u64..(n - 3u64)]
+        cand.push_byte('y')
+        if idx.vocab_map.lookup_str(cand) is .Some(vi) { return .Some(vi) }
+    }
+    if n >= 5u64 && word.ends_with("est") {
+        let stem = word[0u64..(n - 3u64)]
+        if idx.vocab_map.lookup_str(stem) is .Some(vi) { return .Some(vi) }
+        let se = stem.clone(); se.push_byte('e')
+        if idx.vocab_map.lookup_str(se) is .Some(vi) { return .Some(vi) }
+        if stem.len() >= 3u64 && stem.byte(stem.len() - 1u64) == stem.byte(stem.len() - 2u64) && !vb_is_vowel(stem.byte(stem.len() - 1u64)) {
+            let sd = stem[0u64..(stem.len() - 1u64)]
+            if idx.vocab_map.lookup_str(sd) is .Some(vi) { return .Some(vi) }
+        }
+    }
+    if n >= 5u64 && word.ends_with("ish") {
+        let stem = word[0u64..(n - 3u64)]
+        if idx.vocab_map.lookup_str(stem) is .Some(vi) { return .Some(vi) }
+        let se = stem.clone(); se.push_byte('e')
+        if idx.vocab_map.lookup_str(se) is .Some(vi) { return .Some(vi) }
+    }
+    if n >= 4u64 && word.ends_with("er") {
+        let stem = word[0u64..(n - 2u64)]
+        if stem.len() >= 3u64 {
+            if idx.vocab_map.lookup_str(stem) is .Some(vi) { return .Some(vi) }
+            let se = stem.clone(); se.push_byte('e')
+            if idx.vocab_map.lookup_str(se) is .Some(vi) { return .Some(vi) }
+            if stem.byte(stem.len() - 1u64) == stem.byte(stem.len() - 2u64) && !vb_is_vowel(stem.byte(stem.len() - 1u64)) {
+                let sd = stem[0u64..(stem.len() - 1u64)]
+                if idx.vocab_map.lookup_str(sd) is .Some(vi) { return .Some(vi) }
+            }
+        }
+    }
+    if n >= 4u64 && word.ends_with("y") {
+        let stem = word[0u64..(n - 1u64)]
+        if idx.vocab_map.lookup_str(stem) is .Some(vi) { return .Some(vi) }
+        let se = stem.clone(); se.push_byte('e')
+        if idx.vocab_map.lookup_str(se) is .Some(vi) { return .Some(vi) }
+    }
+    if n >= 5u64 && word.ends_with("ly") {
+        let stem = word[0u64..(n - 2u64)]
+        if idx.vocab_map.lookup_str(stem) is .Some(vi) { return .Some(vi) }
+    }
+    if n >= 4u64 && word.ends_with("s") && !word.ends_with("ss") {
+        let stem = word[0u64..(n - 1u64)]
+        if idx.vocab_map.lookup_str(stem) is .Some(vi) { return .Some(vi) }
+    }
+    .None
+}
+
+priv fn vb_add_axis(mut pq: VbParsedQuery, axis: u64, delta: f32) {
+    pq.axis_delta[axis] += delta
+    pq.has_vibe_signal = true
+}
+
+/// Pure-Blood lexical fallback for common typographic adjectives, comparatives,
+/// and classifications when a term is absent from `idx.vocab_map`.
+priv fn vb_apply_builtin_term(mut pq: VbParsedQuery, w: str, mult: f32) -> bool {
+    // Axis 0: warmth
+    if w == "warm" || w == "warmer" || w == "warmest" || w == "warmish" || w == "inviting" { vb_add_axis(mut pq, 0u64, 0.75f32 * mult); return true }
+    if w == "cold" || w == "colder" || w == "cool" || w == "cooler" || w == "coolest" || w == "icy" || w == "clinical" { vb_add_axis(mut pq, 0u64, -0.75f32 * mult); return true }
+    // Axis 1: sharpness
+    if w == "sharp" || w == "sharper" || w == "sharpest" || w == "angular" || w == "crisp" || w == "crisper" || w == "edgy" { vb_add_axis(mut pq, 1u64, 0.70f32 * mult); return true }
+    if w == "soft" || w == "softer" || w == "softest" || w == "round" || w == "rounder" || w == "rounded" || w == "bubbly" || w == "pillowy" {
+        vb_add_axis(mut pq, 1u64, -0.75f32 * mult)
+        if mult > 0.0f32 && (w == "round" || w == "rounded" || w == "rounder") { pq.sc_boost[3] += 0.22f32 * mult }
+        return true
+    }
+    // Axis 2: expressive
+    if w == "weird" || w == "weirder" || w == "weirdest" || w == "quirky" || w == "quirkier" || w == "expressive" || w == "funky" || w == "eccentric" || w == "unusual" || w == "unique" || w == "indie" {
+        vb_add_axis(mut pq, 2u64, 0.80f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[10] += 0.14f32 * mult }
+        return true
+    }
+    if w == "loud" || w == "louder" || w == "poster" || w == "impact" || w == "dramatic" {
+        vb_add_axis(mut pq, 2u64, 0.75f32 * mult)
+        vb_add_axis(mut pq, 9u64, 0.65f32 * mult)
+        vb_add_axis(mut pq, 13u64, -0.45f32 * mult)
+        return true
+    }
+    if w == "quiet" || w == "quieter" || w == "quietest" || w == "neutral" || w == "calm" || w == "subtle" || w == "minimal" || w == "minimalist" || w == "clean" || w == "cleaner" || w == "plain" || w == "restrained" {
+        vb_add_axis(mut pq, 2u64, -0.70f32 * mult)
+        if w == "clean" || w == "cleaner" || w == "minimal" { vb_add_axis(mut pq, 13u64, 0.35f32 * mult) }
+        return true
+    }
+    // Axis 3: era
+    if w == "classic" || w == "classical" || w == "historic" || w == "historical" || w == "traditional" || w == "timeless" || w == "old" || w == "older" || w == "heritage" {
+        vb_add_axis(mut pq, 3u64, -0.75f32 * mult)
+        return true
+    }
+    if w == "modern" || w == "newer" || w == "contemporary" || w == "fresh" {
+        vb_add_axis(mut pq, 3u64, 0.65f32 * mult)
+        vb_add_axis(mut pq, 14u64, -0.35f32 * mult)
+        return true
+    }
+    if w == "future" || w == "futuristic" || w == "scifi" || w == "sci-fi" || w == "y2k" || w == "cyber" || w == "chrome" || w == "space" {
+        vb_add_axis(mut pq, 3u64, 0.85f32 * mult)
+        vb_add_axis(mut pq, 6u64, 0.70f32 * mult)
+        vb_add_axis(mut pq, 8u64, 0.40f32 * mult)
+        vb_add_axis(mut pq, 12u64, 0.50f32 * mult)
+        return true
+    }
+    // Axis 4: formality
+    if w == "playful" || w == "fun" || w == "casual" || w == "friendly" || w == "friendlier" || w == "cute" || w == "cheerful" || w == "approachable" || w == "whimsical" {
+        vb_add_axis(mut pq, 4u64, -0.75f32 * mult)
+        vb_add_axis(mut pq, 0u64, 0.40f32 * mult)
+        return true
+    }
+    if w == "formal" || w == "serious" || w == "authoritative" || w == "corporate" || w == "professional" || w == "trustworthy" || w == "dignified" || w == "stately" {
+        vb_add_axis(mut pq, 4u64, 0.75f32 * mult)
+        return true
+    }
+    // Axis 5: luxury
+    if w == "luxury" || w == "luxurious" || w == "refined" || w == "elegant" || w == "fashion" || w == "upscale" || w == "posh" || w == "chic" || w == "boutique" || w == "fancy" {
+        vb_add_axis(mut pq, 5u64, 0.85f32 * mult)
+        vb_add_axis(mut pq, 7u64, 0.50f32 * mult)
+        vb_add_axis(mut pq, 4u64, 0.40f32 * mult)
+        return true
+    }
+    if w == "utilitarian" || w == "workhorse" || w == "practical" || w == "functional" {
+        vb_add_axis(mut pq, 5u64, -0.60f32 * mult)
+        vb_add_axis(mut pq, 13u64, 0.60f32 * mult)
+        return true
+    }
+    // Axis 6: tech
+    if w == "tech" || w == "technical" || w == "engineered" || w == "engineering" || w == "hardware" || w == "braun" || w == "industrial" || w == "mechanical" || w == "developer" || w == "dev" || w == "saas" {
+        vb_add_axis(mut pq, 6u64, 0.80f32 * mult)
+        vb_add_axis(mut pq, 11u64, -0.55f32 * mult)
+        if w == "braun" || w == "hardware" || w == "industrial" {
+            vb_add_axis(mut pq, 2u64, -0.35f32 * mult)
+            vb_add_axis(mut pq, 13u64, 0.50f32 * mult)
+        }
+        return true
+    }
+    if w == "organic" || w == "literary" || w == "human" || w == "natural" || w == "cozy" || w == "cozier" || w == "craft" || w == "artisanal" || w == "handmade" || w == "bakery" || w == "coffee" {
+        vb_add_axis(mut pq, 6u64, -0.75f32 * mult)
+        vb_add_axis(mut pq, 0u64, 0.65f32 * mult)
+        return true
+    }
+    // Axis 7: contrast
+    if w == "contrast" || w == "contrasty" || w == "high-contrast" || w == "hairline" {
+        vb_add_axis(mut pq, 7u64, 0.80f32 * mult)
+        return true
+    }
+    if w == "monoline" || w == "low-contrast" || w == "even" {
+        vb_add_axis(mut pq, 7u64, -0.75f32 * mult)
+        return true
+    }
+    // Axis 8: width
+    if w == "wide" || w == "wider" || w == "widest" || w == "extended" || w == "expanded" || w == "broad" {
+        vb_add_axis(mut pq, 8u64, 0.85f32 * mult)
+        return true
+    }
+    if w == "narrow" || w == "narrower" || w == "tight" || w == "tighter" || w == "condensed" || w == "compressed" || w == "compact" || w == "slim" {
+        vb_add_axis(mut pq, 8u64, -0.85f32 * mult)
+        if mult > 0.0f32 && (w == "condensed" || w == "compressed") { pq.sc_boost[4] += 0.25f32 * mult }
+        return true
+    }
+    // Axis 9: weight_feel
+    if w == "heavy" || w == "heavier" || w == "heaviest" || w == "bold" || w == "bolder" || w == "chunky" || w == "chunkier" || w == "thick" || w == "thicker" || w == "fat" || w == "black" {
+        vb_add_axis(mut pq, 9u64, 0.80f32 * mult)
+        return true
+    }
+    if w == "light" || w == "lighter" || w == "lightest" || w == "thin" || w == "thinner" || w == "delicate" || w == "airy" || w == "dainty" {
+        vb_add_axis(mut pq, 9u64, -0.75f32 * mult)
+        return true
+    }
+    // Axis 10: x_height
+    if w == "tall" || w == "taller" { vb_add_axis(mut pq, 10u64, 0.60f32 * mult); return true }
+    // Axis 11 & classifications
+    if w == "serif" || w == "serifs" {
+        vb_add_axis(mut pq, 11u64, 0.90f32 * mult)
+        if mult > 0.0f32 { pq.cat_hint = .Some(.Serif) }
+        return true
+    }
+    if w == "sans" || w == "sans-serif" || w == "sansserif" {
+        vb_add_axis(mut pq, 11u64, -0.90f32 * mult)
+        if mult > 0.0f32 { pq.cat_hint = .Some(.Sans) }
+        return true
+    }
+    if w == "editorial" || w == "magazine" || w == "journal" || w == "newspaper" {
+        vb_add_axis(mut pq, 11u64, 0.65f32 * mult)
+        vb_add_axis(mut pq, 7u64, 0.45f32 * mult)
+        vb_add_axis(mut pq, 5u64, 0.40f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[8] += 0.24f32 * mult }
+        return true
+    }
+    if w == "book" || w == "novel" || w == "reading" || w == "essay" {
+        vb_add_axis(mut pq, 11u64, 0.75f32 * mult)
+        vb_add_axis(mut pq, 13u64, 0.70f32 * mult)
+        vb_add_axis(mut pq, 3u64, -0.45f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[5] += 0.16f32 * mult; pq.sc_boost[6] += 0.16f32 * mult }
+        return true
+    }
+    if w == "slab" {
+        vb_add_axis(mut pq, 11u64, 0.75f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[9] += 0.30f32 * mult }
+        return true
+    }
+    if w == "didone" {
+        vb_add_axis(mut pq, 7u64, 0.85f32 * mult)
+        vb_add_axis(mut pq, 11u64, 0.85f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[7] += 0.30f32 * mult }
+        return true
+    }
+    if w == "swiss" || w == "grotesk" || w == "grotesque" || w == "neo-grotesk" || w == "neogrotesk" {
+        vb_add_axis(mut pq, 11u64, -0.80f32 * mult)
+        vb_add_axis(mut pq, 2u64, -0.35f32 * mult)
+        vb_add_axis(mut pq, 1u64, 0.30f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[0] += 0.24f32 * mult }
+        return true
+    }
+    if w == "geometric" || w == "bauhaus" {
+        vb_add_axis(mut pq, 12u64, 0.85f32 * mult)
+        vb_add_axis(mut pq, 11u64, -0.60f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[2] += 0.24f32 * mult }
+        return true
+    }
+    if w == "humanist" {
+        vb_add_axis(mut pq, 12u64, -0.80f32 * mult)
+        vb_add_axis(mut pq, 0u64, 0.35f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[1] += 0.22f32 * mult }
+        return true
+    }
+    if w == "mono" || w == "monospace" || w == "monospaced" || w == "code" || w == "coding" || w == "fixed" {
+        vb_add_axis(mut pq, 6u64, 0.75f32 * mult)
+        if mult > 0.0f32 {
+            pq.sc_boost[12] += 0.32f32 * mult
+            pq.cat_hint = .Some(.Mono)
+        }
+        return true
+    }
+    if w == "pixel" || w == "bitmap" || w == "8bit" || w == "8-bit" || w == "arcade" || w == "terminal" || w == "crt" {
+        vb_add_axis(mut pq, 6u64, 0.65f32 * mult)
+        vb_add_axis(mut pq, 14u64, 0.65f32 * mult)
+        if mult > 0.0f32 {
+            pq.sc_boost[13] += 0.34f32 * mult
+            if w == "pixel" || w == "bitmap" || w == "8bit" || w == "8-bit" {
+                pq.flag_boost = pq.flag_boost | VF_IS_PIXEL
+            }
+        }
+        return true
+    }
+    if w == "script" || w == "cursive" || w == "calligraphy" || w == "calligraphic" {
+        vb_add_axis(mut pq, 2u64, 0.65f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[14] += 0.32f32 * mult; pq.cat_hint = .Some(.Handwriting) }
+        return true
+    }
+    if w == "handwritten" || w == "handwriting" || w == "hand" || w == "marker" || w == "sketch" {
+        vb_add_axis(mut pq, 4u64, -0.70f32 * mult)
+        vb_add_axis(mut pq, 0u64, 0.60f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[15] += 0.32f32 * mult; pq.cat_hint = .Some(.Handwriting) }
+        return true
+    }
+    if w == "blackletter" || w == "gothic" || w == "fraktur" || w == "medieval" {
+        vb_add_axis(mut pq, 3u64, -0.85f32 * mult)
+        vb_add_axis(mut pq, 14u64, 0.75f32 * mult)
+        if mult > 0.0f32 && w != "gothic" { pq.sc_boost[16] += 0.32f32 * mult }
+        return true
+    }
+    if w == "stencil" {
+        if mult > 0.0f32 { pq.flag_boost = pq.flag_boost | VF_IS_STENCIL }
+        vb_add_axis(mut pq, 15u64, 0.50f32 * mult)
+        return true
+    }
+    // Axis 13: readability
+    if w == "readable" || w == "legible" || w == "ui" || w == "interface" || w == "body" || w == "text" {
+        vb_add_axis(mut pq, 13u64, 0.80f32 * mult)
+        return true
+    }
+    if w == "display" || w == "headline" || w == "heading" || w == "title" {
+        vb_add_axis(mut pq, 13u64, -0.45f32 * mult)
+        vb_add_axis(mut pq, 2u64, 0.45f32 * mult)
+        return true
+    }
+    // Axis 14: retro
+    if w == "retro" || w == "vintage" || w == "70s" || w == "80s" || w == "90s" || w == "nostalgic" || w == "groovy" || w == "typewriter" {
+        vb_add_axis(mut pq, 14u64, 0.85f32 * mult)
+        if w == "70s" || w == "groovy" {
+            vb_add_axis(mut pq, 0u64, 0.65f32 * mult)
+            vb_add_axis(mut pq, 1u64, -0.45f32 * mult)
+        }
+        return true
+    }
+    // Axis 15: brutal
+    if w == "brutal" || w == "brutalist" || w == "raw" || w == "stark" || w == "harsh" || w == "punk" || w == "experimental" || w == "grunge" {
+        vb_add_axis(mut pq, 15u64, 0.85f32 * mult)
+        vb_add_axis(mut pq, 2u64, 0.50f32 * mult)
+        if mult > 0.0f32 { pq.sc_boost[11] += 0.24f32 * mult }
+        return true
+    }
+    if w == "gentle" || w == "gentler" || w == "smooth" {
+        vb_add_axis(mut pq, 15u64, -0.65f32 * mult)
+        return true
+    }
+    false
+}
+
+priv fn vb_apply_vocab_entry(mut pq: VbParsedQuery, mut emb_acc: [f32; 32], vv: VibeVocab, mult: f32) {
+    let w = vv.weight * mult
+    let a: u64 = 0u64
+    while a < 16u64 {
+        let d = vv.axis_delta[a].to_f32() / 127.0f32
+        if d != 0.0f32 {
+            pq.axis_delta[a] += d * w
+        }
+        a += 1u64
+    }
+    let e: u64 = 0u64
+    while e < 32u64 {
+        emb_acc[e] += (vv.emb[e].to_f32() / 127.0f32) * w
+        e += 1u64
+    }
+    if vv.subclass_hint <= 17u8 && mult > 0.0f32 {
+        pq.sc_boost[vv.subclass_hint.to_u64()] += 0.20f32 * w
+    }
+    pq.has_vibe_signal = true
+}
+
+priv fn vb_apply_negation(
+    mut pq: VbParsedQuery,
+    mut emb_acc: [f32; 32],
+    idx: VibeIndex,
+    cat: FontCatalog,
+    term: str,
+) {
+    let t = normalize_name(term)
+    if t.len() == 0u64 { return }
+    pq.has_vibe_signal = true
+    pq.has_modifiers = true
+    if t == "serif" || t == "serifs" { pq.excl_serif = true; return }
+    if t == "sans" || t == "sansserif" { pq.excl_sans = true; return }
+    if t == "mono" || t == "monospace" || t == "monospaced" || t == "code" { pq.excl_mono = true; return }
+    if t == "display" { pq.excl_display = true; return }
+    if t == "script" || t == "cursive" { pq.excl_sc[14] = true; return }
+    if t == "handwriting" || t == "handwritten" { pq.excl_hand = true; pq.excl_sc[15] = true; return }
+    if t == "pixel" || t == "bitmap" { pq.excl_flags = pq.excl_flags | VF_IS_PIXEL; pq.excl_sc[13] = true; return }
+    if t == "stencil" { pq.excl_flags = pq.excl_flags | VF_IS_STENCIL; return }
+    if t == "allcaps" || t == "caps" { pq.excl_flags = pq.excl_flags | VF_IS_ALL_CAPS; return }
+    if t == "slab" || t == "slabserif" { pq.excl_sc[9] = true; return }
+    if t == "didone" { pq.excl_sc[7] = true; return }
+    if t == "condensed" || t == "narrow" { pq.excl_sc[4] = true; vb_add_axis(mut pq, 8u64, 0.55f32); return }
+    if t == "rounded" { pq.excl_sc[3] = true; return }
+    if t == "brutalist" || t == "brutal" { pq.excl_sc[11] = true; vb_add_axis(mut pq, 15u64, -0.65f32); return }
+    if t == "blackletter" || t == "fraktur" { pq.excl_sc[16] = true; return }
+    if t == "grotesk" || t == "neogrotesk" { pq.excl_sc[0] = true; return }
+    if t == "geometric" { pq.excl_sc[2] = true; return }
+    if t == "humanist" { pq.excl_sc[1] = true; return }
+
+    if cat.find_by_name(term) is .Some(ci) {
+        pq.excl_norms.push(cat.entries[ci].norm.clone())
+        return
+    }
+    if vb_lookup_vocab_stem(idx, term) is .Some(vi) {
+        vb_apply_vocab_entry(mut pq, mut emb_acc, idx.vocab[vi], -1.0f32)
+        return
+    }
+    if !vb_apply_builtin_term(mut pq, term, -1.0f32) {
+        // Also exclude by normalized family name in case it's a substring/exact family.
+        pq.excl_norms.push(t)
+    }
+}
+
+priv fn vb_set_anchor_from_cat(
+    mut pq: VbParsedQuery,
+    idx: VibeIndex,
+    cat: FontCatalog,
+    fb_map: Map<str, VbFallbackMeta>,
+    ci: u64,
+    exclude_self: bool,
+) {
+    let fv = vb_resolve_vibe(idx, cat.entries[ci], fb_map)
+    let a: u64 = 0u64
+    while a < 16u64 {
+        pq.anchor_axes[a] = vb_axis_norm(fv.axes[a])
+        a += 1u64
+    }
+    pq.anchor_emb = fv.emb
+    pq.anchor_emb_sq = vb_dot_i8_32(fv.emb, fv.emb)
+    pq.has_anchor = true
+    pq.anchor_label = cat.entries[ci].name.clone()
+    if exclude_self {
+        pq.anchor_exclude_idx = .Some(ci)
+    }
+}
+
+priv fn vb_set_anchor_from_paid(
+    mut pq: VbParsedQuery,
+    idx: VibeIndex,
+    cat: FontCatalog,
+    fb_map: Map<str, VbFallbackMeta>,
+    pa: PaidFontAlt,
+) {
+    pq.matched_paid = pa.paid.clone()
+    pq.anchor_label = pa.paid.clone()
+    let axes_sum: [f32; 16] = [0.0f32; 16]
+    let emb_sum: [f32; 32] = [0.0f32; 32]
+    let w_sum: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < pa.alts.len() {
+        let an = normalize_name(pa.alts[i])
+        pq.paid_alt_norms.push(an)
+        if i < 3u64 {
+            if cat.find_by_name(pa.alts[i]) is .Some(ci) {
+                let fv = vb_resolve_vibe(idx, cat.entries[ci], fb_map)
+                let w = if i == 0u64 { 1.0f32 } else if i == 1u64 { 0.7f32 } else { 0.45f32 }
+                let a: u64 = 0u64
+                while a < 16u64 {
+                    axes_sum[a] += vb_axis_norm(fv.axes[a]) * w
+                    a += 1u64
+                }
+                let e: u64 = 0u64
+                while e < 32u64 {
+                    emb_sum[e] += (fv.emb[e].to_f32() / 127.0f32) * w
+                    e += 1u64
+                }
+                w_sum += w
+            }
+        }
+        i += 1u64
+    }
+    if w_sum > 0.0f32 {
+        let a: u64 = 0u64
+        while a < 16u64 {
+            pq.anchor_axes[a] = axes_sum[a] / w_sum
+            a += 1u64
+        }
+        let (qe, qsq) = vb_quantize_emb(emb_sum)
+        pq.anchor_emb = qe
+        pq.anchor_emb_sq = qsq
+        pq.has_anchor = true
+    } else {
+        // Fallback: look beyond first 3 alts if catalog is sparse (e.g. seed catalog).
+        let j: u64 = 3u64
+        while j < pa.alts.len() {
+            if cat.find_by_name(pa.alts[j]) is .Some(ci) {
+                vb_set_anchor_from_cat(mut pq, idx, cat, fb_map, ci, false)
+                pq.anchor_label = pa.paid.clone()
+                break
+            }
+            j += 1u64
+        }
+    }
+}
+
+priv fn vb_try_resolve_anchor(
+    mut pq: VbParsedQuery,
+    idx: VibeIndex,
+    cat: FontCatalog,
+    fb_map: Map<str, VbFallbackMeta>,
+    cand: str,
+) -> bool {
+    if cand.len() == 0u64 { return false }
+    if cat.find_by_name(cand) is .Some(ci) {
+        vb_set_anchor_from_cat(mut pq, idx, cat, fb_map, ci, true)
+        return true
+    }
+    if find_paid_alt(cand) is .Some(pa) {
+        vb_set_anchor_from_paid(mut pq, idx, cat, fb_map, pa)
+        return true
+    }
+    false
+}
+
+priv fn vb_parse_query(
+    idx: VibeIndex,
+    cat: FontCatalog,
+    fb_map: Map<str, VbFallbackMeta>,
+    q: VibeQuery,
+) -> VbParsedQuery {
+    let trimmed = q.text.trim()
+    let raw_lower = vb_lower(trimmed)
+    let raw_norm = normalize_name(trimmed)
+    let pq = vb_new_parsed(raw_lower, raw_norm)
+    let emb_acc: [f32; 32] = [0.0f32; 32]
+
+    // Explicit anchor_family field on VibeQuery.
+    let af = q.anchor_family.trim()
+    if af.len() > 0u64 {
+        let _ = vb_try_resolve_anchor(mut pq, idx, cat, fb_map, af)
+    }
+
+    let toks = vb_tokenize(raw_lower)
+    let mod_start: u64 = 0u64
+
+    // Detect "like <font> [but <mods>]" / "similar to <font> [but <mods>]" / "alt for <font>".
+    if toks.len() >= 2u64 {
+        let after_kw: u64 = 0u64
+        if toks[0] == "like" {
+            after_kw = 1u64
+        } else if toks.len() >= 3u64 && toks[0] == "similar" && toks[1] == "to" {
+            after_kw = 2u64
+        } else if toks.len() >= 3u64 && (toks[0] == "alt" || toks[0] == "alternative" || toks[0] == "alternatives") && (toks[1] == "for" || toks[1] == "to") {
+            after_kw = 2u64
+        }
+        if after_kw > 0u64 && after_kw < toks.len() {
+            // Find explicit split word ("but", "yet", "with", "except", "without", "not", "no").
+            let split_at = toks.len()
+            let si = after_kw + 1u64
+            while si < toks.len() {
+                if vb_is_mod_split(toks[si]) {
+                    split_at = si
+                    break
+                }
+                si += 1u64
+            }
+            let cand = vb_join_tokens(toks, after_kw, split_at)
+            if vb_try_resolve_anchor(mut pq, idx, cat, fb_map, cand) {
+                pq.is_like = true
+                mod_start = split_at
+                if split_at < toks.len() { pq.has_modifiers = true }
+            } else {
+                // Longest prefix (up to 4 tokens) matching a catalog or paid font.
+                let max_len = if toks.len() - after_kw < 4u64 { toks.len() - after_kw } else { 4u64 }
+                let len = max_len
+                while len >= 1u64 {
+                    let sub = vb_join_tokens(toks, after_kw, after_kw + len)
+                    if vb_try_resolve_anchor(mut pq, idx, cat, fb_map, sub) {
+                        pq.is_like = true
+                        mod_start = after_kw + len
+                        if mod_start < toks.len() { pq.has_modifiers = true }
+                        break
+                    }
+                    len -= 1u64
+                }
+            }
+        } else if toks.len() >= 2u64 && (toks[toks.len() - 1u64] == "alternative" || toks[toks.len() - 1u64] == "alternatives" || toks[toks.len() - 1u64] == "alt") {
+            let cand = vb_join_tokens(toks, 0u64, toks.len() - 1u64)
+            if vb_try_resolve_anchor(mut pq, idx, cat, fb_map, cand) {
+                pq.is_like = true
+                mod_start = toks.len()
+            }
+        }
+    }
+
+    // Direct paid-font alias query (e.g. "PP Neue Montreal", "Berkeley Mono", "Marlin Soft SQ").
+    if !pq.is_like && !pq.has_anchor && trimmed.len() > 0u64 {
+        if find_paid_alt(trimmed) is .Some(pa) {
+            vb_set_anchor_from_paid(mut pq, idx, cat, fb_map, pa)
+            mod_start = toks.len()
+        }
+    }
+
+    // Parse remaining tokens: negations, multipliers, 3-gram -> 2-gram -> 1-gram vocab + fallback.
+    let mult: f32 = 1.0f32
+    let i = mod_start
+    while i < toks.len() {
+        let tok = toks[i]
+
+        // Leading '-' negation, e.g. "-script", "-mono", "-inter".
+        if tok.len() >= 2u64 && tok.byte(0u64) == '-' {
+            let b1 = tok.byte(1u64)
+            if !(b1 >= '0' && b1 <= '9') {
+                let neg = tok[1u64..tok.len()]
+                vb_apply_negation(mut pq, mut emb_acc, idx, cat, neg)
+                mult = 1.0f32
+                i += 1u64
+                continue
+            }
+        }
+
+        // Prefix negation words: "not", "no", "without", "except".
+        if (tok == "not" || tok == "no" || tok == "without" || tok == "except") && i + 1u64 < toks.len() {
+            if i + 2u64 < toks.len() {
+                let two = vb_join_tokens(toks, i + 1u64, i + 3u64)
+                let two_n = normalize_name(two)
+                if two_n == "sansserif" || two_n == "slabserif" || two_n == "allcaps" || cat.find_by_name(two) is .Some(_) {
+                    vb_apply_negation(mut pq, mut emb_acc, idx, cat, two)
+                    mult = 1.0f32
+                    i += 3u64
+                    continue
+                }
+            }
+            vb_apply_negation(mut pq, mut emb_acc, idx, cat, toks[i + 1u64])
+            mult = 1.0f32
+            i += 2u64
+            continue
+        }
+
+        // Intensity multipliers.
+        if tok == "very" || tok == "super" || tok == "ultra" || tok == "extremely" || tok == "extra" || tok == "much" || tok == "way" {
+            mult = mult * 1.6f32
+            i += 1u64
+            continue
+        }
+        if tok == "more" || tok == "even" {
+            mult = mult * 1.25f32
+            i += 1u64
+            continue
+        }
+        if tok == "slightly" || tok == "somewhat" || tok == "subtly" || tok == "bit" || tok == "little" {
+            mult = mult * 0.5f32
+            i += 1u64
+            continue
+        }
+        if tok == "less" {
+            mult = mult * -0.85f32
+            i += 1u64
+            continue
+        }
+
+        // 3-gram vocab match.
+        if idx.vocab.len() > 0u64 && i + 3u64 <= toks.len() {
+            let g3 = vb_join_tokens(toks, i, i + 3u64)
+            if idx.vocab_map.lookup_str(g3) is .Some(vi) {
+                vb_apply_vocab_entry(mut pq, mut emb_acc, idx.vocab[vi], mult)
+                pq.has_modifiers = true
+                mult = 1.0f32
+                i += 3u64
+                continue
+            }
+        }
+        // 2-gram vocab match (+ "sans serif" / "high contrast" / "low contrast" built-ins).
+        if i + 2u64 <= toks.len() {
+            let g2 = vb_join_tokens(toks, i, i + 2u64)
+            if idx.vocab.len() > 0u64 && idx.vocab_map.lookup_str(g2) is .Some(vi) {
+                vb_apply_vocab_entry(mut pq, mut emb_acc, idx.vocab[vi], mult)
+                pq.has_modifiers = true
+                mult = 1.0f32
+                i += 2u64
+                continue
+            }
+            if g2 == "sans serif" {
+                let _ = vb_apply_builtin_term(mut pq, "sans-serif", mult)
+                pq.has_modifiers = true
+                mult = 1.0f32
+                i += 2u64
+                continue
+            }
+            if g2 == "high contrast" {
+                let _ = vb_apply_builtin_term(mut pq, "high-contrast", mult)
+                pq.has_modifiers = true
+                mult = 1.0f32
+                i += 2u64
+                continue
+            }
+            if g2 == "low contrast" {
+                let _ = vb_apply_builtin_term(mut pq, "low-contrast", mult)
+                pq.has_modifiers = true
+                mult = 1.0f32
+                i += 2u64
+                continue
+            }
+        }
+
+        if vb_is_stopword(tok) {
+            i += 1u64
+            continue
+        }
+
+        // 1-gram vocab match (with suffix fallback).
+        if idx.vocab.len() > 0u64 && vb_lookup_vocab_stem(idx, tok) is .Some(vi) {
+            vb_apply_vocab_entry(mut pq, mut emb_acc, idx.vocab[vi], mult)
+            pq.has_modifiers = true
+            mult = 1.0f32
+            i += 1u64
+            continue
+        }
+
+        // Built-in lexical fallback.
+        if vb_apply_builtin_term(mut pq, tok, mult) {
+            pq.has_modifiers = true
+        }
+        mult = 1.0f32
+        i += 1u64
+    }
+
+    // Merge caller-supplied explicit 16-D nudges.
+    let a: u64 = 0u64
+    let wsum: f32 = 0.0f32
+    while a < 16u64 {
+        let nd = vb_finite(q.nudges[a], 0.0f32)
+        if nd != 0.0f32 {
+            pq.axis_delta[a] += nd
+            pq.has_vibe_signal = true
+            pq.has_modifiers = true
+        }
+        wsum += std.f32.abs(pq.axis_delta[a])
+        a += 1u64
+    }
+    pq.axis_weight_sum = wsum
+
+    let (qe, qsq) = vb_quantize_emb(emb_acc)
+    pq.q_emb = qe
+    pq.q_emb_sq = qsq
+    pq
+}
+
+priv fn vb_is_excluded(pq: VbParsedQuery, e: FontEntry, fv: FontVibe, ci: u64) -> bool {
+    if pq.anchor_exclude_idx is .Some(ai) && ai == ci { return true }
+    if pq.excl_serif && (e.category is .Serif || vb_is_serif_sc(fv.subclass)) { return true }
+    if pq.excl_sans && (e.category is .Sans || vb_is_sans_sc(fv.subclass)) { return true }
+    if pq.excl_mono && vb_is_mono(fv, e) { return true }
+    if pq.excl_display && (e.category is .Display || fv.subclass is .DisplayExpressive || fv.subclass is .BrutalistExp) { return true }
+    if pq.excl_hand && (e.category is .Handwriting || fv.subclass is .Handwritten || fv.subclass is .Script) { return true }
+    if pq.excl_sc[fv.subclass.to_u8().to_u64()] { return true }
+    if pq.excl_flags != 0u16 && (fv.flags & pq.excl_flags) != 0u16 { return true }
+    let i: u64 = 0u64
+    while i < pq.excl_norms.len() {
+        if e.norm == pq.excl_norms[i] { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn vb_paid_alt_rank(pq: VbParsedQuery, norm: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < pq.paid_alt_norms.len() {
+        if pq.paid_alt_norms[i] == norm { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn vb_name_match_score(e: FontEntry, q_lower: str, q_norm: str) -> f32 {
+    if q_norm.len() == 0u64 { return 0.0f32 }
+    if e.norm == q_norm { return 2.20f32 }
+    let len_diff = if e.norm.len() > q_norm.len() { (e.norm.len() - q_norm.len()).to_f32() } else { 0.0f32 }
+    let pen = std.f32.min(0.20f32, len_diff * 0.01f32)
+    if e.norm.starts_with(q_norm) { return 1.35f32 - pen }
+    if q_lower.len() >= 2u64 && vb_has_word_prefix(e.name, q_lower) { return 1.05f32 - pen }
+    if q_norm.len() >= 2u64 && e.norm.contains(q_norm) { return 0.75f32 - pen }
+    0.0f32
+}
+
+priv fn vb_anchor_axis_score(anchor: [f32; 16], delta: [f32; 16], fv: FontVibe) -> f32 {
+    let dist_sum: f32 = 0.0f32
+    let w_sum: f32 = 0.0f32
+    let dir_sum: f32 = 0.0f32
+    let dir_w: f32 = 0.0f32
+    let a: u64 = 0u64
+    while a < 16u64 {
+        let d = delta[a]
+        let ad = std.f32.abs(d)
+        let target = vb_clamp(anchor[a] + d, -1.0f32, 1.0f32)
+        let cur = vb_axis_norm(fv.axes[a])
+        let w = 1.0f32 + ad * 3.2f32
+        dist_sum += std.f32.abs(cur - target) * 0.5f32 * w
+        w_sum += w
+        if ad > 0.01f32 {
+            let move_amt = cur - anchor[a]
+            let sign = if d > 0.0f32 { 1.0f32 } else { -1.0f32 }
+            dir_sum += sign * move_amt * ad
+            dir_w += ad
+        }
+        a += 1u64
+    }
+    let sim = 1.0f32 - (dist_sum / w_sum)
+    let dir_bonus = if dir_w > 0.0f32 { vb_clamp(dir_sum / dir_w, -1.0f32, 1.0f32) * 0.65f32 } else { 0.0f32 }
+    sim + dir_bonus
+}
+
+priv fn vb_run_search_pass(
+    idx: VibeIndex,
+    cat: FontCatalog,
+    fb_map: Map<str, VbFallbackMeta>,
+    q: VibeQuery,
+    pq: VbParsedQuery,
+    eff_min_tier: u8,
+    name_only: bool,
+) -> Vec<VibeHit> {
+    let hits: Vec<VibeHit> = []
+    let check_name = !pq.is_like && pq.raw_norm.len() > 0u64
+    let is_empty_browse = pq.raw_norm.len() == 0u64 && !pq.has_anchor && !pq.has_vibe_signal && pq.matched_paid.len() == 0u64
+    let has_paid = pq.matched_paid.len() > 0u64
+
+    let i: u64 = 0u64
+    while i < cat.entries.len() {
+        let e = cat.entries[i]
+        if q.variable_only && !e.variable { i += 1u64; continue }
+        let fv = vb_resolve_vibe(idx, e, fb_map)
+        let exact_name_hit = check_name && e.norm == pq.raw_norm
+        if fv.tier == 0u8 && eff_min_tier > 0u8 { i += 1u64; continue }
+        if fv.tier < eff_min_tier && !(exact_name_hit && fv.tier >= 1u8 && eff_min_tier >= 2u8) { i += 1u64; continue }
+        if !vb_cat_matches(e, fv, q.category) { i += 1u64; continue }
+        if !vb_role_allows_curated(fv, e, q.role) { i += 1u64; continue }
+        if q.subclass is .Some(want_sc) && fv.subclass != want_sc { i += 1u64; continue }
+        if vb_is_excluded(pq, e, fv, i) { i += 1u64; continue }
+
+        let name_sc = if check_name { vb_name_match_score(e, pq.raw_lower, pq.raw_norm) } else { 0.0f32 }
+        let paid_rank: Option<u64> = if has_paid { vb_paid_alt_rank(pq, e.norm) } else { .None }
+
+        if name_only && name_sc <= 0.0f32 && paid_rank is .None {
+            i += 1u64
+            continue
+        }
+
+        let score: f32 = 0.0f32
+        let reason: str = ""
+        let matched_paid: str = ""
+
+        if is_empty_browse {
+            if fv.subclass is .SymbolOther && !(q.category is .Other) { i += 1u64; continue }
+            score = (fv.quality.to_f32() / 100.0f32) + vb_role_fit(fv, e, q.role)
+            if fv.tier == 3u8 { score += 0.12f32 }
+            if e.variable { score += 0.02f32 }
+        } else {
+            score += name_sc
+
+            if paid_rank is .Some(rk) {
+                matched_paid = pq.matched_paid.clone()
+                if !pq.has_modifiers {
+                    score += 1.85f32 - std.f32.min(0.60f32, rk.to_f32() * 0.12f32)
+                    reason = "Free alt for ${pq.matched_paid}"
+                } else {
+                    score += 0.02f32
+                }
+            }
+
+            if pq.has_anchor {
+                let ax_sc = vb_anchor_axis_score(pq.anchor_axes, pq.axis_delta, fv)
+                if pq.anchor_emb_sq > 0i32 {
+                    let emb_cos = vb_cosine_i8_32(pq.anchor_emb, pq.anchor_emb_sq, fv.emb)
+                    let emb_w = if pq.has_modifiers { 0.30f32 } else { 0.52f32 }
+                    let ax_w = if pq.has_modifiers { 0.70f32 } else { 0.48f32 }
+                    score += emb_cos * emb_w + ax_sc * ax_w
+                } else {
+                    score += ax_sc
+                }
+                if pq.q_emb_sq > 0i32 {
+                    score += vb_cosine_i8_32(pq.q_emb, pq.q_emb_sq, fv.emb) * 0.25f32
+                }
+                if matched_paid.len() == 0u64 && has_paid {
+                    matched_paid = pq.matched_paid.clone()
+                }
+            } else if pq.has_vibe_signal {
+                if pq.q_emb_sq > 0i32 {
+                    let emb_cos = vb_cosine_i8_32(pq.q_emb, pq.q_emb_sq, fv.emb)
+                    score += emb_cos * (if pq.axis_weight_sum > 0.0f32 { 0.48f32 } else { 0.85f32 })
+                }
+                if pq.axis_weight_sum > 0.0f32 {
+                    let align: f32 = 0.0f32
+                    let a: u64 = 0u64
+                    while a < 16u64 {
+                        let d = pq.axis_delta[a]
+                        if d != 0.0f32 {
+                            align += d * vb_axis_norm(fv.axes[a])
+                        }
+                        a += 1u64
+                    }
+                    let ax_norm = align / pq.axis_weight_sum
+                    score += ax_norm * (if pq.q_emb_sq > 0i32 { 0.52f32 } else { 0.85f32 })
+                }
+            }
+
+            let sc_b = pq.sc_boost[fv.subclass.to_u8().to_u64()]
+            if sc_b > 0.0f32 { score += std.f32.min(0.42f32, sc_b) }
+            if pq.cat_hint is .Some(ch) && vb_cat_matches(e, fv, ch) {
+                score += 0.14f32
+            }
+            if pq.flag_boost != 0u16 && (fv.flags & pq.flag_boost) != 0u16 {
+                score += 0.22f32
+            }
+
+            score += vb_role_fit(fv, e, q.role)
+            score += vb_quality_prior(fv)
+        }
+
+        if q.exclude_overused && (fv.flags & VF_OVERUSED_AI_DEFAULT) != 0u16 {
+            score -= 0.08f32
+        }
+
+        if reason.len() == 0u64 {
+            if name_sc >= 2.0f32 {
+                reason = "Exact match"
+            } else if name_sc >= 0.7f32 && !pq.has_vibe_signal {
+                reason = describe_vibe(fv)
+            } else if pq.has_anchor && pq.anchor_label.len() > 0u64 {
+                let dv = describe_vibe(fv)
+                reason = "Like ${pq.anchor_label} · $dv"
+            } else {
+                reason = describe_vibe(fv)
+            }
+        }
+
+        hits.push(VibeHit {
+            cat_idx: i,
+            name: e.name.clone(),
+            score: vb_finite(score, 0.0f32),
+            tier: fv.tier,
+            subclass: fv.subclass,
+            reason,
+            matched_paid,
+            map_x: fv.map_x,
+            map_y: fv.map_y,
+        })
+        i += 1u64
+    }
+
+    vb_sort_hits(mut hits)
+    hits
+}
+
+/// Natural-language + facet + vector vibe search across `cat`.
+/// Supports `"like <font> [but <modifiers>]"`, paid-font aliases, negations
+/// (`"not serif"`, `"no mono"`, `"without inter"`, `"-script"`), 3/2/1-gram
+/// vocab matching with suffix stemming and intensity multipliers, 32-D `int8`
+/// cosine similarity, 16-D axis alignment, role fit, quality prior, and
+/// automatic `min_tier = 1` fallback when a direct name search returns `< 5` hits.
+pub fn VibeIndex.search(idx: VibeIndex, cat: FontCatalog, q: VibeQuery) -> Vec<VibeHit> {
+    if q.limit == 0u64 || cat.entries.len() == 0u64 { return [] }
+    let fb_map = if idx.loaded { Map.new() } else { vb_build_fallback_map() }
+    let pq = vb_parse_query(idx, cat, fb_map, q)
+
+    let is_direct_name = !pq.is_like && !pq.has_anchor && !pq.has_vibe_signal && pq.matched_paid.len() == 0u64 && pq.raw_norm.len() > 0u64
+    let hits = vb_run_search_pass(idx, cat, fb_map, q, pq, q.min_tier, is_direct_name)
+
+    if q.min_tier >= 2u8 && is_direct_name && hits.len() < 5u64 {
+        hits = vb_run_search_pass(idx, cat, fb_map, q, pq, 1u8, true)
+    } else if q.min_tier >= 2u8 && !pq.is_like && pq.raw_norm.len() >= 2u64 && hits.len() < 5u64 {
+        // Also widen when a sparse name/paid query yields fewer than 5 hits.
+        let wide = vb_run_search_pass(idx, cat, fb_map, q, pq, 1u8, false)
+        if wide.len() > hits.len() {
+            hits = wide
+        }
+    }
+
+    if hits.len() > q.limit {
+        hits.truncate(q.limit)
+    }
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Similarity, 2D Vibe Compass XY & UMAP/axis-pair map points
+// ---------------------------------------------------------------------------
+
+/// Finds fonts closest to `family` in 32-D embedding + 16-D axis space, shifted
+/// by `nudges` (each typically in `-1.0..1.0`). Excludes `family` itself.
+/// Also accepts paid/commercial font names via `find_paid_alt`.
+pub fn VibeIndex.similar(
+    idx: VibeIndex,
+    cat: FontCatalog,
+    family: str,
+    nudges: [f32; 16],
+    min_tier: u8,
+    limit: u64,
+) -> Vec<VibeHit> {
+    if limit == 0u64 || cat.entries.len() == 0u64 { return [] }
+    let trimmed = family.trim()
+    if trimmed.len() == 0u64 { return [] }
+    let fb_map = if idx.loaded { Map.new() } else { vb_build_fallback_map() }
+    let pq = vb_new_parsed("", "")
+    if !vb_try_resolve_anchor(mut pq, idx, cat, fb_map, trimmed) || !pq.has_anchor {
+        return []
+    }
+    let fam_norm = normalize_name(trimmed)
+    if fam_norm.len() > 0u64 {
+        pq.excl_norms.push(fam_norm)
+    }
+    let a: u64 = 0u64
+    let wsum: f32 = 0.0f32
+    while a < 16u64 {
+        let nd = vb_finite(nudges[a], 0.0f32)
+        pq.axis_delta[a] = nd
+        if nd != 0.0f32 {
+            pq.has_vibe_signal = true
+            pq.has_modifiers = true
+        }
+        wsum += std.f32.abs(nd)
+        a += 1u64
+    }
+    pq.axis_weight_sum = wsum
+    pq.is_like = true
+
+    let q = VibeQuery {
+        text: "",
+        role: .Any,
+        min_tier,
+        category: .All,
+        subclass: .None,
+        variable_only: false,
+        exclude_overused: false,
+        anchor_family: "",
+        nudges,
+        limit,
+    }
+    let hits = vb_run_search_pass(idx, cat, fb_map, q, pq, min_tier, false)
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}
+
+/// Searches nearest fonts to `(val_x, val_y)` (each in `0.0..1.0`) along any two
+/// of the 16 vibe axes, for the 2D Vibe Compass XY pad.
+pub fn VibeIndex.search_xy(
+    idx: VibeIndex,
+    cat: FontCatalog,
+    axis_x: u32,
+    val_x: f32,
+    axis_y: u32,
+    val_y: f32,
+    min_tier: u8,
+    category: FontCategory,
+    limit: u64,
+) -> Vec<VibeHit> {
+    if limit == 0u64 || cat.entries.len() == 0u64 { return [] }
+    let ax = if axis_x < 16u32 { axis_x.to_u64() } else { 15u64 }
+    let ay = if axis_y < 16u32 { axis_y.to_u64() } else { 15u64 }
+    let vx = vb_clamp(vb_finite(val_x, 0.5f32), 0.0f32, 1.0f32)
+    let vy = vb_clamp(vb_finite(val_y, 0.5f32), 0.0f32, 1.0f32)
+    let fb_map = if idx.loaded { Map.new() } else { vb_build_fallback_map() }
+
+    let hits: Vec<VibeHit> = []
+    let i: u64 = 0u64
+    while i < cat.entries.len() {
+        let e = cat.entries[i]
+        let fv = vb_resolve_vibe(idx, e, fb_map)
+        if fv.tier >= min_tier
+            && (fv.tier > 0u8 || min_tier == 0u8)
+            && (!(fv.subclass is .SymbolOther) || category is .Other)
+            && vb_cat_matches(e, fv, category)
+        {
+            let fx = fv.axes[ax].to_f32() / 255.0f32
+            let fy = fv.axes[ay].to_f32() / 255.0f32
+            let dx = fx - vx
+            let dy = fy - vy
+            let dist = std.f32.sqrt(dx * dx + dy * dy) / VB_SQRT2
+            let q_tie = (fv.quality.to_f32() / 100.0f32) * 0.06f32 + (if fv.tier == 3u8 { 0.02f32 } else { 0.0f32 })
+            let score = (1.0f32 - dist) + q_tie
+            hits.push(VibeHit {
+                cat_idx: i,
+                name: e.name.clone(),
+                score: vb_finite(score, 0.0f32),
+                tier: fv.tier,
+                subclass: fv.subclass,
+                reason: describe_vibe(fv),
+                matched_paid: "",
+                map_x: fx,
+                map_y: fy,
+            })
+        }
+        i += 1u64
+    }
+    vb_sort_hits(mut hits)
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}
+
+/// Projects filtered catalog fonts into 2D `[0.0, 1.0]` coordinates.
+/// When `axis_x < 0`, returns the stored 2D UMAP `(map_x, map_y)`; otherwise
+/// projects onto `(axes[axis_x], axes[axis_y])`.
+pub fn VibeIndex.map_points(
+    idx: VibeIndex,
+    cat: FontCatalog,
+    min_tier: u8,
+    category: FontCategory,
+    axis_x: i32,
+    axis_y: i32,
+) -> Vec<MapPoint> {
+    if cat.entries.len() == 0u64 { return [] }
+    let use_umap = axis_x < 0i32
+    let ax: u64 = if axis_x < 0i32 { 0u64 } else if axis_x > 15i32 { 15u64 } else { axis_x.to_u64() }
+    let ay: u64 = if axis_y < 0i32 { 0u64 } else if axis_y > 15i32 { 15u64 } else { axis_y.to_u64() }
+    let fb_map = if idx.loaded { Map.new() } else { vb_build_fallback_map() }
+
+    let out: Vec<MapPoint> = Vec.with_capacity(if cat.entries.len() < 512u64 { cat.entries.len() } else { 512u64 })
+    let i: u64 = 0u64
+    while i < cat.entries.len() {
+        let e = cat.entries[i]
+        let fv = vb_resolve_vibe(idx, e, fb_map)
+        if fv.tier >= min_tier
+            && (fv.tier > 0u8 || min_tier == 0u8)
+            && (!(fv.subclass is .SymbolOther) || category is .Other)
+            && vb_cat_matches(e, fv, category)
+        {
+            let x = if use_umap { fv.map_x } else { fv.axes[ax].to_f32() / 255.0f32 }
+            let y = if use_umap || axis_y < 0i32 { fv.map_y } else { fv.axes[ay].to_f32() / 255.0f32 }
+            out.push(MapPoint {
+                cat_idx: i,
+                x,
+                y,
+                tier: fv.tier,
+                subclass: fv.subclass,
+                quality: fv.quality,
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Offline RGBA screenshot-to-font matcher (geom8; implemented in match.blood)
+// ---------------------------------------------------------------------------
+
+/// Extracts the 8 `BDFV` v1 raster glyph features (`geom8`) from a straight
+/// RGBA8 screenshot crop in 100% pure Blood:
+/// `0=x_height_ratio`, `1=stroke_contrast`, `2=avg_aspect`, `3=ink_density`,
+/// `4=serif_energy`, `5=slant` (`110` = upright), `6=roundness`, `7=hv_edge_ratio`.
+pub fn extract_image_geom8(rgba: [u8], w: u32, h: u32) -> [u8; 8] {
+    extract_image_features(rgba, w, h, "").geom8
+}
+
+/// Matches a straight RGBA8 screenshot crop against catalog fonts using calibrated
+/// offline geometric & typographic features (100% offline, pure Blood).
+pub fn VibeIndex.match_image_rgba(
+    idx: VibeIndex,
+    cat: FontCatalog,
+    rgba: [u8],
+    w: u32,
+    h: u32,
+    min_tier: u8,
+    limit: u64,
+) -> Vec<VibeHit> {
+    let opts = MatchImageOpts { min_tier, limit }
+    idx.match_image_rgba_opts(cat, rgba, w, h, opts).hits
+}
+
+// ---------------------------------------------------------------------------
+// Pairing harmony, contrast, clash detection & Fontjoy-style pairing
+// ---------------------------------------------------------------------------
+
+priv fn vb_pair_metrics(a: FontVibe, b: FontVibe) -> (f32, f32, f32) {
+    // Harmony: shared warmth (0), era (3), x_height (10), formality (4).
+    let dw = std.f32.abs(a.axes[0].to_f32() - b.axes[0].to_f32()) / 255.0f32
+    let de = std.f32.abs(a.axes[3].to_f32() - b.axes[3].to_f32()) / 255.0f32
+    let dx = std.f32.abs(a.axes[10].to_f32() - b.axes[10].to_f32()) / 255.0f32
+    let df = std.f32.abs(a.axes[4].to_f32() - b.axes[4].to_f32()) / 255.0f32
+    let harmony = vb_clamp(1.0f32 - (dw * 0.30f32 + de * 0.25f32 + dx * 0.25f32 + df * 0.20f32), 0.0f32, 1.0f32)
+
+    // Contrast: difference in serifness (11), expressive (2), contrast (7), width (8), subclass.
+    let ds = std.f32.abs(a.axes[11].to_f32() - b.axes[11].to_f32()) / 255.0f32
+    let dex = std.f32.abs(a.axes[2].to_f32() - b.axes[2].to_f32()) / 255.0f32
+    let dc = std.f32.abs(a.axes[7].to_f32() - b.axes[7].to_f32()) / 255.0f32
+    let dwd = std.f32.abs(a.axes[8].to_f32() - b.axes[8].to_f32()) / 255.0f32
+    let sc_diff = if a.subclass == b.subclass {
+        0.0f32
+    } else if (vb_is_sans_sc(a.subclass) && vb_is_sans_sc(b.subclass)) || (vb_is_serif_sc(a.subclass) && vb_is_serif_sc(b.subclass)) {
+        0.35f32
+    } else {
+        0.95f32
+    }
+    let contrast = vb_clamp(ds * 0.32f32 + dex * 0.20f32 + dc * 0.16f32 + dwd * 0.12f32 + sc_diff * 0.20f32, 0.0f32, 1.0f32)
+
+    // Mean L1 across all 16 axes.
+    let sum: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        sum += std.f32.abs(a.axes[i].to_f32() - b.axes[i].to_f32()) / 255.0f32
+        i += 1u64
+    }
+    (harmony, contrast, sum / 16.0f32)
+}
+
+priv fn vb_same_superfamily(na: str, nb: str) -> bool {
+    let prefixes: [str; 12] = [
+        "ibmplex", "source", "geist", "instrument", "hedvigletters",
+        "bespoke", "redhat", "splinesans", "atkinsonhyperlegible",
+        "libertinus", "b612", "alegreya",
+    ]
+    let i: u64 = 0u64
+    while i < prefixes.len() {
+        let p = prefixes[i]
+        if na.starts_with(p) && nb.starts_with(p) { return true }
+        i += 1u64
+    }
+    if na.starts_with("dm") && nb.starts_with("dm") && (na == "dmsans" || na == "dmserifdisplay" || na == "dmseriftext" || na == "dmmono") && (nb == "dmsans" || nb == "dmserifdisplay" || nb == "dmseriftext" || nb == "dmmono") {
+        return true
+    }
+    if (na == "inter" && nb == "intertight") || (na == "intertight" && nb == "inter") {
+        return true
+    }
+    if (na == "monasans" && nb == "hubotsans") || (na == "hubotsans" && nb == "monasans") {
+        return true
+    }
+    false
+}
+
+priv fn vb_is_curated_pair(na: str, nb: str) -> bool {
+    let cps = curated_pairings()
+    let i: u64 = 0u64
+    while i < cps.len() {
+        let dn = normalize_name(cps[i].display)
+        let bn = normalize_name(cps[i].body)
+        if (dn == na && bn == nb) || (dn == nb && bn == na) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn vb_clash_from_vibes(na: str, nb: str, fa: FontVibe, fb: FontVibe) -> (f32, str) {
+    if na == nb {
+        return (0.0f32, "Same family — vary weight, size, and tracking for hierarchy.")
+    }
+    if vb_same_superfamily(na, nb) && fa.subclass != fb.subclass {
+        return (0.06f32, "Matched superfamily — shares underlying proportions with clear role contrast.")
+    }
+    let (harmony, contrast, mean_dist) = vb_pair_metrics(fa, fb)
+    if fa.subclass == fb.subclass {
+        if mean_dist < 0.24f32 && contrast < 0.28f32 {
+            let c = vb_clamp(0.92f32 - mean_dist * 0.8f32, 0.72f32, 0.96f32)
+            return (c, "Too similar — two nearly identical ${fa.subclass.label()} families compete without clear contrast.")
+        }
+        if contrast < 0.35f32 {
+            return (0.64f32, "Low contrast — both are ${fa.subclass.label()}; pick one family or contrast subclasses.")
+        }
+    }
+    let both_loud = (vb_is_loud_sc(fa.subclass) && vb_is_loud_sc(fb.subclass))
+        || (fa.axes[2] >= 188u8 && fb.axes[2] >= 188u8)
+    if both_loud {
+        let c = vb_clamp(0.76f32 + (1.0f32 - harmony) * 0.18f32, 0.70f32, 0.94f32)
+        return (c, "Competing voices — both fonts are highly expressive; calm one down with a neutral partner.")
+    }
+    let same_group = (vb_is_sans_sc(fa.subclass) && vb_is_sans_sc(fb.subclass))
+        || (vb_is_serif_sc(fa.subclass) && vb_is_serif_sc(fb.subclass))
+    if same_group && contrast < 0.20f32 && mean_dist < 0.18f32 {
+        let c = vb_clamp(0.70f32 - contrast, 0.52f32, 0.78f32)
+        return (c, "Low contrast — closely related styles can look accidental together.")
+    }
+    if harmony < 0.38f32 {
+        let c = vb_clamp(0.50f32 + (0.38f32 - harmony) * 0.75f32, 0.50f32, 0.78f32)
+        return (c, "Mood mismatch — very different warmth, era, or formality.")
+    }
+    let lack_contrast = std.f32.max(0.0f32, 0.42f32 - contrast)
+    let c = vb_clamp((1.0f32 - harmony) * 0.40f32 + lack_contrast * 0.45f32, 0.0f32, 0.44f32)
+    if c <= 0.20f32 {
+        (c, "Strong pairing — shared rhythm and tone with crisp contrast.")
+    } else {
+        (c, "Solid pairing — clear distinction between roles.")
+    }
+}
+
+/// Evaluates whether two font families pair cleanly or awkwardly clash.
+/// Returns `(clash, explanation)` where `0.0` is an ideal pairing and `1.0` is
+/// an awkward clash (e.g. two nearly identical neo-grotesks like `Inter` + `Roboto`).
+pub fn VibeIndex.pairing_clash(idx: VibeIndex, cat: FontCatalog, fam_a: str, fam_b: str) -> (f32, str) {
+    let na = normalize_name(fam_a)
+    let nb = normalize_name(fam_b)
+    if na.len() == 0u64 || nb.len() == 0u64 {
+        return (0.0f32, "Select two font families to check pairing harmony.")
+    }
+    if na == nb {
+        return (0.0f32, "Same family — vary weight, size, and tracking for hierarchy.")
+    }
+    if vb_is_curated_pair(na, nb) {
+        return (0.05f32, "Curated pairing — balanced harmony and contrast.")
+    }
+    let fb_map = if idx.loaded { Map.new() } else { vb_build_fallback_map() }
+    let ia = cat.find_by_name(fam_a)
+    let ib = cat.find_by_name(fam_b)
+    if ia is .Some(ca) && ib is .Some(cb) {
+        let fa = vb_resolve_vibe(idx, cat.entries[ca], fb_map)
+        let fb = vb_resolve_vibe(idx, cat.entries[cb], fb_map)
+        return vb_clash_from_vibes(na, nb, fa, fb)
+    }
+    (0.25f32, "One or both families are outside the catalog; unable to verify exact contrast.")
+}
+
+/// Suggests fonts tailored to the active design's visual cues ("Match my design").
+pub fn VibeIndex.match_design(
+    idx: VibeIndex,
+    cat: FontCatalog,
+    hint: DesignFontHint,
+    limit: u64,
+) -> Vec<VibeHit> {
+    if limit == 0u64 || cat.entries.len() == 0u64 { return [] }
+    let nudges: [f32; 16] = [0.0f32; 16]
+
+    // Palette warmth.
+    if hint.warm_palette {
+        nudges[0] += 0.45f32
+    } else {
+        nudges[0] -= 0.25f32
+    }
+
+    // Corner radius -> sharpness / softness / formality.
+    let rad = vb_finite(hint.avg_radius, 8.0f32)
+    if rad <= 2.0f32 {
+        nudges[1] += 0.55f32
+        nudges[15] += 0.25f32
+        nudges[12] += 0.15f32
+    } else if rad <= 6.0f32 {
+        nudges[1] += 0.25f32
+        nudges[6] += 0.15f32
+    } else if rad >= 18.0f32 {
+        nudges[1] -= 0.65f32
+        nudges[4] -= 0.35f32
+        nudges[0] += 0.20f32
+    } else if rad >= 12.0f32 {
+        nudges[1] -= 0.30f32
+        nudges[4] -= 0.15f32
+    }
+
+    // Accent chroma -> restraint vs expressiveness.
+    let ch = vb_finite(hint.accent_chroma, 0.1f32)
+    if ch < 0.04f32 {
+        nudges[5] += 0.30f32
+        nudges[2] -= 0.20f32
+        nudges[4] += 0.20f32
+    } else if ch > 0.18f32 {
+        nudges[2] += 0.40f32
+        nudges[4] -= 0.25f32
+    }
+
+    // Dark vs light surface.
+    if hint.dark {
+        nudges[6] += 0.20f32
+        nudges[3] += 0.20f32
+        nudges[5] += 0.10f32
+    } else {
+        nudges[0] += 0.10f32
+        nudges[13] += 0.10f32
+    }
+
+    // Layout density.
+    let dens = vb_finite(hint.density, 0.4f32)
+    if dens > 0.65f32 {
+        nudges[13] += 0.55f32
+        nudges[10] += 0.35f32
+        nudges[8] -= 0.20f32
+        nudges[2] -= 0.30f32
+    } else if dens < 0.25f32 {
+        nudges[5] += 0.30f32
+        nudges[2] += 0.25f32
+        nudges[7] += 0.20f32
+    }
+
+    // Genre cues.
+    let g = normalize_name(hint.genre)
+    if g == "appui" || g == "saas" || g == "dashboard" || g == "fintech" {
+        nudges[13] += 0.50f32; nudges[11] -= 0.55f32; nudges[3] += 0.30f32; nudges[6] += 0.25f32
+    } else if g == "editorial" || g == "blog" || g == "magazine" || g == "news" {
+        nudges[11] += 0.65f32; nudges[7] += 0.45f32; nudges[5] += 0.35f32; nudges[6] -= 0.40f32
+    } else if g == "luxury" || g == "fashion" || g == "architecture" {
+        nudges[5] += 0.80f32; nudges[7] += 0.60f32; nudges[4] += 0.45f32; nudges[11] += 0.45f32
+    } else if g == "hardware" || g == "industrial" || g == "braun" {
+        nudges[6] += 0.70f32; nudges[11] -= 0.65f32; nudges[2] -= 0.35f32; nudges[1] += 0.30f32
+    } else if g == "developer" || g == "code" || g == "devtools" || g == "cli" {
+        nudges[6] += 0.80f32; nudges[13] += 0.45f32; nudges[11] -= 0.55f32
+    } else if g == "brutalist" || g == "poster" || g == "zine" {
+        nudges[15] += 0.75f32; nudges[2] += 0.65f32; nudges[9] += 0.55f32
+    } else if g == "retro" || g == "vintage" {
+        nudges[14] += 0.80f32; nudges[0] += 0.45f32; nudges[2] += 0.40f32
+    } else if g == "playful" || g == "kids" || g == "consumer" {
+        nudges[4] -= 0.70f32; nudges[1] -= 0.60f32; nudges[0] += 0.45f32
+    } else if g == "book" || g == "literary" {
+        nudges[11] += 0.80f32; nudges[13] += 0.60f32; nudges[3] -= 0.55f32; nudges[6] -= 0.60f32
+    } else if g == "craft" || g == "coffee" || g == "bakery" || g == "ecommerce" {
+        nudges[0] += 0.55f32; nudges[6] -= 0.45f32; nudges[14] += 0.25f32
+    } else if g == "gaming" || g == "futuristic" || g == "scifi" || g == "music" {
+        nudges[3] += 0.65f32; nudges[6] += 0.55f32; nudges[2] += 0.55f32
+    } else if g == "portfolio" || g == "studio" {
+        nudges[2] += 0.30f32; nudges[5] += 0.30f32
+    }
+
+    let pool_limit = if limit + 24u64 < 64u64 { 64u64 } else { limit + 24u64 }
+    let q = VibeQuery {
+        text: "",
+        role: hint.role,
+        min_tier: 2u8,
+        category: .All,
+        subclass: .None,
+        variable_only: false,
+        exclude_overused: false,
+        anchor_family: "",
+        nudges,
+        limit: pool_limit,
+    }
+    let cands = idx.search(cat, q)
+    if hint.existing_fonts.len() == 0u64 {
+        if cands.len() > limit { cands.truncate(limit) }
+        return cands
+    }
+
+    let fb_map = if idx.loaded { Map.new() } else { vb_build_fallback_map() }
+    let ex_norms: Vec<str> = []
+    let ex_vibe_norms: Vec<str> = []
+    let ex_vibes: Vec<FontVibe> = []
+    let ei: u64 = 0u64
+    while ei < hint.existing_fonts.len() {
+        let en = normalize_name(hint.existing_fonts[ei])
+        if en.len() > 0u64 {
+            if cat.find_by_name(hint.existing_fonts[ei]) is .Some(ci) {
+                ex_vibe_norms.push(en.clone())
+                ex_vibes.push(vb_resolve_vibe(idx, cat.entries[ci], fb_map))
+            }
+            ex_norms.push(en)
+        }
+        ei += 1u64
+    }
+
+    let out: Vec<VibeHit> = []
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let h = cands[i]
+        let cn = cat.entries[h.cat_idx].norm
+        let already = false
+        let j: u64 = 0u64
+        while j < ex_norms.len() {
+            if cn == ex_norms[j] { already = true; break }
+            j += 1u64
+        }
+        if !already {
+            let fv = vb_resolve_vibe(idx, cat.entries[h.cat_idx], fb_map)
+            let adj: f32 = 0.0f32
+            let k: u64 = 0u64
+            while k < ex_vibes.len() {
+                let (clash, _) = vb_clash_from_vibes(cn, ex_vibe_norms[k], fv, ex_vibes[k])
+                if clash > 0.55f32 {
+                    adj -= (clash - 0.45f32) * 0.65f32
+                } else if clash < 0.22f32 {
+                    adj += (0.22f32 - clash) * 0.45f32
+                }
+                k += 1u64
+            }
+            out.push(VibeHit {
+                cat_idx: h.cat_idx,
+                name: h.name.clone(),
+                score: vb_finite(h.score + adj, 0.0f32),
+                tier: h.tier,
+                subclass: h.subclass,
+                reason: h.reason.clone(),
+                matched_paid: h.matched_paid.clone(),
+                map_x: h.map_x,
+                map_y: h.map_y,
+            })
+        }
+        i += 1u64
+    }
+    vb_sort_hits(mut out)
+    if out.len() > limit { out.truncate(limit) }
+    out
+}
+
+priv fn vb_upsert_pairing(mut out: Vec<FontPairing>, move cand: FontPairing) {
+    let dn = normalize_name(cand.display)
+    let bn = normalize_name(cand.body)
+    let i: u64 = 0u64
+    while i < out.len() {
+        if normalize_name(out[i].display) == dn && normalize_name(out[i].body) == bn {
+            if cand.score > out[i].score || (cand.curated && !out[i].curated && cand.score + 0.05f32 >= out[i].score) {
+                out[i] = cand
+            }
+            return
+        }
+        i += 1u64
+    }
+    out.push(cand)
+}
+
+priv fn vb_pick_mono(
+    cat: FontCatalog,
+    mono_pool: [u64],
+    mono_vibes: [FontVibe],
+    fd: FontVibe,
+    fb: FontVibe,
+    seed: u32,
+    fallback_name: str,
+) -> str {
+    if mono_pool.len() == 0u64 { return fallback_name.clone() }
+    let best_i: u64 = 0u64
+    let best_s: f32 = -999.0f32
+    let i: u64 = 0u64
+    while i < mono_pool.len() {
+        let fm = mono_vibes[i]
+        let (hb, _, _) = vb_pair_metrics(fb, fm)
+        let (hd, _, _) = vb_pair_metrics(fd, fm)
+        let s = hb * 0.50f32 + hd * 0.25f32 + (fm.quality.to_f32() / 100.0f32) * 0.25f32 + vb_hash_jitter(seed, mono_pool[i], 77u64) * 0.14f32
+        if s > best_s {
+            best_s = s
+            best_i = i
+        }
+        i += 1u64
+    }
+    cat.entries[mono_pool[best_i]].name.clone()
+}
+
+/// Generates Fontjoy-style contrastive display + body + mono pairings, blending
+/// matching `curated_pairings()` with live harmony/contrast scoring while
+/// penalizing near-identical same-subclass clashes.
+pub fn VibeIndex.pair(idx: VibeIndex, cat: FontCatalog, req: PairRequest) -> Vec<FontPairing> {
+    if req.limit == 0u64 || cat.entries.len() == 0u64 { return [] }
+    let fb_map = if idx.loaded { Map.new() } else { vb_build_fallback_map() }
+    let target_c = vb_clamp(vb_finite(req.contrast, 0.65f32), 0.0f32, 1.0f32)
+    let lock_d = req.lock_display.trim()
+    let lock_b = req.lock_body.trim()
+    let lock_m = req.lock_mono.trim()
+    let lock_dn = normalize_name(lock_d)
+    let lock_bn = normalize_name(lock_b)
+    let lock_mn = normalize_name(lock_m)
+    let vibe_l = vb_lower(req.vibe.trim())
+    let genre_n = normalize_name(req.genre)
+
+    // Build mono pool first (also used as fallback for curated pairings on tiny catalogs).
+    let mono_pool: Vec<u64> = []
+    let mono_vibes: Vec<FontVibe> = []
+    if lock_mn.len() > 0u64 {
+        if cat.find_by_name(lock_m) is .Some(mi) {
+            mono_pool.push(mi)
+            mono_vibes.push(vb_resolve_vibe(idx, cat.entries[mi], fb_map))
+        }
+    } else {
+        let mh = idx.search(cat, VibeQuery {
+            text: req.vibe.clone(),
+            role: .Mono,
+            min_tier: req.min_tier,
+            category: .Mono,
+            subclass: .None,
+            variable_only: false,
+            exclude_overused: false,
+            anchor_family: "",
+            nudges: [0.0f32; 16],
+            limit: 8u64,
+        })
+        let mi: u64 = 0u64
+        while mi < mh.len() {
+            let ci = mh[mi].cat_idx
+            mono_pool.push(ci)
+            mono_vibes.push(vb_resolve_vibe(idx, cat.entries[ci], fb_map))
+            mi += 1u64
+        }
+        if mono_pool.len() == 0u64 {
+            let k: u64 = 0u64
+            while k < cat.entries.len() && mono_pool.len() < 6u64 {
+                if cat.entries[k].category is .Mono {
+                    mono_pool.push(k)
+                    mono_vibes.push(vb_resolve_vibe(idx, cat.entries[k], fb_map))
+                }
+                k += 1u64
+            }
+        }
+    }
+    let default_mono = if lock_m.len() > 0u64 {
+        lock_m.clone()
+    } else if mono_pool.len() > 0u64 {
+        cat.entries[mono_pool[0]].name.clone()
+    } else {
+        "JetBrains Mono"
+    }
+
+    let cands: Vec<FontPairing> = []
+
+    // 1. Matching curated pairings.
+    let cps = curated_pairings()
+    let ci: u64 = 0u64
+    while ci < cps.len() {
+        let cp = cps[ci]
+        let dn = normalize_name(cp.display)
+        let bn = normalize_name(cp.body)
+        let mn = normalize_name(cp.mono)
+        let ok_lock = (lock_dn.len() == 0u64 || dn == lock_dn)
+            && (lock_bn.len() == 0u64 || bn == lock_bn)
+            && (lock_mn.len() == 0u64 || mn == lock_mn)
+        if ok_lock {
+            if cat.find_by_name(cp.display) is .Some(di) && cat.find_by_name(cp.body) is .Some(bi) {
+                let fd = vb_resolve_vibe(idx, cat.entries[di], fb_map)
+                let fb = vb_resolve_vibe(idx, cat.entries[bi], fb_map)
+                let (harmony, contrast, _) = vb_pair_metrics(fd, fb)
+                let c_fit = 1.0f32 - std.f32.abs(contrast - target_c)
+                let s = harmony * 0.40f32 + c_fit * 0.40f32 + 0.22f32
+                if genre_n.len() > 0u64 && normalize_name(cp.genre) == genre_n {
+                    s += 0.20f32
+                }
+                if vibe_l.len() > 0u64 {
+                    let cv = vb_lower(cp.vibe)
+                    let cn = vb_lower(cp.name)
+                    if cv.contains(vibe_l) || vibe_l.contains(cv) || cn.contains(vibe_l) {
+                        s += 0.22f32
+                    } else {
+                        let vt = vb_tokenize(vibe_l)
+                        let ti: u64 = 0u64
+                        while ti < vt.len() {
+                            if vt[ti].len() >= 3u64 && (cv.contains(vt[ti]) || cn.contains(vt[ti])) {
+                                s += 0.09f32
+                            }
+                            ti += 1u64
+                        }
+                    }
+                }
+                s += vb_hash_jitter(req.seed, di, bi) * 0.14f32
+                let mono_name = if lock_m.len() > 0u64 {
+                    lock_m.clone()
+                } else if cat.find_by_name(cp.mono) is .Some(mi) {
+                    cat.entries[mi].name.clone()
+                } else {
+                    vb_pick_mono(cat, mono_pool, mono_vibes, fd, fb, req.seed, default_mono)
+                }
+                vb_upsert_pairing(mut cands, FontPairing {
+                    display: cat.entries[di].name.clone(),
+                    body: cat.entries[bi].name.clone(),
+                    mono: mono_name,
+                    score: vb_finite(s, 0.0f32),
+                    contrast,
+                    harmony,
+                    label: cp.name.clone(),
+                    curated: true,
+                })
+            }
+        }
+        ci += 1u64
+    }
+
+    // 2. Live ML / axis contrastive pairings.
+    let disp_pool: Vec<u64> = []
+    if lock_dn.len() > 0u64 {
+        if cat.find_by_name(lock_d) is .Some(di) { disp_pool.push(di) }
+    } else {
+        let q_text = if req.vibe.trim().len() > 0u64 { req.vibe.clone() } else { req.genre.clone() }
+        let dh = idx.search(cat, VibeQuery {
+            text: q_text,
+            role: .Display,
+            min_tier: req.min_tier,
+            category: .All,
+            subclass: .None,
+            variable_only: false,
+            exclude_overused: false,
+            anchor_family: "",
+            nudges: [0.0f32; 16],
+            limit: 18u64,
+        })
+        let k: u64 = 0u64
+        while k < dh.len() { disp_pool.push(dh[k].cat_idx); k += 1u64 }
+    }
+
+    let body_pool: Vec<u64> = []
+    if lock_bn.len() > 0u64 {
+        if cat.find_by_name(lock_b) is .Some(bi) { body_pool.push(bi) }
+    } else {
+        let bh = idx.search(cat, VibeQuery {
+            text: "",
+            role: .Body,
+            min_tier: req.min_tier,
+            category: .All,
+            subclass: .None,
+            variable_only: false,
+            exclude_overused: false,
+            anchor_family: "",
+            nudges: [0.0f32; 16],
+            limit: 14u64,
+        })
+        let k: u64 = 0u64
+        while k < bh.len() { body_pool.push(bh[k].cat_idx); k += 1u64 }
+    }
+
+    let disp_vibes: Vec<FontVibe> = Vec.with_capacity(disp_pool.len())
+    let k: u64 = 0u64
+    while k < disp_pool.len() {
+        disp_vibes.push(vb_resolve_vibe(idx, cat.entries[disp_pool[k]], fb_map))
+        k += 1u64
+    }
+    let body_vibes: Vec<FontVibe> = Vec.with_capacity(body_pool.len())
+    k = 0u64
+    while k < body_pool.len() {
+        body_vibes.push(vb_resolve_vibe(idx, cat.entries[body_pool[k]], fb_map))
+        k += 1u64
+    }
+
+    let di_pos: u64 = 0u64
+    while di_pos < disp_pool.len() {
+        let di = disp_pool[di_pos]
+        let fd = disp_vibes[di_pos]
+        let dn = cat.entries[di].norm
+        let bi_pos: u64 = 0u64
+        while bi_pos < body_pool.len() {
+            let bi = body_pool[bi_pos]
+            let fb = body_vibes[bi_pos]
+            let bn = cat.entries[bi].norm
+            let same = di == bi
+            let allow_same = (lock_dn.len() > 0u64 && lock_bn.len() > 0u64) || target_c < 0.22f32
+            if !same || allow_same {
+                let (harmony, contrast, mean_dist) = vb_pair_metrics(fd, fb)
+                let c_fit = 1.0f32 - std.f32.abs(contrast - target_c)
+                let q_avg = (fd.quality.to_f32() + fb.quality.to_f32()) / 200.0f32
+                let body_read = vb_axis_norm(fb.axes[13]) * 0.10f32
+                let s = harmony * 0.42f32 + c_fit * 0.42f32 + q_avg * 0.14f32 + body_read
+
+                // Reward 32-D embedding compatibility when both have ML embeddings.
+                let d_sq = vb_dot_i8_32(fd.emb, fd.emb)
+                if d_sq > 0i32 && !same {
+                    let cos = vb_cosine_i8_32(fd.emb, d_sq, fb.emb)
+                    // Avoid near-duplicate embeddings (> 0.92) when target contrast is high.
+                    if cos > 0.92f32 && target_c > 0.35f32 {
+                        s -= 0.25f32
+                    } else {
+                        let emb_contrast = vb_clamp((1.0f32 - cos) * 0.5f32, 0.0f32, 1.0f32)
+                        s += (1.0f32 - std.f32.abs(emb_contrast - target_c)) * 0.08f32
+                    }
+                }
+
+                // Penalize near-identical same-subclass clashes and competing loud voices.
+                if !same && fd.subclass == fb.subclass && contrast < 0.32f32 && mean_dist < 0.28f32 {
+                    s -= 0.58f32
+                } else if !same && vb_same_superfamily(dn, bn) && fd.subclass != fb.subclass {
+                    s += 0.10f32
+                }
+                if !same && ((vb_is_loud_sc(fd.subclass) && vb_is_loud_sc(fb.subclass)) || (fd.axes[2] >= 188u8 && fb.axes[2] >= 188u8)) {
+                    s -= 0.45f32
+                }
+                if (fb.flags & (VF_DISPLAY_ONLY | VF_IS_ALL_CAPS | VF_IS_PIXEL)) != 0u16 {
+                    s -= 0.35f32
+                }
+                // Slight preference for display rank when a vibe query was given.
+                if vibe_l.len() > 0u64 && lock_dn.len() == 0u64 {
+                    s += std.f32.max(0.0f32, 0.14f32 - di_pos.to_f32() * 0.01f32)
+                }
+                s += vb_hash_jitter(req.seed, di, bi) * 0.16f32
+
+                let mono_name = if lock_m.len() > 0u64 {
+                    lock_m.clone()
+                } else {
+                    vb_pick_mono(cat, mono_pool, mono_vibes, fd, fb, req.seed, default_mono)
+                }
+                let lbl = if same {
+                    "Single-family ${vb_short_subclass(fd.subclass)}"
+                } else {
+                    "${vb_short_subclass(fd.subclass)} + ${vb_short_subclass(fb.subclass)}"
+                }
+                vb_upsert_pairing(mut cands, FontPairing {
+                    display: cat.entries[di].name.clone(),
+                    body: cat.entries[bi].name.clone(),
+                    mono: mono_name,
+                    score: vb_finite(s, 0.0f32),
+                    contrast,
+                    harmony,
+                    label: lbl,
+                    curated: false,
+                })
+            }
+            bi_pos += 1u64
+        }
+        di_pos += 1u64
+    }
+
+    cands.sort_unstable_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            let dc = std.text.cmp(a.display, b.display)
+            if dc is .Equal { std.text.cmp(a.body, b.body) } else { dc }
+        }
+    }
+
+    // Gentle diversity cap: at most 2 pairings per display font when unlocked.
+    if lock_dn.len() == 0u64 && cands.len() > req.limit {
+        let picked: Vec<FontPairing> = Vec.with_capacity(req.limit)
+        let used_idx: Vec<bool> = Vec.filled(cands.len(), false)
+        let counts: Map<str, u64> = Map.new()
+        let i: u64 = 0u64
+        while i < cands.len() && picked.len() < req.limit {
+            let dn = normalize_name(cands[i].display)
+            let cnt = match counts.lookup_str(dn) { .Some(c) => c, .None => 0u64 }
+            if cnt < 2u64 {
+                counts.insert(move dn, cnt + 1u64)
+                used_idx[i] = true
+                picked.push(FontPairing {
+                    display: cands[i].display.clone(),
+                    body: cands[i].body.clone(),
+                    mono: cands[i].mono.clone(),
+                    score: cands[i].score,
+                    contrast: cands[i].contrast,
+                    harmony: cands[i].harmony,
+                    label: cands[i].label.clone(),
+                    curated: cands[i].curated,
+                })
+            }
+            i += 1u64
+        }
+        i = 0u64
+        while i < cands.len() && picked.len() < req.limit {
+            if !used_idx[i] {
+                picked.push(FontPairing {
+                    display: cands[i].display.clone(),
+                    body: cands[i].body.clone(),
+                    mono: cands[i].mono.clone(),
+                    score: cands[i].score,
+                    contrast: cands[i].contrast,
+                    harmony: cands[i].harmony,
+                    label: cands[i].label.clone(),
+                    curated: cands[i].curated,
+                })
+            }
+            i += 1u64
+        }
+        return picked
+    }
+
+    if cands.len() > req.limit {
+        cands.truncate(req.limit)
+    }
+    cands
+}
+
+// ---------------------------------------------------------------------------
+// Agent-facing JSON inspection
+// ---------------------------------------------------------------------------
+
+priv fn vb_write_flags(mut w: std.json.Writer, flags: u16) {
+    w.begin_array()
+    if (flags & VF_REAL_RENDER) != 0u16 { w.str("real_render") }
+    if (flags & VF_HAS_TNUM) != 0u16 { w.str("has_tnum") }
+    if (flags & VF_HAS_LIGA) != 0u16 { w.str("has_liga") }
+    if (flags & VF_HAS_OPSZ) != 0u16 { w.str("has_opsz") }
+    if (flags & VF_WORKHORSE_UI) != 0u16 { w.str("workhorse_ui") }
+    if (flags & VF_WORKHORSE_BODY) != 0u16 { w.str("workhorse_body") }
+    if (flags & VF_DISPLAY_ONLY) != 0u16 { w.str("display_only") }
+    if (flags & VF_OVERUSED_AI_DEFAULT) != 0u16 { w.str("overused_ai_default") }
+    if (flags & VF_HAS_CYRILLIC) != 0u16 { w.str("has_cyrillic") }
+    if (flags & VF_HAS_CJK) != 0u16 { w.str("has_cjk") }
+    if (flags & VF_IS_PIXEL) != 0u16 { w.str("is_pixel") }
+    if (flags & VF_IS_STENCIL) != 0u16 { w.str("is_stencil") }
+    if (flags & VF_IS_ALL_CAPS) != 0u16 { w.str("is_all_caps") }
+    w.end_array()
+}
+
+/// Returns a clean, self-contained JSON report for agents describing `family`:
+/// tier, quality, subclass, 16 named axes, flags, weights, variable axes,
+/// license, vibe description, top 5 similar fonts, top 3 pairings, and
+/// paid-font equivalents.
+pub fn VibeIndex.inspect_json(idx: VibeIndex, cat: FontCatalog, family: str) -> str {
+    let w = std.json.Writer.with_capacity(1024u64)
+    let found = cat.find_by_name(family)
+    if found is .None {
+        w.begin_object()
+        w.field_bool("found", false)
+        w.field_str("query", family)
+        if find_paid_alt(family) is .Some(pa) {
+            w.key("paid_alt")
+            w.begin_object()
+            w.field_str("paid", pa.paid)
+            w.field_str("note", pa.note)
+            w.key("alts")
+            w.begin_array()
+            let i: u64 = 0u64
+            while i < pa.alts.len() {
+                w.str(pa.alts[i])
+                i += 1u64
+            }
+            w.end_array()
+            w.end_object()
+        } else {
+            w.field_null("paid_alt")
+        }
+        w.end_object()
+        return w.finish()
+    }
+
+    let ci = match found { .Some(v) => v, .None => 0u64 }
+    let e = cat.entries[ci]
+    let indexed = idx.get_for_entry(e) is .Some(_)
+    let fb_map = if indexed { Map.new() } else { vb_build_fallback_map() }
+    let fv = vb_resolve_vibe(idx, e, fb_map)
+
+    let sim = idx.similar(cat, e.name, [0.0f32; 16], 2u8, 5u64)
+    let pair_req = if vb_is_mono(fv, e) {
+        PairRequest { lock_mono: e.name.clone(), limit: 3u64 }
+    } else if (fv.flags & VF_WORKHORSE_BODY) != 0u16 && (fv.flags & VF_DISPLAY_ONLY) == 0u16 && fv.axes[2] < 120u8 {
+        PairRequest { lock_body: e.name.clone(), limit: 3u64 }
+    } else {
+        PairRequest { lock_display: e.name.clone(), limit: 3u64 }
+    }
+    let pairs = idx.pair(cat, pair_req)
+
+    w.begin_object()
+    w.field_bool("found", true)
+    w.field_str("id", e.id)
+    w.field_str("name", e.name)
+    w.field_str("source", e.source.tag())
+    w.field_str("category", e.category.tag())
+    w.field_str("license", e.license)
+    w.field_bool("variable", e.variable)
+    w.field_bool("italic", e.italic)
+    w.field_bool("indexed", indexed)
+    w.field_u64("tier", fv.tier.to_u64())
+    w.field_u64("quality", fv.quality.to_u64())
+    w.field_u64("weight_count", fv.weight_count.to_u64())
+    w.field_str("subclass", fv.subclass.tag())
+    w.field_str("subclass_label", fv.subclass.label())
+    w.field_str("vibe", describe_vibe(fv))
+
+    w.key("map")
+    w.begin_object()
+    w.field_f32("x", vb_finite(fv.map_x, 0.5f32))
+    w.field_f32("y", vb_finite(fv.map_y, 0.5f32))
+    w.end_object()
+
+    w.key("axes")
+    w.begin_object()
+    let a: u64 = 0u64
+    while a < 16u64 {
+        w.field_u64(vb_axis_key(a), fv.axes[a].to_u64())
+        a += 1u64
+    }
+    w.end_object()
+
+    w.key("flags")
+    vb_write_flags(mut w, fv.flags)
+
+    w.key("weights")
+    w.begin_array()
+    let wi: u64 = 0u64
+    while wi < e.weights.len() {
+        w.u64(e.weights[wi].to_u64())
+        wi += 1u64
+    }
+    w.end_array()
+
+    w.key("variable_axes")
+    w.begin_array()
+    let ai: u64 = 0u64
+    while ai < e.axes.len() {
+        w.str(e.axes[ai])
+        ai += 1u64
+    }
+    w.end_array()
+
+    w.key("similar")
+    w.begin_array()
+    let si: u64 = 0u64
+    while si < sim.len() {
+        w.begin_object()
+        w.field_str("name", sim[si].name)
+        w.field_f32("score", vb_finite(sim[si].score, 0.0f32))
+        w.field_str("subclass", sim[si].subclass.tag())
+        w.field_str("reason", sim[si].reason)
+        w.end_object()
+        si += 1u64
+    }
+    w.end_array()
+
+    w.key("pairs")
+    w.begin_array()
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        w.begin_object()
+        w.field_str("display", pairs[pi].display)
+        w.field_str("body", pairs[pi].body)
+        w.field_str("mono", pairs[pi].mono)
+        w.field_f32("score", vb_finite(pairs[pi].score, 0.0f32))
+        w.field_f32("contrast", vb_finite(pairs[pi].contrast, 0.0f32))
+        w.field_f32("harmony", vb_finite(pairs[pi].harmony, 0.0f32))
+        w.field_str("label", pairs[pi].label)
+        w.field_bool("curated", pairs[pi].curated)
+        w.end_object()
+        pi += 1u64
+    }
+    w.end_array()
+
+    w.key("paid_equivalents")
+    w.begin_array()
+    let all_paid = paid_font_alts()
+    let pfi: u64 = 0u64
+    while pfi < all_paid.len() {
+        let j: u64 = 0u64
+        while j < all_paid[pfi].alts.len() {
+            if normalize_name(all_paid[pfi].alts[j]) == e.norm {
+                w.str(all_paid[pfi].paid)
+                break
+            }
+            j += 1u64
+        }
+        pfi += 1u64
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn vb_test_encode_bin(
+    recs: [FontVibe],
+    terms: [VibeVocab],
+    hdr_flags: u16,
+) -> Vec<u8> {
+    let fonts_off: u32 = 32u32
+    let vocab_off: u32 = fonts_off + (recs.len() * 76u64).to_u32()
+    let strings_off: u32 = vocab_off + (terms.len() * 56u64).to_u32()
+
+    let buf: Vec<u8> = Vec.with_capacity(strings_off.to_u64() + 128u64)
+    buf.push_u32_le(BDFV_MAGIC)
+    buf.push_u16_le(1u16)
+    buf.push_u16_le(hdr_flags)
+    buf.push_u32_le(recs.len().to_u32())
+    buf.push_u16_le(32u16)
+    buf.push_u16_le(16u16)
+    buf.push_u32_le(terms.len().to_u32())
+    buf.push_u32_le(fonts_off)
+    buf.push_u32_le(vocab_off)
+    buf.push_u32_le(strings_off)
+
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let r = recs[i]
+        buf.push_u64_le(r.id_hash)
+        buf.push_byte(r.tier)
+        buf.push_byte(r.subclass.to_u8())
+        buf.push_u16_le(r.flags)
+        buf.push_u16_le(std.f32.round(vb_clamp(r.map_x, 0.0f32, 1.0f32) * 65535.0f32).to_u16())
+        buf.push_u16_le(std.f32.round(vb_clamp(r.map_y, 0.0f32, 1.0f32) * 65535.0f32).to_u16())
+        buf.push_byte(r.quality)
+        buf.push_byte(r.weight_count)
+        buf.push_u16_le(0u16)
+        let a: u64 = 0u64
+        while a < 16u64 { buf.push_byte(r.axes[a]); a += 1u64 }
+        let g: u64 = 0u64
+        while g < 8u64 { buf.push_byte(r.geom8[g]); g += 1u64 }
+        let e: u64 = 0u64
+        while e < 32u64 { buf.push_byte(r.emb[e].to_u8()); e += 1u64 }
+        i += 1u64
+    }
+
+    let str_blob: Vec<u8> = []
+    let vi: u64 = 0u64
+    while vi < terms.len() {
+        let t = terms[vi]
+        let off = str_blob.len().to_u32()
+        let len = t.term.len().to_u16()
+        str_blob.push_str(t.term)
+        buf.push_u32_le(off)
+        buf.push_u16_le(len)
+        buf.push_byte(std.f32.round(vb_clamp(t.weight * 128.0f32, 1.0f32, 255.0f32)).to_u8())
+        buf.push_byte(t.subclass_hint)
+        let a: u64 = 0u64
+        while a < 16u64 { buf.push_byte(t.axis_delta[a].to_u8()); a += 1u64 }
+        let e: u64 = 0u64
+        while e < 32u64 { buf.push_byte(t.emb[e].to_u8()); e += 1u64 }
+        vi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < str_blob.len() {
+        buf.push_byte(str_blob[si])
+        si += 1u64
+    }
+    buf
+}
+
+priv fn vb_test_make_rec(
+    id: str,
+    tier: u8,
+    sc: FontSubclass,
+    flags: u16,
+    quality: u8,
+    warmth: u8,
+    sharpness: u8,
+    width: u8,
+    serifness: u8,
+    e0: i8,
+    e1: i8,
+    e2: i8,
+) -> FontVibe {
+    let axes = vb_subclass_axes(sc)
+    axes[0] = warmth
+    axes[1] = sharpness
+    axes[8] = width
+    axes[11] = serifness
+    let emb: [i8; 32] = [0i8; 32]
+    emb[0] = e0
+    emb[1] = e1
+    emb[2] = e2
+    FontVibe {
+        id_hash: fnv1a_id(id),
+        tier,
+        subclass: sc,
+        flags,
+        map_x: warmth.to_f32() / 255.0f32,
+        map_y: serifness.to_f32() / 255.0f32,
+        quality,
+        weight_count: 7u8,
+        axes,
+        geom8: vb_subclass_geom8(sc),
+        emb,
+    }
+}
+
+priv fn vb_test_paint_rect(mut rgba: Vec<u8>, w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32, lum: u8) {
+    let y = y0
+    while y <= y1 && y < h {
+        let x = x0
+        while x <= x1 && x < w {
+            let p = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            rgba[p] = lum
+            rgba[p + 1u64] = lum
+            rgba[p + 2u64] = lum
+            rgba[p + 3u64] = 255u8
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+test "fnv1a_id known 64-bit vectors and curated metadata" {
+    assert fnv1a_id("") == 0xcbf2_9ce4_8422_2325u64
+    assert fnv1a_id("a") == 0xaf63_dc4c_8601_ec8cu64
+    assert fnv1a_id("foobar") == 0x8594_4171_f739_67e8u64
+    assert fnv1a_id("inter") == 0xfaea_f88f_4373_1c89u64
+    assert fnv1a_id("jetbrains-mono") == 0x2188_8ecf_23f4_5c83u64
+    assert fnv1a_id("instrument-serif") == 0xaf05_451c_4f94_93a0u64
+
+    let i: u8 = 0u8
+    while i < 18u8 {
+        let sc = FontSubclass.from_u8(i)
+        assert sc.to_u8() == i
+        assert sc.label().len() > 0u64
+        assert sc.tag().len() > 0u64
+        i += 1u8
+    }
+    assert FontSubclass.from_u8(99u8) == .SymbolOther
+    assert FontRole.from_tag("ui") == .Some(.Ui)
+    assert FontRole.from_tag("mono") == .Some(.Mono)
+    assert FontRole.from_tag("nope") == .None
+    assert FontRole.Display.label() == "Display"
+    assert FontRole.Body.tag() == "body"
+
+    assert vibe_presets().len() == 16u64
+    assert nudge_chips().len() == 16u64
+    assert paid_font_alts().len() >= 66u64
+    assert curated_pairings().len() >= 40u64
+    assert curated_fallback_names().len() >= 120u64
+
+    let (an, alo, ahi) = axis_label(0u32)
+    assert an == "Warmth" && alo == "Cold" && ahi == "Warm"
+    let (bn, _, _) = axis_label(15u32)
+    assert bn == "Brutalism"
+}
+
+test "find_paid_alt matches famous commercial and system fonts" {
+    let nm = find_paid_alt("PP Neue Montreal")
+    assert nm is .Some(_)
+    if nm is .Some(pa) {
+        assert pa.paid == "PP Neue Montreal"
+        assert pa.alts.len() >= 3u64
+    }
+    // Dropped foundry prefix & case-insensitivity.
+    assert find_paid_alt("neue montreal") is .Some(_)
+    // Diacritic folding.
+    assert find_paid_alt("Söhne") is .Some(_)
+    assert find_paid_alt("sohne") is .Some(_)
+    assert find_paid_alt("soehne") is .Some(_)
+
+    let bm = find_paid_alt("Berkeley Mono")
+    assert bm is .Some(_)
+    if bm is .Some(pa) {
+        assert pa.paid == "Berkeley Mono"
+        assert pa.alts[0] == "Commit Mono"
+    }
+    assert find_paid_alt("TX-02") is .Some(_)
+
+    let ms = find_paid_alt("Marlin Soft SQ")
+    assert ms is .Some(_)
+    if ms is .Some(pa) {
+        assert pa.paid == "Marlin Soft SQ"
+        assert pa.alts.len() >= 3u64
+    }
+    assert find_paid_alt("Suisse Int'l") is .Some(_)
+    assert find_paid_alt("Totally Nonexistent Zxqv Font") is .None
+}
+
+test "BDFV v1 synthetic encode/decode and corrupt/truncated rejection" {
+    let r0 = vb_test_make_rec("inter", 3u8, .NeoGrotesk, VF_REAL_RENDER | VF_WORKHORSE_UI | VF_OVERUSED_AI_DEFAULT, 96u8, 95u8, 170u8, 128u8, 15u8, 120i8, -30i8, 10i8)
+    let r1 = vb_test_make_rec("instrument-serif", 3u8, .EditorialSerif, VF_REAL_RENDER | VF_DISPLAY_ONLY, 95u8, 195u8, 150u8, 96u8, 235u8, -20i8, 118i8, 35i8)
+    let recs: Vec<FontVibe> = [r0, r1]
+
+    let ad: [i8; 16] = [0i8; 16]
+    ad[0] = 100i8
+    let ve: [i8; 32] = [0i8; 32]
+    ve[1] = 127i8
+    let terms: Vec<VibeVocab> = [
+        VibeVocab { term: "warm", weight: 1.0f32, subclass_hint: 255u8, axis_delta: ad, emb: ve },
+        VibeVocab { term: "quiet luxury", weight: 1.5f32, subclass_hint: 8u8, axis_delta: ad, emb: ve },
+    ]
+
+    let bin = vb_test_encode_bin(recs, terms, 1u16)
+    let idx = VibeIndex.new()
+    let res = idx.load_bin(bin)
+    assert res == .Ok(2u32)
+    assert idx.loaded && idx.has_ml
+    assert idx.vocab.len() == 2u64
+    let got = idx.get_for_id("inter")
+    assert got is .Some(_)
+    if got is .Some(fv) {
+        assert fv.tier == 3u8
+        assert fv.subclass == .NeoGrotesk
+        assert fv.quality == 96u8
+        assert fv.axes[0] == 95u8
+        assert fv.emb[0] == 120i8 && fv.emb[1] == -30i8
+        assert (fv.flags & VF_OVERUSED_AI_DEFAULT) != 0u16
+    }
+    let desc = describe_vibe(r1)
+    assert desc.len() > 0u64 && desc.contains("·")
+
+    // Truncated header & truncated body must return Err without clobbering idx.
+    assert idx.load_bin(bin[0u64..12u64]) is .Err(_)
+    assert idx.load_bin(bin[0u64..(bin.len() - 1u64)]) is .Err(_)
+    assert idx.loaded && idx.records.len() == 2u64
+
+    // Bad magic.
+    let bad_magic = bin.clone()
+    bad_magic[0] = 0u8
+    assert idx.load_bin(bad_magic) is .Err(_)
+
+    // Bad version.
+    let bad_ver = bin.clone()
+    bad_ver.put_u16_le(4u64, 99u16)
+    assert idx.load_bin(bad_ver) is .Err(_)
+
+    // Huge font_count (overflow guard).
+    let bad_cnt = bin.clone()
+    bad_cnt.put_u32_le(8u64, 0xffff_ffffu32)
+    assert idx.load_bin(bad_cnt) is .Err(_)
+
+    // Invalid subclass byte (> 17).
+    let bad_sc = bin.clone()
+    bad_sc[32u64 + 9u64] = 42u8
+    assert idx.load_bin(bad_sc) is .Err(_)
+
+    // Invalid UTF-8 inside vocab string blob.
+    let bad_utf8 = bin.clone()
+    bad_utf8[bad_utf8.len() - 1u64] = 0xffu8
+    assert idx.load_bin(bad_utf8) is .Err(_)
+
+    // Out-of-bounds vocab str_off.
+    let bad_str = bin.clone()
+    let voff = 32u64 + 2u64 * 76u64
+    bad_str.put_u32_le(voff, 99999u32)
+    assert idx.load_bin(bad_str) is .Err(_)
+
+    // Still intact after all failed loads.
+    assert idx.records.len() == 2u64
+}
+
+test "curated_list fallback, search NL/negation/tier-fallback, similar, search_xy, map_points" {
+    let cat = FontCatalog.new()
+    // Inject a tier-1 obscure font and a leading-punctuation junk font.
+    let junk = FontEntry {
+        id: "crass-roots-alt",
+        name: "!CRASS ROOTS Alt",
+        norm: "crassrootsalt",
+        source: .FontLibrary,
+        category: .Display,
+        weights: [400u16],
+    }
+    let j_idx = cat.entries.len()
+    cat.by_norm.insert("crassrootsalt", j_idx)
+    cat.entries.push(junk)
+
+    let rare = FontEntry {
+        id: "zxqv-obscure",
+        name: "Zxqv Obscure",
+        norm: "zxqvobscure",
+        source: .FontLibrary,
+        category: .Sans,
+        weights: [400u16],
+    }
+    let r_idx = cat.entries.len()
+    cat.by_norm.insert("zxqvobscure", r_idx)
+    cat.entries.push(rare)
+
+    let idx = VibeIndex.new()
+    // Before load_bin: curated_list uses curated_fallback_names(), never !CRASS ROOTS Alt.
+    let fb_cur = idx.curated_list(cat, .All, .Any, 20u64)
+    assert fb_cur.len() >= 10u64
+    let ci: u64 = 0u64
+    while ci < fb_cur.len() {
+        assert fb_cur[ci].name != "!CRASS ROOTS Alt"
+        ci += 1u64
+    }
+    let fb_mono = idx.curated_list(cat, .All, .Mono, 10u64)
+    assert fb_mono.len() >= 2u64
+    assert fb_mono[0].subclass == .MonoCode
+    let fb_disp = idx.curated_list(cat, .All, .Display, 20u64)
+    assert fb_disp.len() >= 2u64 && fb_disp.len() < fb_cur.len()
+    ci = 0u64
+    while ci < fb_disp.len() {
+        assert fb_disp[ci].name != "Inter" && fb_disp[ci].name != "JetBrains Mono"
+        ci += 1u64
+    }
+
+    // Load a synthetic BDFV v1 index covering key seed fonts + rare tier-1 + junk tier-0.
+    let recs: Vec<FontVibe> = [
+        vb_test_make_rec("inter", 3u8, .NeoGrotesk, VF_REAL_RENDER | VF_WORKHORSE_UI | VF_WORKHORSE_BODY | VF_OVERUSED_AI_DEFAULT, 96u8, 90u8, 165u8, 128u8, 18u8, 120i8, 10i8, 0i8),
+        vb_test_make_rec("roboto", 2u8, .NeoGrotesk, VF_REAL_RENDER | VF_WORKHORSE_UI | VF_OVERUSED_AI_DEFAULT, 84u8, 88u8, 162u8, 126u8, 20u8, 118i8, 8i8, 0i8),
+        vb_test_make_rec("geist", 3u8, .NeoGrotesk, VF_REAL_RENDER | VF_WORKHORSE_UI | VF_WORKHORSE_BODY, 96u8, 70u8, 195u8, 124u8, 16u8, 115i8, -20i8, 15i8),
+        vb_test_make_rec("dm-sans", 3u8, .GeometricSans, VF_REAL_RENDER | VF_WORKHORSE_UI | VF_WORKHORSE_BODY, 94u8, 210u8, 140u8, 134u8, 20u8, 105i8, 60i8, 0i8),
+        vb_test_make_rec("plus-jakarta-sans", 3u8, .GeometricSans, VF_REAL_RENDER | VF_WORKHORSE_UI | VF_WORKHORSE_BODY, 95u8, 185u8, 150u8, 138u8, 20u8, 108i8, 50i8, 0i8),
+        vb_test_make_rec("satoshi", 3u8, .GeometricSans, VF_REAL_RENDER | VF_WORKHORSE_UI | VF_WORKHORSE_BODY, 96u8, 140u8, 165u8, 132u8, 18u8, 112i8, 30i8, 0i8),
+        vb_test_make_rec("space-grotesk", 3u8, .GeometricSans, VF_REAL_RENDER, 92u8, 120u8, 210u8, 190u8, 22u8, 95i8, 15i8, 60i8),
+        vb_test_make_rec("nunito", 3u8, .RoundedSans, VF_REAL_RENDER | VF_WORKHORSE_UI, 88u8, 220u8, 35u8, 136u8, 18u8, 70i8, 90i8, 0i8),
+        vb_test_make_rec("instrument-serif", 3u8, .EditorialSerif, VF_REAL_RENDER | VF_DISPLAY_ONLY, 96u8, 200u8, 155u8, 90u8, 240u8, -10i8, 110i8, -40i8),
+        vb_test_make_rec("newsreader", 3u8, .EditorialSerif, VF_REAL_RENDER | VF_WORKHORSE_BODY | VF_HAS_OPSZ, 95u8, 190u8, 145u8, 120u8, 232u8, -5i8, 105i8, -35i8),
+        vb_test_make_rec("fraunces", 3u8, .EditorialSerif, VF_REAL_RENDER | VF_HAS_OPSZ, 94u8, 225u8, 100u8, 132u8, 228u8, -15i8, 115i8, -20i8),
+        vb_test_make_rec("jetbrains-mono", 3u8, .MonoCode, VF_REAL_RENDER | VF_HAS_LIGA | VF_HAS_TNUM, 97u8, 85u8, 180u8, 132u8, 40u8, 20i8, -10i8, 120i8),
+        vb_test_make_rec("geist-mono", 3u8, .MonoCode, VF_REAL_RENDER | VF_HAS_TNUM, 96u8, 75u8, 190u8, 130u8, 35u8, 25i8, -15i8, 118i8),
+        vb_test_make_rec("crass-roots-alt", 0u8, .DisplayExpressive, 0u16, 10u8, 128u8, 128u8, 128u8, 128u8, 0i8, 0i8, 0i8),
+        vb_test_make_rec("zxqv-obscure", 1u8, .HumanistSans, 0u16, 45u8, 128u8, 128u8, 128u8, 25u8, 0i8, 0i8, 0i8),
+    ]
+    let warm_d: [i8; 16] = [0i8; 16]
+    warm_d[0] = 110i8
+    let warm_e: [i8; 32] = [0i8; 32]
+    warm_e[1] = 127i8
+    let mono_d: [i8; 16] = [0i8; 16]
+    mono_d[6] = 120i8
+    let mono_e: [i8; 32] = [0i8; 32]
+    mono_e[2] = 127i8
+    let terms: Vec<VibeVocab> = [
+        VibeVocab { term: "warm", weight: 1.0f32, subclass_hint: 255u8, axis_delta: warm_d, emb: warm_e },
+        VibeVocab { term: "crisp dev terminal", weight: 1.4f32, subclass_hint: 12u8, axis_delta: mono_d, emb: mono_e },
+    ]
+    assert idx.load_bin(vb_test_encode_bin(recs, terms, 1u16)) == .Ok(15u32)
+
+    // "like helvetica but warmer" -> matches paid alt, boosts warm sans over cool Geist.
+    let like_h = idx.search(cat, VibeQuery { text: "like helvetica but warmer", limit: 6u64 })
+    assert like_h.len() >= 3u64
+    assert like_h[0].matched_paid == "Helvetica"
+    assert like_h[0].name == "DM Sans" || like_h[0].name == "Plus Jakarta Sans" || like_h[0].name == "Nunito"
+
+    // "like Inter but warmer" excludes Inter itself.
+    let like_i = idx.search(cat, VibeQuery { text: "like Inter but warmer", limit: 6u64 })
+    let k: u64 = 0u64
+    while k < like_i.len() {
+        assert like_i[k].name != "Inter"
+        k += 1u64
+    }
+
+    // "like neue montreal but sharper and wider" -> Space Grotesk rises to top.
+    let like_nm = idx.search(cat, VibeQuery { text: "like neue montreal but sharper and wider", limit: 5u64 })
+    assert like_nm.len() >= 2u64
+    assert like_nm[0].name == "Space Grotesk"
+
+    // Direct paid-font alias search ("PP Neue Montreal" -> Satoshi / Plus Jakarta Sans in seed catalog).
+    let paid_q = idx.search(cat, VibeQuery { text: "PP Neue Montreal", limit: 4u64 })
+    assert paid_q.len() >= 2u64
+    assert paid_q[0].matched_paid == "PP Neue Montreal"
+    assert paid_q[0].name == "Satoshi"
+
+    // 3-gram vocab match + "less warm" multiplier inversion.
+    let g3_q = idx.search(cat, VibeQuery { text: "crisp dev terminal", limit: 3u64 })
+    assert g3_q.len() >= 1u64
+    assert g3_q[0].subclass == .MonoCode
+
+    let less_w = idx.search(cat, VibeQuery { text: "less warm", category: .Sans, limit: 3u64 })
+    assert less_w.len() >= 1u64
+    assert less_w[0].name == "Geist" || less_w[0].name == "Inter"
+
+    // Negations: "warm not serif no mono without inter -script".
+    let neg = idx.search(cat, VibeQuery { text: "warm not serif no mono without inter -script", limit: 20u64 })
+    assert neg.len() >= 3u64
+    k = 0u64
+    while k < neg.len() {
+        assert neg[k].name != "Inter"
+        assert !vb_is_serif_sc(neg[k].subclass)
+        assert neg[k].subclass != .MonoCode && neg[k].subclass != .MonoRetroPixel
+        assert neg[k].subclass != .Script
+        k += 1u64
+    }
+
+    // exclude_overused applies gentle -0.08 penalty to Inter vs Geist (same quality 96).
+    let ui_no_over = idx.search(cat, VibeQuery { role: .Ui, exclude_overused: true, limit: 5u64 })
+    assert ui_no_over.len() >= 2u64
+    assert ui_no_over[0].name == "Geist"
+
+    // Role = Display filters out UI/body sans and code-mono on both curated_list and search (T435).
+    let cur_any = idx.curated_list(cat, .All, .Any, 50u64)
+    let cur_disp = idx.curated_list(cat, .All, .Display, 50u64)
+    assert cur_disp.len() >= 2u64 && cur_disp.len() < cur_any.len()
+    k = 0u64
+    while k < cur_disp.len() {
+        assert cur_disp[k].name != "Inter" && cur_disp[k].name != "Geist"
+        assert cur_disp[k].subclass != .MonoCode
+        k += 1u64
+    }
+    let all_any = idx.search(cat, VibeQuery { role: .Any, min_tier: 1u8, limit: 50u64 })
+    let all_disp = idx.search(cat, VibeQuery { role: .Display, min_tier: 1u8, limit: 50u64 })
+    assert all_disp.len() >= 2u64 && all_disp.len() < all_any.len()
+    k = 0u64
+    while k < all_disp.len() {
+        assert all_disp[k].name != "Inter" && all_disp[k].name != "Geist" && all_disp[k].name != "Roboto"
+        assert all_disp[k].subclass != .MonoCode
+        k += 1u64
+    }
+
+    // Direct name search automatically falls back from min_tier=2 to min_tier=1.
+    let rare_hits = idx.search(cat, VibeQuery { text: "zxqv", min_tier: 2u8, limit: 10u64 })
+    assert rare_hits.len() == 1u64
+    assert rare_hits[0].name == "Zxqv Obscure"
+
+    // Tier-0 broken/hidden stays excluded on fallback.
+    let junk_hits = idx.search(cat, VibeQuery { text: "crass roots", min_tier: 2u8, limit: 10u64 })
+    assert junk_hits.len() == 0u64
+
+    // similar() + nudge (excludes family itself, warm nudge shifts away from Geist toward DM Sans).
+    let sim_plain = idx.similar(cat, "Inter", [0.0f32; 16], 2u8, 5u64)
+    assert sim_plain.len() >= 3u64
+    assert sim_plain[0].name != "Inter"
+    assert sim_plain[0].name == "Geist" || sim_plain[0].name == "Roboto"
+
+    let warm_nudge: [f32; 16] = [0.0f32; 16]
+    warm_nudge[0] = 0.85f32
+    let sim_warm = idx.similar(cat, "Inter", warm_nudge, 2u8, 5u64)
+    assert sim_warm[0].name == "DM Sans" || sim_warm[0].name == "Plus Jakarta Sans" || sim_warm[0].name == "Nunito"
+
+    // search_xy: warmth (0) = 0.9, serifness (11) = 0.95 -> warm serif (Fraunces / Instrument Serif / Newsreader).
+    let xy = idx.search_xy(cat, 0u32, 0.90f32, 11u32, 0.95f32, 2u8, .All, 3u64)
+    assert xy.len() == 3u64
+    assert vb_is_serif_sc(xy[0].subclass)
+
+    // map_points: UMAP (axis_x < 0) vs explicit axis pair.
+    let mp_umap = idx.map_points(cat, 3u8, .All, -1i32, -1i32)
+    let mp_axes = idx.map_points(cat, 3u8, .All, 1i32, 8i32)
+    assert mp_umap.len() == mp_axes.len() && mp_umap.len() >= 10u64
+
+    // pair() and pairing_clash().
+    let (clash_bad, msg_bad) = idx.pairing_clash(cat, "Inter", "Roboto")
+    assert clash_bad >= 0.70f32 && msg_bad.len() > 0u64
+    let (clash_good, _) = idx.pairing_clash(cat, "Instrument Serif", "Inter")
+    assert clash_good <= 0.15f32
+    let (clash_same, _) = idx.pairing_clash(cat, "Inter", "Inter")
+    assert clash_same == 0.0f32
+
+    let pairs = idx.pair(cat, PairRequest { vibe: "warm editorial", genre: "editorial", contrast: 0.65f32, limit: 5u64 })
+    assert pairs.len() >= 3u64
+    assert pairs[0].display.len() > 0u64 && pairs[0].body.len() > 0u64 && pairs[0].mono.len() > 0u64
+    // Locking display works.
+    let locked = idx.pair(cat, PairRequest { lock_display: "Instrument Serif", limit: 3u64 })
+    assert locked.len() >= 1u64
+    assert locked[0].display == "Instrument Serif"
+
+    // match_design(): warm, airy editorial vs cool, rounded playful vs dark sharp UI.
+    let md_ed = idx.match_design(cat, DesignFontHint {
+        dark: false,
+        avg_radius: 2.0f32,
+        accent_chroma: 0.03f32,
+        warm_palette: true,
+        density: 0.2f32,
+        genre: "editorial",
+        existing_fonts: ["Inter"],
+        role: .Display,
+    }, 4u64)
+    assert md_ed.len() >= 2u64
+    assert md_ed[0].name != "Inter"
+    assert vb_is_serif_sc(md_ed[0].subclass)
+
+    // inspect_json() emits valid JSON for both catalog and paid-only queries.
+    let js = idx.inspect_json(cat, "Inter")
+    assert js.contains("\"found\":true")
+    assert js.contains("\"warmth\":90")
+    assert js.contains("\"paid_equivalents\"")
+    assert js.contains("Helvetica")
+    let parsed_js = try std.json.decode<std.json.Value>(js)
+    assert parsed_js is .Ok(_)
+
+    let js_paid = idx.inspect_json(cat, "Berkeley Mono")
+    assert js_paid.contains("\"found\":false")
+    assert js_paid.contains("Commit Mono")
+    let parsed_paid = try std.json.decode<std.json.Value>(js_paid)
+    assert parsed_paid is .Ok(_)
+}
+
+test "extract_image_geom8 and match_image_rgba distinguish sans, serif, invert, and slant" {
+    let w: u32 = 80u32
+    let h: u32 = 40u32
+    let n = w.to_u64() * h.to_u64() * 4u64
+
+    // Synthetic upright sans "H I" (black on white).
+    let sans: Vec<u8> = Vec.filled(n, 255u8)
+    vb_test_paint_rect(mut sans, w, h, 10u32, 8u32, 13u32, 31u32, 0u8)
+    vb_test_paint_rect(mut sans, w, h, 24u32, 8u32, 27u32, 31u32, 0u8)
+    vb_test_paint_rect(mut sans, w, h, 10u32, 18u32, 27u32, 21u32, 0u8)
+    vb_test_paint_rect(mut sans, w, h, 42u32, 8u32, 45u32, 31u32, 0u8)
+    vb_test_paint_rect(mut sans, w, h, 58u32, 8u32, 61u32, 31u32, 0u8)
+    let g_sans = extract_image_geom8(sans, w, h)
+    assert g_sans[5] == 110u8 // upright
+    assert g_sans[7] > 180u8  // strongly H/V edges
+
+    // Light-on-dark inverse of the exact same image must yield identical geom8.
+    let inv: Vec<u8> = Vec.filled(n, 0u8)
+    let p: u64 = 0u64
+    while p < n {
+        inv[p] = 255u8 - sans[p]
+        inv[p + 1u64] = 255u8 - sans[p + 1u64]
+        inv[p + 2u64] = 255u8 - sans[p + 2u64]
+        inv[p + 3u64] = 255u8
+        p += 4u64
+    }
+    let g_inv = extract_image_geom8(inv, w, h)
+    assert g_inv == g_sans
+
+    // Synthetic high-contrast serif "H I" (thick vertical stems + thin crossbar + top/bottom serifs).
+    let serif: Vec<u8> = Vec.filled(n, 255u8)
+    vb_test_paint_rect(mut serif, w, h, 10u32, 8u32, 14u32, 31u32, 0u8)
+    vb_test_paint_rect(mut serif, w, h, 24u32, 8u32, 28u32, 31u32, 0u8)
+    vb_test_paint_rect(mut serif, w, h, 10u32, 19u32, 28u32, 19u32, 0u8) // 1px thin crossbar
+    vb_test_paint_rect(mut serif, w, h, 7u32, 8u32, 17u32, 9u32, 0u8)    // top-left serif
+    vb_test_paint_rect(mut serif, w, h, 7u32, 30u32, 17u32, 31u32, 0u8)  // bot-left serif
+    vb_test_paint_rect(mut serif, w, h, 21u32, 8u32, 31u32, 9u32, 0u8)   // top-right serif
+    vb_test_paint_rect(mut serif, w, h, 21u32, 30u32, 31u32, 31u32, 0u8) // bot-right serif
+    vb_test_paint_rect(mut serif, w, h, 44u32, 8u32, 48u32, 31u32, 0u8)
+    vb_test_paint_rect(mut serif, w, h, 41u32, 8u32, 51u32, 9u32, 0u8)
+    vb_test_paint_rect(mut serif, w, h, 41u32, 30u32, 51u32, 31u32, 0u8)
+    let g_serif = extract_image_geom8(serif, w, h)
+    assert g_serif[4] > g_sans[4] + 80u8 // much higher serif_energy
+    assert g_serif[1] > g_sans[1]        // higher stroke_contrast
+
+    // Synthetic right-leaning italic stems (shear ~ +0.25).
+    let ital: Vec<u8> = Vec.filled(n, 255u8)
+    let y: u32 = 8u32
+    while y <= 31u32 {
+        let shift = ((31u32 - y) / 4u32)
+        vb_test_paint_rect(mut ital, w, h, 16u32 + shift, y, 19u32 + shift, y, 0u8)
+        vb_test_paint_rect(mut ital, w, h, 36u32 + shift, y, 39u32 + shift, y, 0u8)
+        vb_test_paint_rect(mut ital, w, h, 56u32 + shift, y, 59u32 + shift, y, 0u8)
+        y += 1u32
+    }
+    let g_ital = extract_image_geom8(ital, w, h)
+    assert g_ital[5] > 140u8 // right-leaning positive slant
+
+    // Truncated / tiny buffer never traps.
+    let g_bad = extract_image_geom8([0u8, 1u8, 2u8], 100u32, 100u32)
+    assert g_bad[5] == 110u8
+
+    // match_image_rgba picks the matching font in a loaded index.
+    let cat = FontCatalog.new()
+    let r_sans = vb_test_make_rec("inter", 3u8, .NeoGrotesk, VF_REAL_RENDER, 95u8, 100u8, 160u8, 128u8, 15u8, 100i8, 0i8, 0i8)
+    r_sans.geom8 = g_sans
+    let r_serif = vb_test_make_rec("instrument-serif", 3u8, .EditorialSerif, VF_REAL_RENDER, 95u8, 190u8, 150u8, 110u8, 235u8, 0i8, 100i8, 0i8)
+    r_serif.geom8 = g_serif
+    let idx = VibeIndex.new()
+    assert idx.load_bin(vb_test_encode_bin([r_sans, r_serif], [], 0u16)) == .Ok(2u32)
+
+    let m_sans = idx.match_image_rgba(cat, sans, w, h, 3u8, 3u64)
+    assert m_sans.len() >= 2u64
+    assert m_sans[0].name == "Inter"
+
+    let m_serif = idx.match_image_rgba(cat, serif, w, h, 3u8, 3u64)
+    assert m_serif.len() >= 2u64
+    assert m_serif[0].name == "Instrument Serif"
+
+    // Sans glyphs with closed bowls and horizontal bars ("B D L") must not trigger false serifs (T448).
+    let bdl: Vec<u8> = Vec.filled(n, 255u8)
+    // "B"
+    vb_test_paint_rect(mut bdl, w, h, 8u32, 8u32, 11u32, 31u32, 0u8)
+    vb_test_paint_rect(mut bdl, w, h, 20u32, 8u32, 23u32, 31u32, 0u8)
+    vb_test_paint_rect(mut bdl, w, h, 8u32, 8u32, 23u32, 11u32, 0u8)
+    vb_test_paint_rect(mut bdl, w, h, 8u32, 18u32, 23u32, 21u32, 0u8)
+    vb_test_paint_rect(mut bdl, w, h, 8u32, 28u32, 23u32, 31u32, 0u8)
+    // "D"
+    vb_test_paint_rect(mut bdl, w, h, 30u32, 8u32, 33u32, 31u32, 0u8)
+    vb_test_paint_rect(mut bdl, w, h, 42u32, 8u32, 45u32, 31u32, 0u8)
+    vb_test_paint_rect(mut bdl, w, h, 30u32, 8u32, 45u32, 11u32, 0u8)
+    vb_test_paint_rect(mut bdl, w, h, 30u32, 28u32, 45u32, 31u32, 0u8)
+    // "L"
+    vb_test_paint_rect(mut bdl, w, h, 52u32, 8u32, 55u32, 31u32, 0u8)
+    vb_test_paint_rect(mut bdl, w, h, 52u32, 28u32, 66u32, 31u32, 0u8)
+    let g_bdl = extract_image_geom8(bdl, w, h)
+    assert g_bdl[4] < 20u8
+}

@@ -1,0 +1,1931 @@
+/// Interactive prototyping, playback state machine, flow diagnostics, and Morph transition engine.
+/// Pure Blood (`caps: []`), zero host imports, deterministic across VM, native, and WASM32.
+namespace flow
+
+priv const MAX_DEPTH: u32 = 256u32
+priv const HOTSPOT_FLASH_DURATION_MS: f64 = 400.0
+priv const BACK_TRANSITION_MS: u32 = 200u32
+
+/// A named entry point (starting frame) for a prototype flow on a page.
+@derive(Eq, Show)
+pub struct FlowStart {
+    pub node_id: geom.NodeId
+    pub name: str
+}
+
+/// One matched layer pair (and its currently sampled frame-relative pose) during a Morph transition.
+@derive(Eq, Show)
+pub struct TweenPair {
+    pub name: str
+    pub from_id: geom.NodeId
+    pub to_id: geom.NodeId
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub rot: f64
+    pub opacity: f32
+    pub radii: geom.Radii
+    pub color: geom.Color
+    pub has_color: bool
+}
+
+/// An in-flight transition between two frames or overlays.
+@derive(Eq, Show)
+pub struct ActiveTransition {
+    pub from_frame: geom.NodeId
+    pub to_frame: geom.NodeId
+    pub kind: doc.ProtoTransition
+    pub dir: doc.ProtoDir
+    pub easing: doc.ProtoEasing
+    pub elapsed_ms: f64
+    pub duration_ms: f64
+    pub progress: f64
+    pub pairs: Vec<TweenPair>
+}
+
+/// Interactive prototype playback state.
+@derive(Eq, Show)
+pub struct Player {
+    pub active: bool = false
+    pub page_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub start_frame: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub current_frame: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub overlays: Vec<geom.NodeId> = []
+    pub back_stack: Vec<geom.NodeId> = []
+    pub forward_stack: Vec<geom.NodeId> = []
+    pub transition: Option<ActiveTransition> = .None
+    pub show_hotspots: bool = true
+    pub hotspot_flash_ms: f64 = 0.0
+    pub delay_timer_ms: f64 = 0.0
+    pub device_frame: str = ""
+    pub scale_mode: u32 = 0u32
+    pub var_overrides: Vec<(geom.NodeId, str)> = []
+    pub pending_url: str = ""
+}
+
+/// A diagnostic finding produced by `check_flows`.
+/// `kind` is one of `"broken_target"`, `"self_loop"`, `"unreachable_frame"`, or `"dead_end_overlay"`.
+@derive(Eq, Show)
+pub struct FlowIssue {
+    pub node_id: geom.NodeId
+    pub kind: str
+    pub message: str
+}
+
+/// Internal snapshot of a descendant layer for Morph matching and sampling.
+priv struct LayerSnap {
+    id: geom.NodeId
+    name: str
+    path: str
+    kind: doc.NodeKind
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    rot: f64
+    opacity: f32
+    radii: geom.Radii
+    color: geom.Color
+    has_color: bool
+}
+
+// ── Easing & Springs ───────────────────────────────────────────────────────────────────────────
+
+/// Evaluates a normalized damped spring over `u in (0, 1)` using `pkg/motion`'s closed-form solver,
+/// tapering the tiny residual at `settle` so the curve lands smoothly on `1.0`.
+priv fn eval_spring_norm(s: motion.Spring, eps: f32, u: f64) -> f64 {
+    let raw_settle = motion.settling(s, eps)
+    let settle: f32 = if std.f32.is_finite(raw_settle) && raw_settle > 0.001f32 {
+        raw_settle
+    } else {
+        s.duration * 2.5f32
+    }
+    let val = motion.sample(s, 0.0f32, 0.0f32, 1.0f32, u.to_f32() * settle).x.to_f64()
+    let end_val = motion.sample(s, 0.0f32, 0.0f32, 1.0f32, settle).x.to_f64()
+    let u3 = u * u * u
+    val + (1.0 - end_val) * u3
+}
+
+/// Evaluates a prototype easing curve at normalized time `t` (clamped to `[0, 1]`).
+/// Spring easings may overshoot `1.0` mid-curve and always return exact `0.0` at `0` and `1.0` at `1`.
+pub fn eval_easing(e: doc.ProtoEasing, t: f64) -> f64 {
+    if !std.f64.is_finite(t) { return 0.0 }
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    match e {
+        .Linear => t,
+        .EaseOut => motion.ease_at(
+            motion.Ease.Bezier { x1: 0.0f32, y1: 0.0f32, x2: 0.58f32, y2: 1.0f32 },
+            t.to_f32(),
+        ).to_f64(),
+        .EaseIn => motion.ease_at(
+            motion.Ease.Bezier { x1: 0.42f32, y1: 0.0f32, x2: 1.0f32, y2: 1.0f32 },
+            t.to_f32(),
+        ).to_f64(),
+        .EaseInOut => motion.ease_at(
+            motion.Ease.Bezier { x1: 0.42f32, y1: 0.0f32, x2: 0.58f32, y2: 1.0f32 },
+            t.to_f32(),
+        ).to_f64(),
+        .SpringGentle => eval_spring_norm(
+            motion.Spring { duration: 0.55f32, bounce: 0.15f32 },
+            0.004f32,
+            t,
+        ),
+        .SpringQuick => eval_spring_norm(
+            motion.Spring { duration: 0.25f32, bounce: 0.20f32 },
+            0.0002f32,
+            t,
+        ),
+        .SpringBouncy => eval_spring_norm(
+            motion.Spring { duration: 0.45f32, bounce: 0.50f32 },
+            0.002f32,
+            t,
+        ),
+    }
+}
+
+// ── Scene-Graph Helpers ────────────────────────────────────────────────────────────────────────
+
+@inline
+priv fn is_screen_kind(k: doc.NodeKind) -> bool {
+    k is .Frame || k is .Component || k is .Instance
+}
+
+@inline
+priv fn action_needs_target(a: doc.ProtoAction) -> bool {
+    match a {
+        .Navigate | .OpenOverlay | .SwapOverlay | .ScrollTo | .ChangeVariant => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn action_is_nav_edge(a: doc.ProtoAction) -> bool {
+    match a {
+        .Navigate | .OpenOverlay | .SwapOverlay | .ChangeVariant => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn action_changes_surface(a: doc.ProtoAction) -> bool {
+    match a {
+        .Navigate | .OpenOverlay | .SwapOverlay | .CloseOverlay | .Back | .ChangeVariant => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn trigger_is_pointer(t: doc.ProtoTrigger) -> bool {
+    match t {
+        .Click | .Hover | .Press | .Drag => true,
+        _ => false,
+    }
+}
+
+priv fn live_idx(d: doc.Doc, id: geom.NodeId) -> Option<u64> {
+    let .Some(i) = d.idx_of(id) else { return .None }
+    if d.nodes[i].deleted { .None } else { .Some(i) }
+}
+
+priv fn collect_top_frames_rec(d: doc.Doc, container_id: geom.NodeId, mut out: Vec<geom.NodeId>, depth: u32) {
+    if depth > 8u32 { return }
+    let .Some(ci) = live_idx(d, container_id) else { return }
+    let n = d.nodes[ci].children.len()
+    for k in 0u64..n {
+        let kid = d.nodes[ci].children[k]
+        let .Some(ki) = live_idx(d, kid) else { continue }
+        let kind = d.nodes[ki].kind
+        if kind is .Section {
+            if !d.nodes[ki].flow_name.trim().is_empty() {
+                out.push(kid)
+            }
+            collect_top_frames_rec(d, kid, mut out, depth + 1u32)
+        } else if is_screen_kind(kind) {
+            out.push(kid)
+        }
+    }
+}
+
+priv fn collect_top_frames(d: doc.Doc, page_id: geom.NodeId) -> Vec<geom.NodeId> {
+    let out: Vec<geom.NodeId> = []
+    let .Some(pi) = live_idx(d, page_id) else { return out }
+    if !(d.nodes[pi].kind is .Page) { return out }
+    collect_top_frames_rec(d, page_id, mut out, 0u32)
+    out
+}
+
+priv fn subtree_has_outgoing(d: doc.Doc, id: geom.NodeId, require_target: bool, depth: u32) -> bool {
+    if depth > MAX_DEPTH { return false }
+    let .Some(i) = live_idx(d, id) else { return false }
+    let ilen = d.nodes[i].interactions.len()
+    for k in 0u64..ilen {
+        if !require_target { return true }
+        let act = d.nodes[i].interactions[k].action
+        let tgt = d.nodes[i].interactions[k].target
+        if action_needs_target(act) && tgt.is_some() { return true }
+    }
+    let clen = d.nodes[i].children.len()
+    for k in 0u64..clen {
+        let kid = d.nodes[i].children[k]
+        if subtree_has_outgoing(d, kid, require_target, depth + 1u32) { return true }
+    }
+    false
+}
+
+priv fn flow_display_name(d: doc.Doc, id: geom.NodeId) -> str {
+    let .Some(i) = live_idx(d, id) else { return "Flow 1" }
+    if !d.nodes[i].flow_name.trim().is_empty() {
+        return d.nodes[i].flow_name.clone()
+    }
+    if !d.nodes[i].name.trim().is_empty() {
+        return d.nodes[i].name.clone()
+    }
+    "Flow 1"
+}
+
+/// Computes the exact world-space affine transform of `id` from local transforms (never stale).
+priv fn node_world_xf(d: doc.Doc, id: geom.NodeId) -> geom.Affine {
+    let chain: Vec<u64> = []
+    let cur = id
+    let depth: u32 = 0u32
+    while cur.is_some() && depth <= MAX_DEPTH {
+        let .Some(i) = live_idx(d, cur) else { break }
+        if d.nodes[i].kind is .Page { break }
+        chain.push(i)
+        cur = d.nodes[i].parent
+        depth += 1u32
+    }
+    let xf = geom.Affine.identity()
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        let idx = chain[k]
+        xf = xf.mul(d.nodes[idx].local_transform())
+    }
+    xf
+}
+
+priv fn node_world_rect(d: doc.Doc, id: geom.NodeId) -> geom.Rect {
+    let .Some(i) = live_idx(d, id) else { return geom.Rect.empty() }
+    let xf = node_world_xf(d, id)
+    xf.transform_rect(geom.Rect.new(0.0, 0.0, d.nodes[i].w, d.nodes[i].h))
+}
+
+priv fn first_solid_color(d: doc.Doc, idx: u64) -> (geom.Color, bool) {
+    let nid = d.nodes[idx].id
+    let flen = d.nodes[idx].fills.len()
+    for k in 0u64..flen {
+        if d.nodes[idx].fills[k].visible && d.nodes[idx].fills[k].kind is .Solid {
+            let p_op = d.nodes[idx].fills[k].opacity
+            let c = d.resolve_paint_color(d.nodes[idx].fills[k], nid)
+            return (c.with_alpha(c.a * p_op), true)
+        }
+    }
+    (geom.Color.clear(), false)
+}
+
+/// Computes `node_id`'s pose relative to `root_id` (excluding `root_id`'s own transform).
+/// Returns `.None` if `node_id` is deleted or is not a descendant of `root_id`.
+priv fn sample_layer_rel(d: doc.Doc, root_id: geom.NodeId, node_id: geom.NodeId) -> Option<LayerSnap> {
+    let .Some(ni) = live_idx(d, node_id) else { return .None }
+    let chain: Vec<u64> = []
+    let cur = node_id
+    let found = false
+    let depth: u32 = 0u32
+    while cur.is_some() && depth <= MAX_DEPTH {
+        if cur == root_id {
+            found = true
+            break
+        }
+        let .Some(i) = live_idx(d, cur) else { return .None }
+        if d.nodes[i].kind is .Page { return .None }
+        chain.push(i)
+        cur = d.nodes[i].parent
+        depth += 1u32
+    }
+    if !found || chain.is_empty() { return .None }
+    let xf = geom.Affine.identity()
+    let rot_sum = 0.0
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        let idx = chain[k]
+        xf = xf.mul(d.nodes[idx].local_transform())
+        rot_sum += d.nodes[idx].rotation
+    }
+    let w = d.nodes[ni].w
+    let h = d.nodes[ni].h
+    let center = xf.apply(geom.Pt.new(w * 0.5, h * 0.5))
+    let (col, has_col) = first_solid_color(d, ni)
+    let op: f32 = if d.nodes[ni].visible { d.nodes[ni].opacity } else { 0.0f32 }
+    .Some(LayerSnap {
+        id: node_id,
+        name: d.nodes[ni].name.clone(),
+        path: "",
+        kind: d.nodes[ni].kind,
+        x: center.x - w * 0.5,
+        y: center.y - h * 0.5,
+        w,
+        h,
+        rot: geom.norm_deg(rot_sum),
+        opacity: op,
+        radii: d.nodes[ni].radii,
+        color: col,
+        has_color: has_col,
+    })
+}
+
+priv fn enclosing_top_frame(d: doc.Doc, node_id: geom.NodeId, top_set: Set<geom.NodeId>) -> geom.NodeId {
+    let cur = node_id
+    let depth: u32 = 0u32
+    while cur.is_some() && depth <= MAX_DEPTH {
+        if top_set.contains(cur) { return cur }
+        let .Some(i) = live_idx(d, cur) else { return geom.NodeId.none() }
+        if d.nodes[i].kind is .Page { return geom.NodeId.none() }
+        cur = d.nodes[i].parent
+        depth += 1u32
+    }
+    geom.NodeId.none()
+}
+
+priv fn is_in_subtree(d: doc.Doc, root_id: geom.NodeId, node_id: geom.NodeId) -> bool {
+    if root_id.is_none() || node_id.is_none() { return false }
+    let cur = node_id
+    let depth: u32 = 0u32
+    while cur.is_some() && depth <= MAX_DEPTH {
+        if cur == root_id { return true }
+        let .Some(i) = live_idx(d, cur) else { return false }
+        if d.nodes[i].kind is .Page { return false }
+        cur = d.nodes[i].parent
+        depth += 1u32
+    }
+    false
+}
+
+// ── Flow Discovery ─────────────────────────────────────────────────────────────────────────────
+
+/// Lists all prototype flow starting points on `page_id`.
+/// Returns explicit `flow_name` frames when any exist; otherwise falls back to the first
+/// top-level frame with outgoing interactions, or the first top-level frame on the page.
+pub fn list_flows(d: doc.Doc, page_id: geom.NodeId) -> Vec<FlowStart> {
+    let frames = collect_top_frames(d, page_id)
+    let out: Vec<FlowStart> = []
+    if frames.is_empty() { return out }
+
+    for k in 0u64..frames.len() {
+        let fid = frames[k]
+        let .Some(i) = live_idx(d, fid) else { continue }
+        if !d.nodes[i].flow_name.trim().is_empty() {
+            out.push(FlowStart { node_id: fid, name: d.nodes[i].flow_name.clone() })
+        }
+    }
+    if !out.is_empty() { return out }
+
+    // Fallback 1a: first top-level frame with an outgoing targeted interaction.
+    for k in 0u64..frames.len() {
+        let fid = frames[k]
+        if subtree_has_outgoing(d, fid, true, 0u32) {
+            out.push(FlowStart { node_id: fid, name: flow_display_name(d, fid) })
+            return out
+        }
+    }
+    // Fallback 1b: first top-level frame with any interaction.
+    for k in 0u64..frames.len() {
+        let fid = frames[k]
+        if subtree_has_outgoing(d, fid, false, 0u32) {
+            out.push(FlowStart { node_id: fid, name: flow_display_name(d, fid) })
+            return out
+        }
+    }
+    // Fallback 2: first top-level frame.
+    let first = frames[0u64]
+    out.push(FlowStart { node_id: first, name: flow_display_name(d, first) })
+    out
+}
+
+// ── Morph transitions ──────────────────────────────────────────────────────────────────────────
+
+priv fn collect_descendants_rec(
+    d: doc.Doc,
+    parent_id: geom.NodeId,
+    parent_xf: geom.Affine,
+    parent_rot: f64,
+    parent_path: str,
+    mut out: Vec<LayerSnap>,
+    depth: u32,
+) {
+    if depth > MAX_DEPTH { return }
+    let .Some(pi) = live_idx(d, parent_id) else { return }
+    let clen = d.nodes[pi].children.len()
+    for k in 0u64..clen {
+        let kid = d.nodes[pi].children[k]
+        let .Some(ki) = live_idx(d, kid) else { continue }
+        let xf = parent_xf.mul(d.nodes[ki].local_transform())
+        let rot = parent_rot + d.nodes[ki].rotation
+        let name = d.nodes[ki].name.clone()
+        let path = parent_path.clone()
+        if !path.is_empty() {
+            std.text.push_byte(mut path, 0u8)
+        }
+        path.push(name)
+
+        if !name.trim().is_empty() {
+            let w = d.nodes[ki].w
+            let h = d.nodes[ki].h
+            let center = xf.apply(geom.Pt.new(w * 0.5, h * 0.5))
+            let (col, has_col) = first_solid_color(d, ki)
+            let op: f32 = if d.nodes[ki].visible { d.nodes[ki].opacity } else { 0.0f32 }
+            out.push(LayerSnap {
+                id: kid,
+                name: name.clone(),
+                path: path.clone(),
+                kind: d.nodes[ki].kind,
+                x: center.x - w * 0.5,
+                y: center.y - h * 0.5,
+                w,
+                h,
+                rot: geom.norm_deg(rot),
+                opacity: op,
+                radii: d.nodes[ki].radii,
+                color: col,
+                has_color: has_col,
+            })
+        }
+        if d.nodes[ki].visible && !d.nodes[ki].children.is_empty() {
+            collect_descendants_rec(d, kid, xf, rot, path, mut out, depth + 1u32)
+        }
+    }
+}
+
+priv fn match_pass(
+    from_list: Vec<LayerSnap>,
+    to_list: Vec<LayerSnap>,
+    mut matched_to: Vec<Option<u64>>,
+    mut to_used: Vec<bool>,
+    by_path: bool,
+    same_kind: bool,
+) {
+    for fi in 0u64..from_list.len() {
+        if matched_to[fi] is .Some(_) { continue }
+        for ti in 0u64..to_list.len() {
+            if to_used[ti] { continue }
+            if same_kind && from_list[fi].kind != to_list[ti].kind { continue }
+            let key_ok = if by_path {
+                from_list[fi].path == to_list[ti].path
+            } else {
+                from_list[fi].name == to_list[ti].name
+            }
+            if key_ok {
+                matched_to[fi] = .Some(ti)
+                to_used[ti] = true
+                break
+            }
+        }
+    }
+}
+
+/// Matches descendant layers of `from_id` and `to_id` by name (preferring matching hierarchy
+/// path and `NodeKind`, then falling back to flat name for reparented layers).
+/// Returned pairs are initialized at the `from_id` pose (`t = 0`), relative to `from_id`.
+pub fn build_smart_animate_pairs(d: doc.Doc, from_id: geom.NodeId, to_id: geom.NodeId) -> Vec<TweenPair> {
+    let out: Vec<TweenPair> = []
+    if !d.contains(from_id) || !d.contains(to_id) { return out }
+
+    let from_list: Vec<LayerSnap> = []
+    let to_list: Vec<LayerSnap> = []
+    collect_descendants_rec(d, from_id, geom.Affine.identity(), 0.0, "", mut from_list, 0u32)
+    collect_descendants_rec(d, to_id, geom.Affine.identity(), 0.0, "", mut to_list, 0u32)
+    if from_list.is_empty() || to_list.is_empty() { return out }
+
+    let matched_to: Vec<Option<u64>> = Vec.filled(from_list.len(), .None)
+    let to_used: Vec<bool> = Vec.filled(to_list.len(), false)
+
+    // 1. Exact hierarchy path + same kind
+    match_pass(from_list, to_list, mut matched_to, mut to_used, true, true)
+    // 2. Exact hierarchy path + any kind
+    match_pass(from_list, to_list, mut matched_to, mut to_used, true, false)
+    // 3. Exact layer name + same kind (reparented layers)
+    match_pass(from_list, to_list, mut matched_to, mut to_used, false, true)
+    // 4. Exact layer name + any kind
+    match_pass(from_list, to_list, mut matched_to, mut to_used, false, false)
+
+    for fi in 0u64..from_list.len() {
+        let .Some(ti) = matched_to[fi] else { continue }
+        let both_col = from_list[fi].has_color && to_list[ti].has_color
+        let col = if both_col { from_list[fi].color } else { geom.Color.clear() }
+        out.push(TweenPair {
+            name: from_list[fi].name.clone(),
+            from_id: from_list[fi].id,
+            to_id: to_list[ti].id,
+            x: from_list[fi].x,
+            y: from_list[fi].y,
+            w: from_list[fi].w,
+            h: from_list[fi].h,
+            rot: from_list[fi].rot,
+            opacity: from_list[fi].opacity,
+            radii: from_list[fi].radii,
+            color: col,
+            has_color: both_col,
+        })
+    }
+    out
+}
+
+/// Interpolates every matched `TweenPair` in `tr` at `tr.progress` (already eased; may overshoot
+/// `[0, 1]` for spring curves, with sizes/radii clamped `>= 0` and opacity/color clamped to `[0, 1]`).
+pub fn sample_smart_animate(d: doc.Doc, tr: ActiveTransition) -> Vec<TweenPair> {
+    let out: Vec<TweenPair> = Vec.with_capacity(tr.pairs.len())
+    let t = geom.finite_or(tr.progress, 0.0)
+    let tc = geom.clamp_f64(t, 0.0, 1.0).to_f32()
+
+    for i in 0u64..tr.pairs.len() {
+        let fid = tr.pairs[i].from_id
+        let tid = tr.pairs[i].to_id
+        let .Some(fp) = sample_layer_rel(d, tr.from_frame, fid) else { continue }
+        let .Some(tp) = sample_layer_rel(d, tr.to_frame, tid) else { continue }
+
+        let x = geom.lerp_f64(fp.x, tp.x, t)
+        let y = geom.lerp_f64(fp.y, tp.y, t)
+        let w = geom.max_f64(0.0, geom.lerp_f64(fp.w, tp.w, t))
+        let h = geom.max_f64(0.0, geom.lerp_f64(fp.h, tp.h, t))
+        let d_rot = geom.norm_deg(tp.rot - fp.rot)
+        let rot = geom.norm_deg(fp.rot + d_rot * t)
+        let opacity = geom.clamp_f32(geom.lerp_f32(fp.opacity, tp.opacity, tc), 0.0f32, 1.0f32)
+        let radii = geom.Radii {
+            tl: geom.max_f64(0.0, geom.lerp_f64(fp.radii.tl, tp.radii.tl, t)),
+            tr: geom.max_f64(0.0, geom.lerp_f64(fp.radii.tr, tp.radii.tr, t)),
+            br: geom.max_f64(0.0, geom.lerp_f64(fp.radii.br, tp.radii.br, t)),
+            bl: geom.max_f64(0.0, geom.lerp_f64(fp.radii.bl, tp.radii.bl, t)),
+            smoothing: geom.clamp_f64(geom.lerp_f64(fp.radii.smoothing, tp.radii.smoothing, t), 0.0, 1.0),
+        }
+        let both_col = fp.has_color && tp.has_color
+        let color = if both_col {
+            geom.Color.lerp(fp.color, tp.color, tc)
+        } else {
+            geom.Color.clear()
+        }
+        out.push(TweenPair {
+            name: tr.pairs[i].name.clone(),
+            from_id: fid,
+            to_id: tid,
+            x,
+            y,
+            w,
+            h,
+            rot,
+            opacity,
+            radii,
+            color,
+            has_color: both_col,
+        })
+    }
+    out
+}
+
+/// One visual layer in a sampled Morph frame (matched tween or unmatched cross-fade).
+@derive(Eq, Show)
+pub struct SmartAnimateLayer {
+    pub node_id: geom.NodeId
+    pub from_id: geom.NodeId
+    pub to_id: geom.NodeId
+    pub matched: bool
+    pub kind: doc.NodeKind
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub rot: f64
+    pub opacity: f32
+    pub radii: geom.Radii
+    pub color: geom.Color
+    pub has_color: bool
+}
+
+/// Complete interpolated Morph frame snapshot aligned to `to_frame`'s coordinate space.
+@derive(Eq, Show)
+pub struct SmartAnimateFrame {
+    pub w: f64
+    pub h: f64
+    pub radii: geom.Radii
+    pub bg: geom.Color
+    pub has_bg: bool
+    pub bg_opaque: bool
+    pub simple_only: bool
+    pub layers: Vec<SmartAnimateLayer>
+}
+
+priv fn lerp_radii(a: geom.Radii, b: geom.Radii, t: f64) -> geom.Radii {
+    geom.Radii {
+        tl: geom.max_f64(0.0, geom.lerp_f64(a.tl, b.tl, t)),
+        tr: geom.max_f64(0.0, geom.lerp_f64(a.tr, b.tr, t)),
+        br: geom.max_f64(0.0, geom.lerp_f64(a.br, b.br, t)),
+        bl: geom.max_f64(0.0, geom.lerp_f64(a.bl, b.bl, t)),
+        smoothing: geom.clamp_f64(geom.lerp_f64(a.smoothing, b.smoothing, t), 0.0, 1.0),
+    }
+}
+
+priv fn is_simple_sa_node(n: doc.Node) -> bool {
+    let ok_kind = match n.kind {
+        .Rect | .Ellipse | .Frame | .Group | .Component | .Instance | .Text => true,
+        _ => false,
+    }
+    if !ok_kind { return false }
+    if !n.effects.is_empty() || !n.adjustments.is_empty() || !(n.mask is .None) { return false }
+    let vis_fills: u32 = 0u32
+    for i in 0u64..n.fills.len() {
+        if !n.fills[i].visible { continue }
+        if !(n.fills[i].kind is .Solid) { return false }
+        vis_fills += 1u32
+    }
+    if vis_fills > 1u32 { return false }
+    let vis_strokes: u32 = 0u32
+    for i in 0u64..n.strokes.len() {
+        if !n.strokes[i].paint.visible { continue }
+        if !(n.strokes[i].paint.kind is .Solid) { return false }
+        vis_strokes += 1u32
+    }
+    vis_strokes <= 1u32
+}
+
+priv fn find_pair_by_from(pairs: [TweenPair], id: geom.NodeId) -> Option<u64> {
+    for i in 0u64..pairs.len() {
+        if pairs[i].from_id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_pair_by_to(pairs: [TweenPair], id: geom.NodeId) -> Option<u64> {
+    for i in 0u64..pairs.len() {
+        if pairs[i].to_id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Samples a full Morph frame (interpolated background, unmatched `from` layers fading out,
+/// matched layers tweening `x, y, w, h, rot, opacity, radii, color`, and unmatched `to` layers
+/// fading in) in `to_frame` paint order.
+pub fn sample_smart_animate_frame(d: doc.Doc, tr: ActiveTransition) -> Option<SmartAnimateFrame> {
+    let .Some(fi) = live_idx(d, tr.from_frame) else { return .None }
+    let .Some(ti) = live_idx(d, tr.to_frame) else { return .None }
+    let t = geom.finite_or(tr.progress, 0.0)
+    let tc = geom.clamp_f64(t, 0.0, 1.0).to_f32()
+    let inv = 1.0f32 - tc
+
+    let (fc, f_has) = first_solid_color(d, fi)
+    let (tc_col, t_has) = first_solid_color(d, ti)
+    let has_bg = f_has || t_has
+    let bg = if f_has && t_has {
+        geom.Color.lerp(fc, tc_col, tc)
+    } else if f_has {
+        fc.with_alpha(fc.a * inv)
+    } else if t_has {
+        tc_col.with_alpha(tc_col.a * tc)
+    } else {
+        geom.Color.clear()
+    }
+    let bg_opaque = f_has && t_has && fc.a >= 0.995f32 && tc_col.a >= 0.995f32
+    let simple = is_simple_sa_node(d.nodes[fi]) && is_simple_sa_node(d.nodes[ti])
+
+    let pairs = sample_smart_animate(d, tr)
+    let from_list: Vec<LayerSnap> = []
+    let to_list: Vec<LayerSnap> = []
+    collect_descendants_rec(d, tr.from_frame, geom.Affine.identity(), 0.0, "", mut from_list, 0u32)
+    collect_descendants_rec(d, tr.to_frame, geom.Affine.identity(), 0.0, "", mut to_list, 0u32)
+
+    let layers: Vec<SmartAnimateLayer> = Vec.with_capacity(from_list.len() + to_list.len())
+    for i in 0u64..from_list.len() {
+        let s = from_list[i]
+        if live_idx(d, s.id) is .Some(ni) && d.nodes[ni].visible && !is_simple_sa_node(d.nodes[ni]) {
+            simple = false
+        }
+        if find_pair_by_from(pairs.view_of(), s.id).is_some() { continue }
+        let op = geom.clamp_f32(s.opacity * inv, 0.0f32, 1.0f32)
+        if op <= 0.001f32 { continue }
+        layers.push(SmartAnimateLayer {
+            node_id: s.id,
+            from_id: s.id,
+            to_id: geom.NodeId.none(),
+            matched: false,
+            kind: s.kind,
+            x: s.x, y: s.y, w: s.w, h: s.h,
+            rot: s.rot, opacity: op, radii: s.radii,
+            color: s.color, has_color: s.has_color,
+        })
+    }
+    for i in 0u64..to_list.len() {
+        let s = to_list[i]
+        if live_idx(d, s.id) is .Some(ni) && d.nodes[ni].visible && !is_simple_sa_node(d.nodes[ni]) {
+            simple = false
+        }
+        if find_pair_by_to(pairs.view_of(), s.id) is .Some(pi) {
+            let p = pairs[pi]
+            let (col, has_col) = if p.has_color {
+                (p.color, true)
+            } else if s.has_color {
+                (s.color.with_alpha(s.color.a * tc), true)
+            } else if live_idx(d, p.from_id) is .Some(fni) {
+                let (fc2, fh2) = first_solid_color(d, fni)
+                if fh2 { (fc2.with_alpha(fc2.a * inv), true) } else { (geom.Color.clear(), false) }
+            } else {
+                (geom.Color.clear(), false)
+            }
+            layers.push(SmartAnimateLayer {
+                node_id: p.to_id,
+                from_id: p.from_id,
+                to_id: p.to_id,
+                matched: true,
+                kind: s.kind,
+                x: p.x, y: p.y, w: p.w, h: p.h,
+                rot: p.rot, opacity: p.opacity, radii: p.radii,
+                color: col, has_color: has_col,
+            })
+        } else {
+            let op = geom.clamp_f32(s.opacity * tc, 0.0f32, 1.0f32)
+            if op <= 0.001f32 { continue }
+            layers.push(SmartAnimateLayer {
+                node_id: s.id,
+                from_id: geom.NodeId.none(),
+                to_id: s.id,
+                matched: false,
+                kind: s.kind,
+                x: s.x, y: s.y, w: s.w, h: s.h,
+                rot: s.rot, opacity: op, radii: s.radii,
+                color: s.color, has_color: s.has_color,
+            })
+        }
+    }
+
+    let radii = lerp_radii(d.nodes[fi].radii, d.nodes[ti].radii, t)
+    .Some(SmartAnimateFrame {
+        w: geom.max_f64(1.0, d.nodes[ti].w),
+        h: geom.max_f64(1.0, d.nodes[ti].h),
+        radii,
+        bg,
+        has_bg,
+        bg_opaque,
+        simple_only: simple,
+        layers: move layers,
+    })
+}
+
+priv fn sa_set_first_solid(mut n: doc.Node, c: geom.Color) {
+    for i in 0u64..n.fills.len() {
+        if n.fills[i].visible && n.fills[i].kind is .Solid {
+            n.fills[i].color = c
+            n.fills[i].opacity = 1.0f32
+            n.fills[i].var_id = geom.NodeId.none()
+            return
+        }
+    }
+    n.fills.push(doc.Paint.solid(c))
+}
+
+/// Builds a lightweight ephemeral `doc.Doc` containing a single interpolated frame positioned at
+/// `to_frame.world_bounds` for GPU-native Morph encoding via `scene.encode_page`.
+pub fn build_smart_animate_doc(d: doc.Doc, tr: ActiveTransition) -> Option<(doc.Doc, geom.NodeId)> {
+    if !(tr.kind is .SmartAnimate) || tr.pairs.is_empty() { return .None }
+    let .Some(ti) = live_idx(d, tr.to_frame) else { return .None }
+    let .Some(sf) = sample_smart_animate_frame(d, tr) else { return .None }
+    let out = doc.Doc.new("sa", "Morph", d.peer_id)
+    out.collections = d.collections.clone()
+    out.variables = d.variables.clone()
+    out.active_modes = d.active_modes.clone()
+    let page = out.pages[0u64]
+    let root = d.nodes[ti].clone()
+    let tb = d.nodes[ti].world_bounds
+    root.id = out.alloc_id()
+    root.parent = page
+    root.children = []
+    root.x = tb.x
+    root.y = tb.y
+    root.w = sf.w
+    root.h = sf.h
+    root.rotation = 0.0
+    root.radii = sf.radii
+    root.clip_content = true
+    root.layout.mode = .Free
+    if sf.has_bg { sa_set_first_solid(mut root, sf.bg) }
+    let rid = out.add_node(page, move root)
+    for i in 0u64..sf.layers.len() {
+        let l = sf.layers[i]
+        let .Some(si) = live_idx(d, l.node_id) else { continue }
+        let cn = d.nodes[si].clone()
+        cn.id = out.alloc_id()
+        cn.parent = rid
+        cn.children = []
+        cn.x = l.x
+        cn.y = l.y
+        cn.w = l.w
+        cn.h = l.h
+        cn.rotation = l.rot
+        cn.opacity = l.opacity
+        cn.visible = l.opacity > 0.001f32
+        cn.radii = l.radii
+        cn.layout.mode = .Free
+        if l.has_color { sa_set_first_solid(mut cn, l.color) }
+        let _ = out.add_node(rid, move cn)
+    }
+    out.recompute_subtree_transforms(rid)
+    .Some((move out, rid))
+}
+
+// ── Player ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Creates an inactive `Player` with default viewer settings.
+pub fn Player.new() -> Player { Player {} }
+
+/// Starts prototype playback at `frame_id` on `page_id` (falling back to `list_flows` when
+/// `frame_id` is none or missing).
+pub fn Player.start(d: doc.Doc, page_id: geom.NodeId, frame_id: geom.NodeId) -> Player {
+    let start = if frame_id.is_some() && d.contains(frame_id) {
+        frame_id
+    } else {
+        let flows = list_flows(d, page_id)
+        if !flows.is_empty() { flows[0u64].node_id } else { geom.NodeId.none() }
+    }
+    let pid = if page_id.is_some() && d.contains(page_id) {
+        page_id
+    } else if start.is_some() {
+        d.page_of(start)
+    } else {
+        page_id
+    }
+    Player {
+        active: start.is_some(),
+        page_id: pid,
+        start_frame: start,
+        current_frame: start,
+    }
+}
+
+/// Resets playback to `start_frame`, clearing overlays, history, transitions, and variable overrides
+/// while preserving viewer preferences (`show_hotspots`, `device_frame`, `scale_mode`).
+pub fn Player.restart(mut p: Player) {
+    p.overlays.clear()
+    p.back_stack.clear()
+    p.forward_stack.clear()
+    p.transition = .None
+    p.hotspot_flash_ms = 0.0
+    p.delay_timer_ms = 0.0
+    p.var_overrides.clear()
+    p.pending_url = ""
+    if p.start_frame.is_none() {
+        p.active = false
+        p.current_frame = geom.NodeId.none()
+    } else {
+        p.active = true
+        p.current_frame = p.start_frame
+    }
+}
+
+/// Stops prototype playback and clears transient runtime state.
+pub fn Player.stop(mut p: Player) {
+    p.active = false
+    p.overlays.clear()
+    p.back_stack.clear()
+    p.forward_stack.clear()
+    p.transition = .None
+    p.hotspot_flash_ms = 0.0
+    p.delay_timer_ms = 0.0
+    p.var_overrides.clear()
+    p.pending_url = ""
+}
+
+priv fn active_surface(p: Player) -> geom.NodeId {
+    let n = p.overlays.len()
+    if n > 0u64 { p.overlays[n - 1u64] } else { p.current_frame }
+}
+
+priv fn set_var_override(mut p: Player, var_id: geom.NodeId, val: str) {
+    for i in 0u64..p.var_overrides.len() {
+        if p.var_overrides[i].0 == var_id {
+            p.var_overrides[i] = (var_id, val.clone())
+            return
+        }
+    }
+    p.var_overrides.push((var_id, val.clone()))
+}
+
+priv fn begin_transition(
+    mut p: Player,
+    d: doc.Doc,
+    from_frame: geom.NodeId,
+    to_frame: geom.NodeId,
+    kind: doc.ProtoTransition,
+    dir: doc.ProtoDir,
+    easing: doc.ProtoEasing,
+    duration_ms: u32,
+) {
+    if kind is .Instant || duration_ms == 0u32 || from_frame == to_frame
+        || from_frame.is_none() || to_frame.is_none() {
+        p.transition = .None
+        return
+    }
+    let pairs: Vec<TweenPair> = if kind is .SmartAnimate {
+        build_smart_animate_pairs(d, from_frame, to_frame)
+    } else {
+        []
+    }
+    p.transition = .Some(ActiveTransition {
+        from_frame,
+        to_frame,
+        kind,
+        dir,
+        easing,
+        elapsed_ms: 0.0,
+        duration_ms: duration_ms.to_f64(),
+        progress: 0.0,
+        pairs: move pairs,
+    })
+}
+
+priv fn exec_interaction(mut p: Player, d: doc.Doc, it: doc.Interaction) -> bool {
+    match it.action {
+        .Navigate => {
+            if !d.contains(it.target) { return false }
+            let from = p.current_frame
+            if from == it.target && p.overlays.is_empty() { return false }
+            if from.is_some() && from != it.target {
+                p.back_stack.push(from)
+                p.forward_stack.clear()
+            }
+            p.overlays.clear()
+            p.current_frame = it.target
+            p.delay_timer_ms = 0.0
+            begin_transition(mut p, d, from, it.target, it.transition, it.dir, it.easing, it.duration_ms)
+            true
+        },
+        .OpenOverlay => {
+            if !d.contains(it.target) { return false }
+            let olen = p.overlays.len()
+            if olen > 0u64 && p.overlays[olen - 1u64] == it.target { return false }
+            let from = active_surface(p)
+            p.overlays.push(it.target)
+            p.delay_timer_ms = 0.0
+            begin_transition(mut p, d, from, it.target, it.transition, it.dir, it.easing, it.duration_ms)
+            true
+        },
+        .SwapOverlay => {
+            if !d.contains(it.target) { return false }
+            let olen = p.overlays.len()
+            if olen == 0u64 {
+                let from = p.current_frame
+                p.overlays.push(it.target)
+                p.delay_timer_ms = 0.0
+                begin_transition(mut p, d, from, it.target, it.transition, it.dir, it.easing, it.duration_ms)
+                true
+            } else {
+                let top_i = olen - 1u64
+                let from = p.overlays[top_i]
+                if from == it.target { return false }
+                p.overlays[top_i] = it.target
+                p.delay_timer_ms = 0.0
+                begin_transition(mut p, d, from, it.target, it.transition, it.dir, it.easing, it.duration_ms)
+                true
+            }
+        },
+        .CloseOverlay => {
+            let closed = p.overlays.pop() catch { NotFound => return false }
+            let to = active_surface(p)
+            p.delay_timer_ms = 0.0
+            begin_transition(mut p, d, closed, to, it.transition, it.dir, it.easing, it.duration_ms)
+            true
+        },
+        .Back => p.go_back(d),
+        .ScrollTo => d.contains(it.target),
+        .ChangeVariant => {
+            if !d.contains(it.target) { return false }
+            let from = active_surface(p)
+            if from == it.target { return false }
+            let olen = p.overlays.len()
+            if olen > 0u64 {
+                p.overlays[olen - 1u64] = it.target
+            } else {
+                p.current_frame = it.target
+            }
+            p.delay_timer_ms = 0.0
+            begin_transition(mut p, d, from, it.target, it.transition, it.dir, it.easing, it.duration_ms)
+            true
+        },
+        .SetVar => {
+            if it.var_id.is_none() { return false }
+            set_var_override(mut p, it.var_id, it.var_val)
+            true
+        },
+        .OpenUrl => {
+            if it.url.trim().is_empty() { return false }
+            p.pending_url = it.url.clone()
+            true
+        },
+    }
+}
+
+priv fn run_matching_interactions(mut p: Player, d: doc.Doc, list: Vec<doc.Interaction>) -> bool {
+    let fired = false
+    for k in 0u64..list.len() {
+        let changes = action_changes_surface(list[k].action)
+        if exec_interaction(mut p, d, list[k]) {
+            fired = true
+            if changes { break }
+        }
+    }
+    fired
+}
+
+/// Fires interactions matching `trigger` on `node_id`, bubbling up to the active surface
+/// (top overlay if open, else `current_frame`). Flashes hotspots on an unmatched `.Click`.
+pub fn Player.trigger_node(mut p: Player, d: doc.Doc, node_id: geom.NodeId, trigger: doc.ProtoTrigger) -> bool {
+    if !p.active { return false }
+    let surface = active_surface(p)
+    if is_in_subtree(d, surface, node_id) {
+        let cur = node_id
+        let depth: u32 = 0u32
+        while cur.is_some() && depth <= MAX_DEPTH {
+            let .Some(i) = live_idx(d, cur) else { break }
+            let matched: Vec<doc.Interaction> = []
+            for k in 0u64..d.nodes[i].interactions.len() {
+                if d.nodes[i].interactions[k].trigger == trigger {
+                    matched.push(d.nodes[i].interactions[k].clone())
+                }
+            }
+            if !matched.is_empty() && run_matching_interactions(mut p, d, matched) {
+                return true
+            }
+            if cur == surface { break }
+            cur = d.nodes[i].parent
+            depth += 1u32
+        }
+    }
+    if trigger is .Click && p.show_hotspots {
+        p.hotspot_flash_ms = HOTSPOT_FLASH_DURATION_MS
+    }
+    false
+}
+
+priv fn find_key_interactions_rec(
+    d: doc.Doc,
+    id: geom.NodeId,
+    key_trimmed: str,
+    mut out: Vec<doc.Interaction>,
+    depth: u32,
+) -> bool {
+    if depth > MAX_DEPTH { return false }
+    let .Some(i) = live_idx(d, id) else { return false }
+    if !d.nodes[i].visible { return false }
+    for k in 0u64..d.nodes[i].interactions.len() {
+        if d.nodes[i].interactions[k].trigger is .Key {
+            let kc = d.nodes[i].interactions[k].key_code.trim()
+            if !kc.is_empty() && std.text.eq_ignore_ascii_case(kc, key_trimmed) {
+                out.push(d.nodes[i].interactions[k].clone())
+            }
+        }
+    }
+    if !out.is_empty() { return true }
+    let clen = d.nodes[i].children.len()
+    for k in 0u64..clen {
+        let kid = d.nodes[i].children[k]
+        if find_key_interactions_rec(d, kid, key_trimmed, mut out, depth + 1u32) {
+            return true
+        }
+    }
+    false
+}
+
+/// Fires the first matching `.Key` interaction (case-insensitive) on the active surface or its
+/// visible descendants.
+pub fn Player.trigger_key(mut p: Player, d: doc.Doc, key: str) -> bool {
+    if !p.active { return false }
+    let kt = key.trim()
+    if kt.is_empty() { return false }
+    let matched: Vec<doc.Interaction> = []
+    if !find_key_interactions_rec(d, active_surface(p), kt, mut matched, 0u32) {
+        return false
+    }
+    run_matching_interactions(mut p, d, matched)
+}
+
+/// Closes the top overlay if any is open; otherwise navigates back to the most recent live frame
+/// on `back_stack`.
+pub fn Player.go_back(mut p: Player, d: doc.Doc) -> bool {
+    if !p.active { return false }
+    if !p.overlays.is_empty() {
+        let closed = p.overlays.pop() catch { NotFound => return false }
+        let to = active_surface(p)
+        p.delay_timer_ms = 0.0
+        begin_transition(mut p, d, closed, to, .Dissolve, .Right, .EaseOut, BACK_TRANSITION_MS)
+        return true
+    }
+    while !p.back_stack.is_empty() {
+        let prev = p.back_stack.pop() catch { NotFound => return false }
+        if d.contains(prev) {
+            let from = p.current_frame
+            if from.is_some() && from != prev { p.forward_stack.push(from) }
+            p.current_frame = prev
+            p.delay_timer_ms = 0.0
+            begin_transition(mut p, d, from, prev, .Dissolve, .Right, .EaseOut, BACK_TRANSITION_MS)
+            return true
+        }
+    }
+    false
+}
+
+/// Navigates forward to the most recent live frame on `forward_stack`.
+pub fn Player.go_forward(mut p: Player, d: doc.Doc) -> bool {
+    if !p.active { return false }
+    while !p.forward_stack.is_empty() {
+        let next = p.forward_stack.pop() catch { NotFound => return false }
+        if d.contains(next) {
+            let from = p.current_frame
+            if from.is_some() && from != next { p.back_stack.push(from) }
+            p.overlays.clear()
+            p.current_frame = next
+            p.delay_timer_ms = 0.0
+            begin_transition(mut p, d, from, next, .Dissolve, .Left, .EaseOut, BACK_TRANSITION_MS)
+            return true
+        }
+    }
+    false
+}
+
+/// Navigates directly to `target`, pushing `current_frame` onto `back_stack` and clearing
+/// `forward_stack` and open overlays.
+pub fn Player.navigate_to(mut p: Player, d: doc.Doc, target: geom.NodeId) -> bool {
+    if !p.active || !d.contains(target) { return false }
+    let from = p.current_frame
+    if from == target && p.overlays.is_empty() { return false }
+    if from.is_some() && from != target {
+        p.back_stack.push(from)
+        p.forward_stack.clear()
+    }
+    p.overlays.clear()
+    p.current_frame = target
+    p.delay_timer_ms = 0.0
+    begin_transition(mut p, d, from, target, .Dissolve, .Left, .EaseOut, BACK_TRANSITION_MS)
+    true
+}
+
+priv fn find_next_after_delay_rec(
+    d: doc.Doc,
+    id: geom.NodeId,
+    prev_ms: f64,
+    allow_zero: bool,
+    mut best: Option<doc.Interaction>,
+    depth: u32,
+) {
+    if depth > MAX_DEPTH { return }
+    let .Some(i) = live_idx(d, id) else { return }
+    if !d.nodes[i].visible { return }
+    for k in 0u64..d.nodes[i].interactions.len() {
+        if d.nodes[i].interactions[k].trigger is .AfterDelay {
+            let dms = d.nodes[i].interactions[k].delay_ms
+            let dms_f = dms.to_f64()
+            let pending = if dms == 0u32 { allow_zero } else { prev_ms < dms_f }
+            if pending {
+                let is_better = match best {
+                    .None => true,
+                    .Some(b) => dms < b.delay_ms,
+                }
+                if is_better {
+                    best = .Some(d.nodes[i].interactions[k].clone())
+                }
+            }
+        }
+    }
+    let clen = d.nodes[i].children.len()
+    for k in 0u64..clen {
+        let kid = d.nodes[i].children[k]
+        find_next_after_delay_rec(d, kid, prev_ms, allow_zero, mut best, depth + 1u32)
+    }
+}
+
+priv fn find_next_after_delay(d: doc.Doc, surface: geom.NodeId, prev_ms: f64) -> Option<doc.Interaction> {
+    let best: Option<doc.Interaction> = .None
+    find_next_after_delay_rec(d, surface, prev_ms, prev_ms == 0.0, mut best, 0u32)
+    best
+}
+
+/// Advances hotspot flash, active transition (including Morph sampling), and `AfterDelay`
+/// timers by `dt_ms`. Returns `true` while the player needs animation/timer frames, and on the
+/// frame a transition finishes so callers re-render the settled frame and its hotspots.
+pub fn Player.step(mut p: Player, d: doc.Doc, dt_ms: f64) -> bool {
+    if !p.active { return false }
+    let dt = if std.f64.is_finite(dt_ms) && dt_ms > 0.0 { dt_ms } else { 0.0 }
+    let animating = false
+
+    if p.hotspot_flash_ms > 0.0 {
+        p.hotspot_flash_ms = geom.max_f64(0.0, p.hotspot_flash_ms - dt)
+        if p.hotspot_flash_ms > 0.0 { animating = true }
+    }
+
+    let just_finished_tr = false
+    let cur_tr = std.mem.replace(mut p.transition, .None)
+    if cur_tr is .Some(tr) {
+        tr.elapsed_ms += dt
+        if tr.duration_ms <= 0.0 || tr.elapsed_ms >= tr.duration_ms {
+            just_finished_tr = true
+        } else {
+            let u = geom.clamp_f64(tr.elapsed_ms / tr.duration_ms, 0.0, 1.0)
+            tr.progress = eval_easing(tr.easing, u)
+            if tr.kind is .SmartAnimate {
+                tr.pairs = sample_smart_animate(d, tr)
+            }
+            p.transition = .Some(move tr)
+            animating = true
+        }
+    }
+
+    if p.transition is .None {
+        let surface = active_surface(p)
+        let prev_t = p.delay_timer_ms
+        if just_finished_tr {
+            animating = true
+        } else if find_next_after_delay(d, surface, prev_t) is .Some(it) {
+            p.delay_timer_ms += dt
+            let target_ms = it.delay_ms.to_f64()
+            let should_fire = if it.delay_ms == 0u32 {
+                dt > 0.0 && prev_t == 0.0
+            } else {
+                p.delay_timer_ms >= target_ms
+            }
+            if should_fire {
+                let is_set_var = it.action is .SetVar
+                let fired = exec_interaction(mut p, d, it)
+                if (fired && is_set_var) || p.transition is .Some(_) {
+                    animating = true
+                } else if find_next_after_delay(d, active_surface(p), p.delay_timer_ms) is .Some(_) {
+                    animating = true
+                }
+            } else {
+                animating = true
+            }
+        }
+    }
+
+    animating
+}
+
+priv fn collect_hotspots_rec(
+    d: doc.Doc,
+    id: geom.NodeId,
+    xf: geom.Affine,
+    mut out: Vec<(geom.NodeId, geom.Rect)>,
+    depth: u32,
+) {
+    if depth > MAX_DEPTH { return }
+    let .Some(i) = live_idx(d, id) else { return }
+    if !d.nodes[i].visible { return }
+    let has_ptr = false
+    for k in 0u64..d.nodes[i].interactions.len() {
+        if trigger_is_pointer(d.nodes[i].interactions[k].trigger) {
+            has_ptr = true
+            break
+        }
+    }
+    if has_ptr {
+        let r = xf.transform_rect(geom.Rect.new(0.0, 0.0, d.nodes[i].w, d.nodes[i].h))
+        out.push((id, r))
+    }
+    let clen = d.nodes[i].children.len()
+    for k in 0u64..clen {
+        let kid = d.nodes[i].children[k]
+        let .Some(ki) = live_idx(d, kid) else { continue }
+        let kxf = xf.mul(d.nodes[ki].local_transform())
+        collect_hotspots_rec(d, kid, kxf, mut out, depth + 1u32)
+    }
+}
+
+/// Returns all visible pointer-interactive hotspot rects on the active surface, relative to
+/// `current_frame` (an open overlay is positioned centered over `current_frame`).
+pub fn Player.hotspots(p: Player, d: doc.Doc) -> Vec<(geom.NodeId, geom.Rect)> {
+    let out: Vec<(geom.NodeId, geom.Rect)> = []
+    if !p.active { return out }
+    let surface = active_surface(p)
+    let .Some(si) = live_idx(d, surface) else { return out }
+    let (ox, oy) = if surface != p.current_frame {
+        if live_idx(d, p.current_frame) is .Some(ci) {
+            ((d.nodes[ci].w - d.nodes[si].w) * 0.5, (d.nodes[ci].h - d.nodes[si].h) * 0.5)
+        } else {
+            (0.0f64, 0.0f64)
+        }
+    } else {
+        (0.0f64, 0.0f64)
+    }
+    collect_hotspots_rec(d, surface, geom.Affine.translate(ox, oy), mut out, 0u32)
+    out
+}
+
+// ── Flow Diagnostics ───────────────────────────────────────────────────────────────────────────
+
+priv fn scan_interactions_rec(
+    d: doc.Doc,
+    id: geom.NodeId,
+    top_set: Set<geom.NodeId>,
+    mut overlay_set: Set<geom.NodeId>,
+    mut overlay_list: Vec<geom.NodeId>,
+    mut issues: Vec<FlowIssue>,
+    depth: u32,
+) {
+    if depth > MAX_DEPTH { return }
+    let .Some(i) = live_idx(d, id) else { return }
+    let ilen = d.nodes[i].interactions.len()
+    if ilen > 0u64 {
+        let owner_frame = enclosing_top_frame(d, id, top_set)
+        let nname = d.nodes[i].name.clone()
+        for k in 0u64..ilen {
+            let act = d.nodes[i].interactions[k].action
+            let tgt = d.nodes[i].interactions[k].target
+            if !action_needs_target(act) { continue }
+            if tgt.is_none() || !d.contains(tgt) {
+                issues.push(FlowIssue {
+                    node_id: id,
+                    kind: "broken_target",
+                    message: "Interaction on '${nname}' points to a missing or deleted target",
+                })
+                continue
+            }
+            if act is .Navigate || act is .OpenOverlay || act is .SwapOverlay {
+                if tgt == id || (owner_frame.is_some() && tgt == owner_frame) {
+                    issues.push(FlowIssue {
+                        node_id: id,
+                        kind: "self_loop",
+                        message: "Interaction on '${nname}' loops back to its own frame",
+                    })
+                }
+            }
+            if act is .OpenOverlay || act is .SwapOverlay {
+                if overlay_set.insert(tgt) {
+                    overlay_list.push(tgt)
+                }
+            }
+        }
+    }
+    let clen = d.nodes[i].children.len()
+    for k in 0u64..clen {
+        let kid = d.nodes[i].children[k]
+        scan_interactions_rec(d, kid, top_set, mut overlay_set, mut overlay_list, mut issues, depth + 1u32)
+    }
+}
+
+priv fn enqueue_targets_rec(
+    d: doc.Doc,
+    id: geom.NodeId,
+    top_set: Set<geom.NodeId>,
+    mut visited: Set<geom.NodeId>,
+    mut queue: Vec<geom.NodeId>,
+    depth: u32,
+) {
+    if depth > MAX_DEPTH { return }
+    let .Some(i) = live_idx(d, id) else { return }
+    for k in 0u64..d.nodes[i].interactions.len() {
+        let act = d.nodes[i].interactions[k].action
+        let tgt = d.nodes[i].interactions[k].target
+        if action_is_nav_edge(act) && tgt.is_some() && d.contains(tgt) {
+            if visited.insert(tgt) {
+                queue.push(tgt)
+            }
+            let enc = enclosing_top_frame(d, tgt, top_set)
+            if enc.is_some() && visited.insert(enc) {
+                queue.push(enc)
+            }
+        }
+    }
+    let clen = d.nodes[i].children.len()
+    for k in 0u64..clen {
+        let kid = d.nodes[i].children[k]
+        enqueue_targets_rec(d, kid, top_set, mut visited, mut queue, depth + 1u32)
+    }
+}
+
+priv fn overlay_has_exit_rec(d: doc.Doc, overlay_id: geom.NodeId, id: geom.NodeId, depth: u32) -> bool {
+    if depth > MAX_DEPTH { return false }
+    let .Some(i) = live_idx(d, id) else { return false }
+    for k in 0u64..d.nodes[i].interactions.len() {
+        let act = d.nodes[i].interactions[k].action
+        let tgt = d.nodes[i].interactions[k].target
+        match act {
+            .CloseOverlay | .Back => return true,
+            .Navigate | .SwapOverlay | .ChangeVariant => {
+                if tgt.is_some() && tgt != overlay_id && d.contains(tgt) {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    let clen = d.nodes[i].children.len()
+    for k in 0u64..clen {
+        let kid = d.nodes[i].children[k]
+        if overlay_has_exit_rec(d, overlay_id, kid, depth + 1u32) { return true }
+    }
+    false
+}
+
+/// Checks all prototype flows on `page_id` using BFS reachability from `list_flows`.
+/// Reports `broken_target`, `self_loop`, `unreachable_frame`, and `dead_end_overlay` issues.
+pub fn check_flows(d: doc.Doc, page_id: geom.NodeId) -> Vec<FlowIssue> {
+    let issues: Vec<FlowIssue> = []
+    if live_idx(d, page_id) is .None { return issues }
+
+    let top_frames = collect_top_frames(d, page_id)
+    let top_set: Set<geom.NodeId> = Set.new()
+    for k in 0u64..top_frames.len() {
+        let _ = top_set.insert(top_frames[k])
+    }
+
+    let overlay_set: Set<geom.NodeId> = Set.new()
+    let overlay_list: Vec<geom.NodeId> = []
+    scan_interactions_rec(d, page_id, top_set, mut overlay_set, mut overlay_list, mut issues, 0u32)
+
+    // BFS reachability from flow starting points.
+    let starts = list_flows(d, page_id)
+    let visited: Set<geom.NodeId> = Set.new()
+    let queue: Vec<geom.NodeId> = []
+    for k in 0u64..starts.len() {
+        let sid = starts[k].node_id
+        if visited.insert(sid) {
+            queue.push(sid)
+        }
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1u64
+        enqueue_targets_rec(d, cur, top_set, mut visited, mut queue, 0u32)
+    }
+
+    for k in 0u64..top_frames.len() {
+        let fid = top_frames[k]
+        if !visited.contains(fid) {
+            let fname = if live_idx(d, fid) is .Some(i) { d.nodes[i].name.clone() } else { "" }
+            issues.push(FlowIssue {
+                node_id: fid,
+                kind: "unreachable_frame",
+                message: "Frame '${fname}' is not reachable from any flow start",
+            })
+        }
+    }
+
+    for k in 0u64..overlay_list.len() {
+        let oid = overlay_list[k]
+        if !overlay_has_exit_rec(d, oid, oid, 0u32) {
+            let oname = if live_idx(d, oid) is .Some(i) { d.nodes[i].name.clone() } else { "" }
+            issues.push(FlowIssue {
+                node_id: oid,
+                kind: "dead_end_overlay",
+                message: "Overlay '${oname}' has no close, back, or navigation exit",
+            })
+        }
+    }
+
+    issues
+}
+
+// ── Canvas Connector Noodles ───────────────────────────────────────────────────────────────────
+
+priv fn noodle_endpoints(sr: geom.Rect, tr: geom.Rect) -> (geom.Pt, geom.Pt) {
+    let dx = tr.cx() - sr.cx()
+    let dy = tr.cy() - sr.cy()
+    if tr.x >= sr.right() || tr.right() <= sr.x || std.f64.abs(dx) >= std.f64.abs(dy) {
+        if dx >= 0.0 {
+            (geom.Pt.new(sr.right(), sr.cy()), geom.Pt.new(tr.x, tr.cy()))
+        } else {
+            (geom.Pt.new(sr.x, sr.cy()), geom.Pt.new(tr.right(), tr.cy()))
+        }
+    } else if dy >= 0.0 {
+        (geom.Pt.new(sr.cx(), sr.bottom()), geom.Pt.new(tr.cx(), tr.y))
+    } else {
+        (geom.Pt.new(sr.cx(), sr.y), geom.Pt.new(tr.cx(), tr.bottom()))
+    }
+}
+
+priv fn collect_noodles_rec(
+    d: doc.Doc,
+    id: geom.NodeId,
+    xf: geom.Affine,
+    mut out: Vec<(geom.NodeId, geom.NodeId, u32, geom.Pt, geom.Pt)>,
+    depth: u32,
+) {
+    if depth > MAX_DEPTH { return }
+    let .Some(i) = live_idx(d, id) else { return }
+    let ilen = d.nodes[i].interactions.len()
+    if ilen > 0u64 && !(d.nodes[i].kind is .Page) {
+        let sr = xf.transform_rect(geom.Rect.new(0.0, 0.0, d.nodes[i].w, d.nodes[i].h))
+        for k in 0u64..ilen {
+            let act = d.nodes[i].interactions[k].action
+            let tgt = d.nodes[i].interactions[k].target
+            let iid = d.nodes[i].interactions[k].id
+            if action_needs_target(act) && tgt.is_some() && d.contains(tgt) {
+                let tr = node_world_rect(d, tgt)
+                if sr.is_valid() && tr.is_valid() {
+                    let (p0, p1) = noodle_endpoints(sr, tr)
+                    out.push((id, tgt, iid, p0, p1))
+                }
+            }
+        }
+    }
+    let clen = d.nodes[i].children.len()
+    for k in 0u64..clen {
+        let kid = d.nodes[i].children[k]
+        let .Some(ki) = live_idx(d, kid) else { continue }
+        let kxf = if d.nodes[i].kind is .Page {
+            d.nodes[ki].local_transform()
+        } else {
+            xf.mul(d.nodes[ki].local_transform())
+        }
+        collect_noodles_rec(d, kid, kxf, mut out, depth + 1u32)
+    }
+}
+
+/// Collects all valid prototype connector noodles on `page_id` as
+/// `(from_node_id, to_node_id, interaction_id, start_world_pt, end_world_pt)`.
+pub fn all_noodles(d: doc.Doc, page_id: geom.NodeId) -> Vec<(geom.NodeId, geom.NodeId, u32, geom.Pt, geom.Pt)> {
+    let out: Vec<(geom.NodeId, geom.NodeId, u32, geom.Pt, geom.Pt)> = []
+    if live_idx(d, page_id) is .None { return out }
+    collect_noodles_rec(d, page_id, geom.Affine.identity(), mut out, 0u32)
+    out
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn make_frame(mut d: doc.Doc, parent: geom.NodeId, name: str, x: f64, y: f64, w: f64, h: f64) -> geom.NodeId {
+    let n = doc.Node.new(geom.NodeId.none(), .Frame, name)
+    n.x = x; n.y = y; n.w = w; n.h = h
+    d.add_node(parent, move n)
+}
+
+priv fn add_interaction(mut d: doc.Doc, id: geom.NodeId, move it: doc.Interaction) {
+    let .Some(i) = d.idx_of(id) else { return }
+    d.nodes[i].interactions.push(move it)
+}
+
+test "list_flows explicit, outgoing fallback, and first-frame fallback" {
+    let d = doc.Doc.new("d1", "Flows", 1u64)
+    let page = d.pages[0u64]
+    assert list_flows(d, page).is_empty()
+
+    let f1 = make_frame(mut d, page, "Splash", 0.0, 0.0, 390.0, 844.0)
+    let f2 = make_frame(mut d, page, "Home", 500.0, 0.0, 390.0, 844.0)
+    let f3 = make_frame(mut d, page, "Detail", 1000.0, 0.0, 390.0, 844.0)
+
+    // No interactions -> first top-level frame
+    let fs0 = list_flows(d, page)
+    assert fs0.len() == 1u64 && fs0[0u64].node_id == f1 && fs0[0u64].name == "Splash"
+
+    // Interaction on f2 -> fallback picks f2
+    add_interaction(mut d, f2, doc.Interaction { id: 1u32, trigger: .Click, action: .Navigate, target: f3 })
+    let fs1 = list_flows(d, page)
+    assert fs1.len() == 1u64 && fs1[0u64].node_id == f2
+
+    // Explicit flow_name wins and returns all named flows
+    let .Some(i3) = d.idx_of(f3) else { assert false; return }
+    d.nodes[i3].flow_name = "Checkout"
+    let fs2 = list_flows(d, page)
+    assert fs2.len() == 1u64 && fs2[0u64].node_id == f3 && fs2[0u64].name == "Checkout"
+}
+
+test "eval_easing endpoints, curves, and spring overshoot" {
+    let all: [doc.ProtoEasing; 7] = [
+        .Linear, .EaseOut, .EaseIn, .EaseInOut, .SpringGentle, .SpringQuick, .SpringBouncy,
+    ]
+    for i in 0u64..7u64 {
+        assert eval_easing(all[i], -0.2) == 0.0
+        assert eval_easing(all[i], 0.0) == 0.0
+        assert eval_easing(all[i], 1.0) == 1.0
+        assert eval_easing(all[i], 1.5) == 1.0
+        assert eval_easing(all[i], std.f64.NAN) == 0.0
+    }
+    assert geom.approx_eq(eval_easing(.Linear, 0.37), 0.37, 1.0e-9)
+    assert eval_easing(.EaseOut, 0.5) > 0.6
+    assert eval_easing(.EaseIn, 0.5) < 0.4
+    assert geom.approx_eq(eval_easing(.EaseInOut, 0.5), 0.5, 1.0e-3)
+    assert eval_easing(.SpringQuick, 0.2) > eval_easing(.SpringGentle, 0.2)
+
+    let peak = 0.0
+    for s in 1u64..40u64 {
+        let v = eval_easing(.SpringBouncy, s.to_f64() / 40.0)
+        if v > peak { peak = v }
+    }
+    assert peak > 1.05
+}
+
+test "player navigate, bubbling, overlays open/swap/close, back stack, key, vars, url, restart" {
+    let d = doc.Doc.new("d2", "Nav", 1u64)
+    let page = d.pages[0u64]
+    let a = make_frame(mut d, page, "A", 0.0, 0.0, 400.0, 800.0)
+    let b = make_frame(mut d, page, "B", 500.0, 0.0, 400.0, 800.0)
+    let ov1 = make_frame(mut d, page, "Modal1", 0.0, 900.0, 300.0, 200.0)
+    let ov2 = make_frame(mut d, page, "Modal2", 400.0, 900.0, 300.0, 200.0)
+
+    let btn = make_frame(mut d, a, "Btn", 20.0, 40.0, 120.0, 44.0)
+    let lbl_n = doc.Node.new(geom.NodeId.none(), .Text, "Label")
+    lbl_n.x = 10.0; lbl_n.y = 10.0; lbl_n.w = 80.0; lbl_n.h = 20.0
+    let lbl = d.add_node(btn, move lbl_n)
+
+    let var_id = d.alloc_id()
+    add_interaction(mut d, btn, doc.Interaction { id: 1u32, trigger: .Click, action: .SetVar, var_id, var_val: "true" })
+    add_interaction(mut d, btn, doc.Interaction {
+        id: 2u32, trigger: .Click, action: .Navigate, target: b,
+        transition: .Dissolve, easing: .Linear, duration_ms: 200u32,
+    })
+    add_interaction(mut d, b, doc.Interaction {
+        id: 3u32, trigger: .Key, key_code: "m", action: .OpenOverlay, target: ov1,
+        transition: .Instant, duration_ms: 0u32,
+    })
+    add_interaction(mut d, b, doc.Interaction {
+        id: 4u32, trigger: .Key, key_code: "u", action: .OpenUrl, url: "https://example.com",
+    })
+    let swap_btn = make_frame(mut d, ov1, "Swap", 10.0, 10.0, 60.0, 30.0)
+    add_interaction(mut d, swap_btn, doc.Interaction {
+        id: 5u32, trigger: .Click, action: .SwapOverlay, target: ov2, transition: .Instant,
+    })
+    let close_btn = make_frame(mut d, ov2, "Close", 10.0, 10.0, 60.0, 30.0)
+    add_interaction(mut d, close_btn, doc.Interaction {
+        id: 6u32, trigger: .Click, action: .CloseOverlay, transition: .Instant,
+    })
+
+    let p = Player.start(d, page, a)
+    assert p.active && p.current_frame == a
+
+    // Hotspots on A relative to A
+    let hs = p.hotspots(d)
+    assert hs.len() == 1u64 && hs[0u64].0 == btn
+    assert geom.approx_eq(hs[0u64].1.x, 20.0, 1.0e-6) && geom.approx_eq(hs[0u64].1.y, 40.0, 1.0e-6)
+
+    // Dead click flashes hotspots
+    assert !p.trigger_node(d, a, .Click)
+    assert p.hotspot_flash_ms > 0.0
+    assert !p.step(d, 500.0)
+    assert p.hotspot_flash_ms == 0.0
+
+    // Clicking nested label bubbles to btn: runs SetVar then Navigate(B)
+    assert p.trigger_node(d, lbl, .Click)
+    assert p.current_frame == b
+    assert p.back_stack.len() == 1u64 && p.back_stack[0u64] == a
+    assert p.var_overrides.len() == 1u64 && p.var_overrides[0u64].1 == "true"
+    assert p.transition is .Some(_)
+
+    // Advance halfway, finish (returns true once so caller re-renders settled frame), then idle
+    assert p.step(d, 100.0)
+    let .Some(tr_mid) = p.transition else { assert false; return }
+    assert geom.approx_eq(tr_mid.progress, 0.5, 1.0e-6)
+    assert p.step(d, 100.0)
+    assert p.transition is .None
+    assert !p.step(d, 16.0)
+
+    // Key trigger (case-insensitive) opens URL & overlay
+    assert p.trigger_key(d, "U")
+    assert p.pending_url == "https://example.com"
+    assert p.trigger_key(d, "M")
+    assert p.overlays.len() == 1u64 && p.overlays[0u64] == ov1
+
+    // Overlay hotspot is centered over B (400x800 vs 300x200 => offset 50, 300)
+    let ohs = p.hotspots(d)
+    assert ohs.len() == 1u64 && ohs[0u64].0 == swap_btn
+    assert geom.approx_eq(ohs[0u64].1.x, 60.0, 1.0e-6)
+    assert geom.approx_eq(ohs[0u64].1.y, 310.0, 1.0e-6)
+
+    // Background click is blocked while modal overlay is open
+    assert !p.trigger_node(d, b, .Click)
+
+    // Swap overlay ov1 -> ov2
+    assert p.trigger_node(d, swap_btn, .Click)
+    assert p.overlays.len() == 1u64 && p.overlays[0u64] == ov2
+
+    // Close overlay
+    assert p.trigger_node(d, close_btn, .Click)
+    assert p.overlays.is_empty() && p.current_frame == b
+
+    // go_back closes overlay first if open, then pops back_stack
+    assert p.trigger_key(d, "m")
+    assert p.go_back(d)
+    assert p.overlays.is_empty() && p.current_frame == b
+    assert p.go_back(d)
+    assert p.current_frame == a && p.back_stack.is_empty()
+    assert !p.go_back(d)
+
+    // Restart preserves viewer settings and clears runtime state
+    p.scale_mode = 2u32
+    p.restart()
+    assert p.active && p.current_frame == a && p.var_overrides.is_empty()
+    assert p.pending_url == "" && p.scale_mode == 2u32
+    p.stop()
+    assert !p.active
+}
+
+test "morph matching (hierarchy + reparented) and tweening" {
+    let d = doc.Doc.new("d3", "Smart", 1u64)
+    let page = d.pages[0u64]
+    let f1 = make_frame(mut d, page, "From", 0.0, 0.0, 400.0, 400.0)
+    let f2 = make_frame(mut d, page, "To", 500.0, 0.0, 400.0, 400.0)
+
+    let c1 = doc.Node.new(geom.NodeId.none(), .Rect, "Hero")
+    c1.x = 10.0; c1.y = 20.0; c1.w = 100.0; c1.h = 50.0
+    c1.rotation = 170.0; c1.opacity = 1.0f32
+    c1.radii = geom.Radii.all(4.0)
+    c1.fills.push(doc.Paint.solid(geom.Color.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)))
+    let hero1 = d.add_node(f1, move c1)
+
+    // Reparented inside a wrapper in f2 at (100, 100) + local (10, 20) => (110, 120)
+    let wrap = make_frame(mut d, f2, "Wrap", 100.0, 100.0, 300.0, 300.0)
+    let c2 = doc.Node.new(geom.NodeId.none(), .Rect, "Hero")
+    c2.x = 10.0; c2.y = 20.0; c2.w = 200.0; c2.h = 150.0
+    c2.rotation = -170.0; c2.opacity = 0.5f32
+    c2.radii = geom.Radii.all(20.0)
+    c2.fills.push(doc.Paint.solid(geom.Color.new(0.0f32, 0.0f32, 1.0f32, 1.0f32)))
+    let hero2 = d.add_node(wrap, move c2)
+
+    // Unmatched layer should not appear in pairs
+    let _ = make_frame(mut d, f1, "OnlyInFrom", 0.0, 0.0, 10.0, 10.0)
+
+    add_interaction(mut d, f1, doc.Interaction {
+        id: 1u32, trigger: .Click, action: .Navigate, target: f2,
+        transition: .SmartAnimate, easing: .Linear, duration_ms: 400u32,
+    })
+
+    let p = Player.start(d, page, f1)
+    assert p.trigger_node(d, f1, .Click)
+    assert p.step(d, 200.0)
+
+    let .Some(tr) = p.transition else { assert false; return }
+    assert tr.pairs.len() == 1u64
+    let tp = tr.pairs[0u64].clone()
+    assert tp.from_id == hero1 && tp.to_id == hero2 && tp.name == "Hero"
+    assert geom.approx_eq(tp.x, 60.0, 1.0e-6)
+    assert geom.approx_eq(tp.y, 70.0, 1.0e-6)
+    assert geom.approx_eq(tp.w, 150.0, 1.0e-6)
+    assert geom.approx_eq(tp.h, 100.0, 1.0e-6)
+    // Shortest path from 170 to -170 goes through 180 (delta = +20, midpoint = 180)
+    assert geom.approx_eq(std.f64.abs(tp.rot), 180.0, 1.0e-6)
+    assert geom.approx_eq(tp.opacity.to_f64(), 0.75, 1.0e-5)
+    assert geom.approx_eq(tp.radii.tl, 12.0, 1.0e-6)
+    assert tp.has_color
+    assert geom.approx_eq(tp.color.r.to_f64(), 0.5, 1.0e-5)
+    assert geom.approx_eq(tp.color.b.to_f64(), 0.5, 1.0e-5)
+}
+
+test "AfterDelay fires once after elapsed delay and chains after transition" {
+    let d = doc.Doc.new("d4", "Delay", 1u64)
+    let page = d.pages[0u64]
+    let s1 = make_frame(mut d, page, "Splash", 0.0, 0.0, 300.0, 600.0)
+    let s2 = make_frame(mut d, page, "Intro", 400.0, 0.0, 300.0, 600.0)
+    let s3 = make_frame(mut d, page, "Home", 800.0, 0.0, 300.0, 600.0)
+
+    add_interaction(mut d, s1, doc.Interaction {
+        id: 1u32, trigger: .AfterDelay, delay_ms: 500u32, action: .Navigate, target: s2,
+        transition: .Dissolve, easing: .Linear, duration_ms: 200u32,
+    })
+    add_interaction(mut d, s2, doc.Interaction {
+        id: 2u32, trigger: .AfterDelay, delay_ms: 300u32, action: .Navigate, target: s3,
+        transition: .Instant,
+    })
+
+    let p = Player.start(d, page, s1)
+    assert p.step(d, 300.0)
+    assert p.current_frame == s1
+    assert p.step(d, 200.0)
+    assert p.current_frame == s2 && p.transition is .Some(_)
+    // Finish transition; still returns true because s2 has an AfterDelay waiting
+    assert p.step(d, 200.0)
+    assert p.transition is .None && p.current_frame == s2
+    assert p.step(d, 150.0)
+    assert p.current_frame == s2
+    // Fires instant navigate to s3 (no further AfterDelay -> returns false)
+    assert !p.step(d, 150.0)
+    assert p.current_frame == s3
+}
+
+test "check_flows and all_noodles" {
+    let d = doc.Doc.new("d5", "Check", 1u64)
+    let page = d.pages[0u64]
+    let start = make_frame(mut d, page, "Start", 0.0, 0.0, 200.0, 100.0)
+    let modal = make_frame(mut d, page, "DeadModal", 400.0, 0.0, 200.0, 100.0)
+    let orphan = make_frame(mut d, page, "Orphan", 800.0, 0.0, 200.0, 100.0)
+    let deleted = make_frame(mut d, page, "Gone", 0.0, 300.0, 100.0, 100.0)
+    assert d.delete_node(deleted)
+
+    let .Some(si) = d.idx_of(start) else { assert false; return }
+    d.nodes[si].flow_name = "Main"
+
+    let btn = make_frame(mut d, start, "SelfBtn", 10.0, 10.0, 40.0, 20.0)
+    add_interaction(mut d, start, doc.Interaction { id: 10u32, trigger: .Click, action: .OpenOverlay, target: modal })
+    add_interaction(mut d, btn, doc.Interaction { id: 11u32, trigger: .Click, action: .Navigate, target: start })
+    add_interaction(mut d, start, doc.Interaction { id: 12u32, trigger: .Click, action: .Navigate, target: deleted })
+
+    let issues = check_flows(d, page)
+    let has_broken = false
+    let has_loop = false
+    let has_unreach = false
+    let has_dead_ov = false
+    for i in 0u64..issues.len() {
+        if issues[i].kind == "broken_target" && issues[i].node_id == start { has_broken = true }
+        if issues[i].kind == "self_loop" && issues[i].node_id == btn { has_loop = true }
+        if issues[i].kind == "unreachable_frame" && issues[i].node_id == orphan { has_unreach = true }
+        if issues[i].kind == "dead_end_overlay" && issues[i].node_id == modal { has_dead_ov = true }
+    }
+    assert has_broken && has_loop && has_unreach && has_dead_ov
+
+    // Noodles exclude the deleted target, keep valid edges (10 and 11)
+    let noodles = all_noodles(d, page)
+    assert noodles.len() == 2u64
+    assert noodles[0u64].0 == start && noodles[0u64].1 == modal && noodles[0u64].2 == 10u32
+    // start right-mid (200, 50) -> modal left-mid (400, 50)
+    assert geom.approx_eq(noodles[0u64].3.x, 200.0, 1.0e-6)
+    assert geom.approx_eq(noodles[0u64].3.y, 50.0, 1.0e-6)
+    assert geom.approx_eq(noodles[0u64].4.x, 400.0, 1.0e-6)
+    assert geom.approx_eq(noodles[0u64].4.y, 50.0, 1.0e-6)
+}
+
+test "Player.step returns true on transition finish frame then false when idle" {
+    let d = doc.Doc.new("d6", "Finish", 1u64)
+    let page = d.pages[0u64]
+    let f1 = make_frame(mut d, page, "01 Library", 0.0, 0.0, 390.0, 844.0)
+    let f2 = make_frame(mut d, page, "02 Record", 450.0, 0.0, 390.0, 844.0)
+    let rec = make_frame(mut d, f1, "RecordBtn", 150.0, 740.0, 90.0, 60.0)
+    let back = make_frame(mut d, f2, "BackBtn", 16.0, 48.0, 60.0, 36.0)
+    add_interaction(mut d, rec, doc.Interaction {
+        id: 1u32, trigger: .Click, action: .Navigate, target: f2,
+        transition: .Dissolve, easing: .Linear, duration_ms: 300u32,
+    })
+    add_interaction(mut d, back, doc.Interaction {
+        id: 2u32, trigger: .Click, action: .Back,
+        transition: .Dissolve, easing: .Linear, duration_ms: 200u32,
+    })
+
+    let p = Player.start(d, page, f1)
+    assert !p.step(d, 16.0)
+    assert p.trigger_node(d, rec, .Click)
+    assert p.step(d, 150.0) && p.transition is .Some(_)
+    // Final frame clears transition and returns true so hotspots re-render.
+    assert p.step(d, 150.0)
+    assert p.transition is .None && p.current_frame == f2
+    let hs = p.hotspots(d)
+    assert hs.len() == 1u64 && hs[0u64].0 == back
+    // Subsequent idle steps return false (0% idle CPU).
+    assert !p.step(d, 16.0)
+    assert !p.step(d, 16.0)
+}
+
+test "flow: sample_smart_animate_frame, build_smart_animate_doc, and stop clears var_overrides" {
+    let d = doc.Doc.new("sa", "SA", 1u64)
+    let page = d.pages[0u64]
+    let f1 = make_frame(mut d, page, "Frame 1", 0.0, 0.0, 500.0, 400.0)
+    let f2 = make_frame(mut d, page, "Frame 2", 600.0, 0.0, 500.0, 400.0)
+    if d.idx_of(f1) is .Some(i) { d.nodes[i].fills = [doc.Paint.solid(geom.Color.rgb_u32(0x18181bu32))] }
+    if d.idx_of(f2) is .Some(i) { d.nodes[i].fills = [doc.Paint.solid(geom.Color.rgb_u32(0xf4f4f5u32))] }
+    let b1 = doc.Node.new(geom.NodeId.none(), .Rect, "Box")
+    b1.x = 40.0; b1.y = 40.0; b1.w = 80.0; b1.h = 80.0
+    b1.fills = [doc.Paint.solid(geom.Color.rgb_u32(0xef4444u32))]
+    let b1_id = d.add_node(f1, move b1)
+    let b2 = doc.Node.new(geom.NodeId.none(), .Rect, "Box")
+    b2.x = 280.0; b2.y = 160.0; b2.w = 160.0; b2.h = 120.0
+    b2.fills = [doc.Paint.solid(geom.Color.rgb_u32(0x3b82f6u32))]
+    let _ = d.add_node(f2, move b2)
+    let only1 = doc.Node.new(geom.NodeId.none(), .Rect, "Old")
+    only1.x = 10.0; only1.y = 10.0; only1.w = 20.0; only1.h = 20.0
+    let _ = d.add_node(f1, move only1)
+    let only2 = doc.Node.new(geom.NodeId.none(), .Rect, "New")
+    only2.x = 30.0; only2.y = 30.0; only2.w = 20.0; only2.h = 20.0
+    let _ = d.add_node(f2, move only2)
+    d.recompute_all_transforms()
+
+    add_interaction(mut d, b1_id, doc.Interaction {
+        id: 1u32, trigger: .Click, action: .Navigate, target: f2,
+        transition: .SmartAnimate, easing: .Linear, duration_ms: 600u32,
+    })
+    let vid = d.alloc_id()
+    add_interaction(mut d, f2, doc.Interaction {
+        id: 2u32, trigger: .Key, key_code: "V", action: .SetVar, var_id: vid, var_val: "#ff3b30",
+    })
+
+    let p = Player.start(d, page, f1)
+    assert p.trigger_node(d, b1_id, .Click)
+    assert p.step(d, 150.0)
+    let .Some(tr) = p.transition.clone() else { assert false; return }
+    let .Some(sf) = sample_smart_animate_frame(d, tr.clone()) else { assert false; return }
+    assert sf.bg_opaque && sf.simple_only && sf.layers.len() == 3u64
+    let found_box = false
+    for i in 0u64..sf.layers.len() {
+        if sf.layers[i].matched {
+            assert geom.approx_eq(sf.layers[i].x, 100.0, 1.0e-6)
+            assert geom.approx_eq(sf.layers[i].y, 70.0, 1.0e-6)
+            assert geom.approx_eq(sf.layers[i].w, 100.0, 1.0e-6)
+            assert geom.approx_eq(sf.layers[i].h, 90.0, 1.0e-6)
+            assert sf.layers[i].has_color
+            found_box = true
+        }
+    }
+    assert found_box
+    let .Some((sd, srid)) = build_smart_animate_doc(d, tr) else { assert false; return }
+    assert sd.idx_of(srid) is .Some(sri) && sd.nodes[sri].children.len() == 3u64
+
+    // Settle and verify SetVar + stop cleanup.
+    assert p.step(d, 450.0)
+    assert p.transition.is_none()
+    assert !p.step(d, 16.0)
+    assert p.trigger_key(d, "v")
+    assert p.var_overrides.len() == 1u64
+    p.stop()
+    assert p.var_overrides.is_empty()
+}

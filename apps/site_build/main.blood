@@ -1,0 +1,1400 @@
+/// Static site builder for Bleed (100% pure Blood, zero Node/Vite).
+/// Generates the public homepage (`dist/index.html`, see `landing.blood`) with its crawler and
+/// agent files, and the editor shell (`dist/app.html`) with an inlined hidden SVG icon sprite,
+/// inline `brand-mark` SVG favicon, and synchronous no-FOUC theme script. Then copies `web/public/`, `web/host/`, and (when present) `target/editor.wasm`.
+namespace site_build
+
+/// Input and output paths for a Bleed static site build.
+pub struct BuildConfig {
+    pub out_dir: str
+    pub public_dir: str
+    pub host_dir: str
+    pub wasm_src: str
+    pub wasm_dir: str = "target/wasm"
+    pub sprite_path: str
+    pub icons_json_path: str
+    pub verify_wasm: bool = false
+    pub allowed_env: Option<Vec<str>> = .None
+}
+
+/// Returns the standard repository-root configuration targeting `out_dir`.
+pub fn BuildConfig.defaults(out_dir: str) -> BuildConfig {
+    BuildConfig {
+        out_dir: out_dir.clone(),
+        public_dir: "web/public",
+        host_dir: "web/host",
+        wasm_src: "target/editor.wasm",
+        wasm_dir: "target/wasm",
+        sprite_path: "web/public/icons/sprite.svg",
+        icons_json_path: "web/public/icons/icons.json",
+        verify_wasm: false,
+        allowed_env: .None,
+    }
+}
+
+/// File-count and byte-size summary returned by `build_site`.
+pub struct BuildSummary {
+    pub out_dir: str
+    pub page_files: u64
+    pub page_bytes: u64
+    pub public_files: u64
+    pub public_bytes: u64
+    pub host_files: u64
+    pub host_bytes: u64
+    pub wasm_copied: bool
+    pub wasm_bytes: u64
+    pub worker_wasm_files: u64 = 0u64
+    pub worker_wasm_bytes: u64 = 0u64
+    pub wasm_manifest_bytes: u64 = 0u64
+    pub total_files: u64
+    pub total_bytes: u64
+}
+
+/// Formats a crisp human-readable build summary.
+pub fn BuildSummary.format(s: BuildSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("site_build -> ")
+    out.push_str(s.out_dir)
+    out.push_str("\n  pages        ")
+    out.push_u64(s.page_files)
+    out.push_str(" files  ")
+    out.push_str(format_bytes(s.page_bytes))
+    out.push_str("\n  public/      ")
+    out.push_u64(s.public_files)
+    out.push_str(if s.public_files == 1u64 { " file   " } else { " files  " })
+    out.push_str(format_bytes(s.public_bytes))
+    out.push_str("\n  host/        ")
+    out.push_u64(s.host_files)
+    out.push_str(if s.host_files == 1u64 { " file   " } else { " files  " })
+    out.push_str(format_bytes(s.host_bytes))
+    out.push_str("\n  editor.wasm  ")
+    if s.wasm_copied {
+        out.push_str("1 file   ")
+        out.push_str(format_bytes(s.wasm_bytes))
+    } else {
+        out.push_str("skipped (not built)")
+    }
+    let wasm_dir_files = s.worker_wasm_files + 1u64
+    let wasm_dir_bytes = s.worker_wasm_bytes + s.wasm_manifest_bytes
+    out.push_str("\n  wasm/        ")
+    out.push_u64(wasm_dir_files)
+    out.push_str(if wasm_dir_files == 1u64 { " file   " } else { " files  " })
+    out.push_str(format_bytes(wasm_dir_bytes))
+    out.push_str("\n  total        ")
+    out.push_u64(s.total_files)
+    out.push_str(if s.total_files == 1u64 { " file   " } else { " files  " })
+    out.push_str(format_bytes(s.total_bytes))
+    out.push_byte('\n')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv struct CopyStats {
+    priv files: u64
+    priv bytes: u64
+}
+
+priv fn default_brand_mark_body() -> str {
+    "<path fill=\"currentColor\" d=\"M12 2H14V16.17A3 3 0 1 0 16 16.17V2H18L24.57 13.57A11 11 0 0 1 26 19A11 11 0 0 1 15 30A11 11 0 0 1 4 19A11 11 0 0 1 5.43 13.57Z\"/>"
+}
+
+priv fn extract_brand_mark(icons_json: str) -> (str, str) {
+    if icons_json.is_empty() {
+        return ("0 0 32 32", default_brand_mark_body())
+    }
+    let parsed: Option<(str, str)> = try {
+        let root = std.json.Cursor.new(icons_json)
+        let entry = root.field("brand-mark")?
+        let vb = entry.str_or("vb", "0 0 24 24")?
+        let body = entry.field("body")?.as_str()?
+        if body.is_empty() {
+            .None
+        } else {
+            .Some((vb, body))
+        }
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(pair) => pair,
+        .None => ("0 0 32 32", default_brand_mark_body()),
+    }
+}
+
+priv fn percent_encode_svg(svg: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(svg.len() + 64u64)
+    for i in 0..svg.len() {
+        let b = svg.byte(i)
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+            || b == ':' || b == '/' || b == '=' || b == ','
+            || b == ';' || b == '(' || b == ')' || b == '+'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(((b >> 4u8) & 15u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds a `data:image/svg+xml,...` favicon URI from `brand-mark` in `icons.json`,
+/// tinted with Blood Red (`#e12631`). Falls back to the built-in `brand-mark` geometry
+/// when `icons_json` is empty or lacks a `brand-mark` entry.
+pub fn build_favicon_data_uri(icons_json: str) -> str {
+    let (vb, raw_body) = extract_brand_mark(icons_json)
+    let tinted = raw_body.replace("currentColor", "#e12631")
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"$vb\">$tinted</svg>"
+    let encoded = percent_encode_svg(svg)
+    "data:image/svg+xml,$encoded"
+}
+
+/// Normalizes an SVG sprite so its root `<svg>` sits hidden and out of layout flow
+/// (`position:absolute;width:0;height:0;overflow:hidden`, `aria-hidden="true"`).
+pub fn normalize_inline_sprite(raw_sprite: str) -> str {
+    let trimmed = raw_sprite.trim()
+    let open_tag = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"position:absolute;width:0;height:0;overflow:hidden\" aria-hidden=\"true\">"
+    if trimmed.starts_with("<svg") {
+        let gt = trimmed.find(">") ?? trimmed.len()
+        if gt < trimmed.len() {
+            let rest = trimmed[(gt + 1u64)..trimmed.len()].clone()
+            return "$open_tag$rest"
+        }
+    }
+    "<div style=\"position:absolute;width:0;height:0;overflow:hidden\" aria-hidden=\"true\">$trimmed</div>"
+}
+
+priv fn replace_once(haystack: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() { return haystack.clone() }
+    let pos = haystack.find(needle) ?? haystack.len()
+    if pos >= haystack.len() { return haystack.clone() }
+    let out = std.bytes.Bytes.with_capacity(haystack.len() - needle.len() + replacement.len())
+    out.push_str(haystack[0u64..pos])
+    out.push_str(replacement)
+    out.push_str(haystack[(pos + needle.len())..haystack.len()])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn theme_init_script() -> str {
+    "(function(){var t='dark';try{var q=new URLSearchParams(location.search).get('theme');if(q==='light'||q==='dark'){t=q}else{var s=localStorage.getItem('bd-theme');if(s==='light'||s==='dark')t=s}}catch(e){}document.documentElement.dataset.theme=t})();"
+}
+
+/// Returns `/editor.wasm?v=<hex8>` from the first 4 bytes of SHA-256 of `wasm_data`.
+priv fn wasm_version_href(wasm_data: [u8]) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(wasm_data))
+    let short = hex[0u64..8u64].clone()
+    "/editor.wasm?v=$short"
+}
+
+/// Returns `<url>?v=<hex8>` from the first 4 bytes of SHA-256 of `data`.
+priv fn versioned_href(url: str, data: [u8]) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(data))
+    let short = hex[0u64..8u64].clone()
+    "$url?v=$short"
+}
+
+/// Renders the complete `app.html` editor shell using `web.Head`, `web.View`, and `web.Document`.
+pub fn render_app_html(sprite_svg: str, favicon_href: str) -> str {
+    render_app_html_with_wasm(sprite_svg, favicon_href, "/editor.wasm", "/wasm/manifest.json")
+}
+
+/// Renders `app.html` with specific (optionally content-hashed) `wasm_href` and `wasm_manifest_href`.
+pub fn render_app_html_with_wasm(
+    sprite_svg: str,
+    favicon_href: str,
+    wasm_href: str,
+    wasm_manifest_href: str = "/wasm/manifest.json",
+) -> str {
+    let href = if wasm_href.is_empty() { "/editor.wasm" } else { wasm_href }
+    let manifest_href = if wasm_manifest_href.is_empty() { "/wasm/manifest.json" } else { wasm_manifest_href }
+    let h = site_head(APP_TITLE, APP_DESC, "$SITE_ORIGIN/app", "$SITE_ORIGIN/og-app.png", APP_OG_ALT)
+    h.theme_color = "#18181a"
+    h.stylesheet("/css/tokens.css")
+    h.stylesheet("/css/app.css")
+    h.stylesheet("/css/photo.css")
+    h.stylesheet("/css/vector.css")
+    h.module_script("/host/bd-boot.js")
+    h.add_json_ld(json_ld_app("$SITE_ORIGIN/app", APP_DESC, "$SITE_ORIGIN/og-app.png"))
+
+    let v = web.View.new<web.NoMsg>()
+    let sprite = normalize_inline_sprite(sprite_svg)
+    v.raw_html(web.SafeHtml.raw_trusted("$sprite\n"))
+    v.div { v =>
+        v.id("app")
+        v.data("wasm", href)
+        v.data("wasm-manifest", manifest_href)
+    }
+    v.raw_html(web.SafeHtml.raw_trusted("<noscript><main style=\"max-width:480px;margin:64px auto;padding:0 24px;font-family:system-ui,sans-serif;line-height:1.5\"><h1>Bleed</h1><p>Bleed runs locally in your browser with WebAssembly and WebGPU or WebGL2. Turn on JavaScript to open the editor, read <a href=\"/index.md\">about Bleed</a>, or download the <a href=\"/#download\">desktop app</a>.</p></main></noscript>\n"))
+
+    let doc = web.Document.from_view(move h, v)
+    let html = doc.render()
+
+    // `web.Document` does not expose `data-theme` on `<html>`, allows only raster
+    // `data:image/*` URLs in `Head.links`, and hardcodes `bw-theme` in `theme_init`.
+    let html = replace_once(html, "<html lang=\"en\">", "<html lang=\"en\" data-theme=\"dark\">")
+
+    let head_extra = std.bytes.Bytes.with_capacity(favicon_href.len() + href.len() + 1024u64)
+    head_extra.push_str("<link rel=\"preload\" href=\"")
+    web.push_escaped(mut head_extra, href)
+    head_extra.push_str("\" as=\"fetch\" type=\"application/wasm\" crossorigin>\n")
+    head_extra.push_str("<link rel=\"modulepreload\" href=\"/host/blood-dom.js\">\n")
+    head_extra.push_str("<link rel=\"modulepreload\" href=\"/host/blood-canvas2d.js\">\n")
+    head_extra.push_str("<link rel=\"modulepreload\" href=\"/host/bd-rhi-webgpu.js\">\n")
+    head_extra.push_str("<link rel=\"modulepreload\" href=\"/host/bd-img.js\">\n")
+    head_extra.push_str("<link rel=\"modulepreload\" href=\"/host/bd-img-worker.js\">\n")
+    head_extra.push_str("<link rel=\"modulepreload\" href=\"/host/bd-text-shim.js\">\n")
+    head_extra.push_str("<link rel=\"modulepreload\" href=\"/host/bd-net-shim.js\">\n")
+    head_extra.push_str("<link rel=\"modulepreload\" href=\"/host/bd-storage-shim.js\">\n")
+    head_extra.push_str("<link rel=\"icon\" type=\"image/svg+xml\" sizes=\"any\" href=\"")
+    web.push_escaped(mut head_extra, favicon_href)
+    head_extra.push_str("\">\n<script>")
+    head_extra.push_str(theme_init_script())
+    head_extra.push_str("</script>\n</head>")
+    let extra_str = std.text.from_utf8_lossy(head_extra.view_of())
+
+    replace_once(html, "</head>", extra_str)
+}
+
+priv fn format_bytes(n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_u64(n)
+    out.push_str(" B")
+    if n >= 1048576u64 {
+        let tenths = (n * 10u64 + 524288u64) / 1048576u64
+        out.push_str(" (")
+        out.push_u64(tenths / 10u64)
+        out.push_byte('.')
+        out.push_u64(tenths % 10u64)
+        out.push_str(" MiB)")
+    } else if n >= 1024u64 {
+        let tenths = (n * 10u64 + 512u64) / 1024u64
+        out.push_str(" (")
+        out.push_u64(tenths / 10u64)
+        out.push_byte('.')
+        out.push_u64(tenths % 10u64)
+        out.push_str(" KiB)")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Atomically writes `bytes` with mode `0o666` (`438`) masked by the process umask,
+/// avoiding `std.sys.Fs.write`'s `0o600` default.
+priv fn write_file_atomic(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, 438u32)?
+    let write_err: std.Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match write_err {
+        .Some(e) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        }
+        .None => std.sys.AtomicFile.commit(move staged)?,
+    }
+    ()
+}
+
+priv fn read_utf8(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+        _ => ?,
+    }
+}
+
+priv fn should_skip_entry(name: str) -> bool {
+    name == "." || name == ".." || name == ".DS_Store"
+}
+
+priv fn copy_dir_filtered(flavor: std.path.PathFlavor, src: str, dst: str) -> CopyStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    let files: u64 = 0u64
+    let bytes: u64 = 0u64
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if should_skip_entry(e.name) { continue }
+        let sp = std.path.join_in(flavor, src, e.name)
+        let dp = std.path.join_in(flavor, dst, e.name)
+        match e.kind {
+            .Dir => {
+                let sub = copy_dir_filtered(flavor, sp, dp)?
+                files += sub.files
+                bytes += sub.bytes
+            }
+            .File => {
+                let data = std.sys.Fs.read(sp)?
+                let len = data.len()
+                write_file_atomic(dp, data)?
+                files += 1u64
+                bytes += len
+            }
+            _ => (),
+        }
+    }
+    CopyStats { files, bytes }
+}
+
+/// Lexicographical byte-order comparison for deterministic service-worker manifests.
+priv fn str_lt(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb { return ca < cb }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && str_lt(key, xs[j - 1u64]) {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = move key
+        i += 1u64
+    }
+}
+
+priv fn list_dir_with_ext(
+    flavor: std.path.PathFlavor,
+    dir: str,
+    ext: str,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    if !std.sys.Fs.exists(dir)? { return names }
+    let entries = std.sys.Fs.list(dir)?
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if should_skip_entry(e.name) || e.name.starts_with(".") { continue }
+        if e.kind is .File && e.name.ends_with(ext) {
+            names.push(e.name.clone())
+        }
+    }
+    sort_strings(mut names)
+    names
+}
+
+priv fn push_sw_manifest_entry(mut digest_in: std.bytes.Bytes, url: str, data: [u8]) {
+    digest_in.push_str(url)
+    digest_in.push_byte(' ')
+    digest_in.push_str(std.enc.hex_32(std.crypto.sha256(data)))
+    digest_in.push_byte('\n')
+}
+
+priv fn push_sw_file_if_exists(
+    flavor: std.path.PathFlavor,
+    out_dir: str,
+    rel: str,
+    mut urls: Vec<str>,
+    mut digest_in: std.bytes.Bytes,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join_in(flavor, out_dir, rel)
+    if !std.sys.Fs.exists(full)? { return }
+    let data = std.sys.Fs.read(full)?
+    let url = "/$rel"
+    push_sw_manifest_entry(mut digest_in, url, data)
+    urls.push(move url)
+}
+
+priv fn push_sw_dir_ext(
+    flavor: std.path.PathFlavor,
+    out_dir: str,
+    rel_dir: str,
+    ext: str,
+    mut urls: Vec<str>,
+    mut digest_in: std.bytes.Bytes,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join_in(flavor, out_dir, rel_dir)
+    let names = list_dir_with_ext(flavor, dir, ext)?
+    for i in 0u64..names.len() {
+        let name = names[i]
+        push_sw_file_if_exists(flavor, out_dir, "$rel_dir/$name", mut urls, mut digest_in)?
+    }
+}
+
+priv fn push_js_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b >= 0x20u8 && b != 0x7fu8 {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv struct WorkerWasmStage {
+    priv files: u64
+    priv bytes: u64
+    priv manifest_bytes: u64
+    priv manifest_href: str
+    priv manifest_sha_hex: str
+}
+
+/// Maps a safe `target/wasm/*.wasm` filename to its manifest key (`photo-worker.wasm` -> `photo`,
+/// `raw.wasm` -> `raw`). Rejects empty stems and characters outside `[A-Za-z0-9._-]`.
+priv fn worker_manifest_key(file_name: str) -> Option<str> {
+    if !file_name.ends_with(".wasm") || file_name.len() <= 5u64 { return .None }
+    let first = file_name.byte(0u64)
+    if first == '.' || first == '-' { return .None }
+    for i in 0u64..file_name.len() {
+        let b = file_name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return .None }
+    }
+    let stem = file_name[0u64..(file_name.len() - 5u64)]
+    if stem.ends_with("-worker") && stem.len() > 7u64 {
+        return .Some(stem[0u64..(stem.len() - 7u64)].clone())
+    }
+    .Some(stem.clone())
+}
+
+priv fn worker_profile_for_file(file_name: str) -> WasmProfile {
+    if file_name == "catalog.wasm" { .Catalog } else { .Worker }
+}
+
+priv fn render_wasm_manifest(entries: [(str, str)]) -> str {
+    if entries.is_empty() { return "{}" }
+    let out = std.bytes.Bytes.with_capacity(entries.len() * 48u64 + 2u64)
+    out.push_byte('{')
+    for i in 0u64..entries.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_js_string(mut out, entries[i].0)
+        out.push_byte(':')
+        push_js_string(mut out, entries[i].1)
+    }
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Copies any built `cfg.wasm_dir/*.wasm` worker modules into `<out_dir>/wasm/` and writes a
+/// deterministic `<out_dir>/wasm/manifest.json` (`{}` when no worker modules are built yet).
+priv fn stage_worker_wasm(
+    flavor: std.path.PathFlavor,
+    cfg: BuildConfig,
+    out_dir: str,
+) -> WorkerWasmStage needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wasm_dst_dir = std.path.join_in(flavor, out_dir, "wasm")
+    std.sys.Fs.make_dir_all(wasm_dst_dir)?
+
+    let entries: Vec<(str, str)> = []
+    let files: u64 = 0u64
+    let bytes: u64 = 0u64
+    if !cfg.wasm_dir.is_empty() && std.sys.Fs.exists(cfg.wasm_dir)? {
+        let names = list_dir_with_ext(flavor, cfg.wasm_dir, ".wasm")?
+        for i in 0u64..names.len() {
+            let name = names[i]
+            let .Some(key) = worker_manifest_key(name) else {
+                fail std.sys.io(.Invalid, "invalid worker WASM filename: $name")
+            }
+            let src = std.path.join_in(flavor, cfg.wasm_dir, name)
+            let data = std.sys.Fs.read(src)?
+            if cfg.verify_wasm || has_wasm_magic(data) {
+                let profile = worker_profile_for_file(name)
+                let allowed = profile.allowed_env_imports()
+                let rep = try {
+                    if cfg.verify_wasm {
+                        check_wasm_profile_bytes(src, data, profile)?
+                    } else {
+                        check_wasm_bytes(src, data, allowed)?
+                    }
+                } catch {
+                    e => fail std.sys.io(.Invalid, "$src: ${e.message} (at byte ${e.at})"),
+                }
+                if !rep.is_ok() {
+                    fail std.sys.io(.Invalid, rep.format_error(allowed))
+                }
+            }
+            let href = versioned_href("/wasm/$name", data)
+            let dst = std.path.join_in(flavor, wasm_dst_dir, name)
+            let len = data.len()
+            write_file_atomic(dst, data)?
+            entries.push((move key, move href))
+            files += 1u64
+            bytes += len
+        }
+    }
+
+    std.Vec.sort_by(mut entries) { a, b => std.text.cmp(a.0, b.0) }
+    for i in 1u64..entries.len() {
+        if entries[i].0 == entries[i - 1u64].0 {
+            fail std.sys.io(.Invalid, "duplicate worker WASM manifest key: ${entries[i].0}")
+        }
+    }
+
+    let manifest_json = render_wasm_manifest(entries)
+    let manifest_bytes = manifest_json.len()
+    let manifest_sha_hex = std.enc.hex_32(std.crypto.sha256(manifest_json))
+    let manifest_short = manifest_sha_hex[0u64..8u64].clone()
+    let manifest_href = "/wasm/manifest.json?v=$manifest_short"
+    let manifest_dst = std.path.join_in(flavor, wasm_dst_dir, "manifest.json")
+    write_file_atomic(manifest_dst, manifest_json)?
+
+    WorkerWasmStage {
+        files,
+        bytes,
+        manifest_bytes,
+        manifest_href,
+        manifest_sha_hex,
+    }
+}
+
+/// Renders `/sw.js` for offline cold reloads of `/app`, versioned by the SHA-256 of the
+/// editor shell and every precached asset. Large optional weights (e.g. `birefnet-lite-q8.bin`)
+/// and cross-origin catalog fonts are cached lazily on demand; API/relay routes are never cached.
+priv fn build_service_worker(
+    flavor: std.path.PathFlavor,
+    out_dir: str,
+    app_html: str,
+    webmanifest: str,
+    wasm_copied: bool,
+    wasm_href: str,
+    wasm_sha_hex: str,
+    wasm_manifest_href: str,
+    wasm_manifest_sha_hex: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let urls: Vec<str> = ["/app", "/site.webmanifest"]
+    let digest_in = std.bytes.Bytes.with_capacity(4096u64)
+    digest_in.push_str("bleed-sw-v1\n")
+    push_sw_manifest_entry(mut digest_in, "/app", app_html)
+    push_sw_manifest_entry(mut digest_in, "/site.webmanifest", webmanifest)
+
+    if wasm_copied {
+        digest_in.push_str(wasm_href)
+        digest_in.push_byte(' ')
+        digest_in.push_str(wasm_sha_hex)
+        digest_in.push_byte('\n')
+        urls.push(wasm_href.clone())
+    }
+    // Fold the worker manifest digest into VERSION so stale WASM_CACHE buckets are purged on
+    // activate without adding lazy `/wasm/*` modules to PRECACHE.
+    if !wasm_manifest_sha_hex.is_empty() {
+        digest_in.push_str(wasm_manifest_href)
+        digest_in.push_byte(' ')
+        digest_in.push_str(wasm_manifest_sha_hex)
+        digest_in.push_byte('\n')
+    }
+
+    push_sw_file_if_exists(flavor, out_dir, "css/tokens.css", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "css/app.css", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "css/photo.css", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "css/vector.css", mut urls, mut digest_in)?
+    push_sw_dir_ext(flavor, out_dir, "host", ".js", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "js/bd-ml.js", mut urls, mut digest_in)?
+    push_sw_dir_ext(flavor, out_dir, "fonts", ".woff2", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "data/fonts-catalog.json", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "data/fonts-vibe.bin", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "data/u2netp-q8.bin", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "brand/favicon.svg", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "brand/favicon-32.png", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "brand/favicon-48.png", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "brand/apple-touch-icon.png", mut urls, mut digest_in)?
+    push_sw_file_if_exists(flavor, out_dir, "brand/icon-192.png", mut urls, mut digest_in)?
+    push_sw_dir_ext(flavor, out_dir, "samples/thumbs", ".webp", mut urls, mut digest_in)?
+
+    let sw_body = r##"const APP_CACHE = "bleed-app-" + VERSION;
+const WASM_CACHE = "bleed-wasm-" + VERSION;
+const RUNTIME_CACHE = "bleed-runtime-v1";
+const FONT_CACHE = "bleed-fonts-v1";
+const MAX_FONT_ENTRIES = 64;
+const MAX_RUNTIME_ENTRIES = 48;
+const PRECACHE_PATHS = new Set(PRECACHE.map((u) => u.split("?")[0]));
+const BYPASS_PREFIXES = [
+  "/mcp", "/agent", "/room", "/drop", "/pair", "/browser",
+  "/feedback", "/ws", "/healthz", "/health", "/sw.js", "/__sidecar", "/download",
+];
+const EDITOR_KEYS = new Set([
+  "sample", "view", "mode", "rail", "tab", "doc", "qa", "backend",
+  "new", "panels", "ui", "page", "state", "tool", "overlay",
+]);
+const FONT_HOSTS = new Set([
+  "cdn.jsdelivr.net", "fonts.bunny.net", "fonts.googleapis.com",
+  "fonts.gstatic.com", "api.fontshare.com", "cdn.fontshare.com",
+  "fontlibrary.org",
+]);
+
+function isBypassPath(p) {
+  for (let i = 0; i < BYPASS_PREFIXES.length; i++) {
+    const b = BYPASS_PREFIXES[i];
+    if (p === b || p.startsWith(b + "/")) return true;
+  }
+  return false;
+}
+
+function isAppShell(url) {
+  const p = url.pathname;
+  if (p === "/app" || p === "/app/" || p === "/app.html") return true;
+  if (p.startsWith("/app/")) {
+    if (p.endsWith("/") || p.endsWith("/index.html")) return true;
+    const seg = p.slice(p.lastIndexOf("/") + 1);
+    return !seg.includes(".");
+  }
+  if (p === "/") {
+    for (const k of url.searchParams.keys()) {
+      if (EDITOR_KEYS.has(k.toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
+function isCacheable(res) {
+  return !!res && res.ok && res.status === 200 && res.type !== "opaque";
+}
+
+async function matchApp(key) {
+  const cache = await caches.open(APP_CACHE);
+  return cache.match(key, { ignoreVary: true });
+}
+
+async function trimCache(cache, maxEntries, skipPrefix) {
+  const keys = await cache.keys();
+  const eligible = skipPrefix
+    ? keys.filter((k) => !new URL(k.url).pathname.startsWith(skipPrefix))
+    : keys;
+  const excess = eligible.length - maxEntries;
+  for (let i = 0; i < excess; i++) {
+    await cache.delete(eligible[i]);
+  }
+}
+
+async function networkFirstApp(req, fallbackKey) {
+  try {
+    const res = await fetch(req);
+    if (res.status < 500) return res;
+    const hit = await matchApp(fallbackKey);
+    return hit || res;
+  } catch (err) {
+    const hit = await matchApp(fallbackKey);
+    if (hit) return hit;
+    throw err;
+  }
+}
+
+async function cacheFirstApp(req, key) {
+  const hit = await matchApp(key);
+  if (hit) return hit;
+  return fetch(req);
+}
+
+async function cacheFirstModel(event, req, url) {
+  const cache = await caches.open(RUNTIME_CACHE);
+  const hit = await cache.match(url.href, { ignoreVary: true });
+  if (hit) return hit;
+  const res = await fetch(req);
+  if (isCacheable(res) && res.type === "basic") {
+    const clone = res.clone();
+    event.waitUntil((async () => {
+      const keys = await cache.keys();
+      for (let i = 0; i < keys.length; i++) {
+        const ku = new URL(keys[i].url);
+        if (ku.pathname === url.pathname && ku.href !== url.href) {
+          await cache.delete(keys[i]);
+        }
+      }
+      await cache.put(url.href, clone);
+    })().catch(() => {}));
+  }
+  return res;
+}
+
+function isVersionedWasmUrl(url) {
+  const p = url.pathname;
+  if (!p.startsWith("/wasm/")) return false;
+  const v = url.searchParams.get("v");
+  if (v && (p.endsWith(".wasm") || p === "/wasm/manifest.json")) return true;
+  return /^\/wasm\/[a-z0-9][a-z0-9._-]*\.[0-9a-f]{8,64}\.wasm$/.test(p);
+}
+
+async function cacheFirstWasm(event, req, url) {
+  const cache = await caches.open(WASM_CACHE);
+  const hit = await cache.match(url.href, { ignoreVary: true });
+  if (hit) return hit;
+  const res = await fetch(req);
+  if (isCacheable(res) && res.type === "basic") {
+    const clone = res.clone();
+    event.waitUntil((async () => {
+      const keys = await cache.keys();
+      for (let i = 0; i < keys.length; i++) {
+        const ku = new URL(keys[i].url);
+        if (ku.pathname === url.pathname && ku.href !== url.href) {
+          await cache.delete(keys[i]);
+        }
+      }
+      await cache.put(url.href, clone);
+    })().catch(() => {}));
+  }
+  return res;
+}
+
+async function cacheFirstBounded(event, req, cacheName, key, maxEntries, skipPrefix) {
+  const cache = await caches.open(cacheName);
+  const hit = await cache.match(key, { ignoreVary: true });
+  if (hit) return hit;
+  const res = await fetch(req);
+  if (isCacheable(res)) {
+    const clone = res.clone();
+    event.waitUntil(cache.put(key, clone).then(() => trimCache(cache, maxEntries, skipPrefix)).catch(() => {}));
+  }
+  return res;
+}
+
+self.addEventListener("install", (event) => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(APP_CACHE);
+    let next = 0;
+    const workers = Math.min(6, PRECACHE.length);
+    await Promise.all(Array.from({ length: workers }, async () => {
+      while (next < PRECACHE.length) {
+        const url = PRECACHE[next++];
+        const req = new Request(url, { cache: url.includes("?v=") ? "default" : "no-cache" });
+        const res = await fetch(req);
+        if (!isCacheable(res)) throw new Error("precache failed: " + url + " (" + res.status + ")");
+        await cache.put(url, res);
+      }
+    }));
+    await self.skipWaiting();
+  })());
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    const keep = new Set([APP_CACHE, WASM_CACHE, RUNTIME_CACHE, FONT_CACHE]);
+    const keys = await caches.keys();
+    await Promise.all(
+      keys.filter((k) => k.startsWith("bleed-") && !keep.has(k)).map((k) => caches.delete(k)),
+    );
+    await self.clients.claim();
+  })());
+});
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET") return;
+  if (req.headers.has("range") || req.headers.has("authorization")) return;
+
+  let url;
+  try { url = new URL(req.url); } catch (_) { return; }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return;
+
+  if (url.origin !== self.location.origin) {
+    if (!FONT_HOSTS.has(url.hostname)) return;
+    const p = url.pathname.toLowerCase();
+    const isFont = req.destination === "font" || req.destination === "style"
+      || p.endsWith(".woff2") || p.endsWith(".woff") || p.endsWith(".ttf")
+      || p.endsWith(".css") || p.startsWith("/css");
+    if (!isFont) return;
+    event.respondWith(cacheFirstBounded(event, req, FONT_CACHE, url.href, MAX_FONT_ENTRIES, ""));
+    return;
+  }
+
+  const p = url.pathname;
+  if (isBypassPath(p)) return;
+
+  if (req.mode === "navigate") {
+    if (!isAppShell(url)) return;
+    event.respondWith(networkFirstApp(req, "/app"));
+    return;
+  }
+
+  if (p === "/editor.wasm") {
+    if (url.searchParams.has("v")) {
+      event.respondWith(cacheFirstApp(req, url.href));
+    } else if (WASM_URL) {
+      event.respondWith(networkFirstApp(req, WASM_URL));
+    }
+    return;
+  }
+
+  if (p.startsWith("/wasm/")) {
+    if (isVersionedWasmUrl(url)) {
+      event.respondWith(cacheFirstWasm(event, req, url));
+    }
+    return;
+  }
+
+  if (p.startsWith("/data/models/")) {
+    event.respondWith(cacheFirstModel(event, req, url));
+    return;
+  }
+
+  if (PRECACHE_PATHS.has(p)) {
+    // Keep unversioned code/data network-first (ETag-revalidated) so a fresh deploy never
+    // pairs new app.html/editor.wasm with older host JS, while offline reloads hit APP_CACHE.
+    if (p.startsWith("/fonts/") || p.startsWith("/brand/") || p.startsWith("/samples/thumbs/")) {
+      event.respondWith(cacheFirstApp(req, p));
+    } else {
+      event.respondWith(networkFirstApp(req, p));
+    }
+    return;
+  }
+
+  if (p.startsWith("/samples/") || p.startsWith("/brand/") || p.startsWith("/fonts/")) {
+    event.respondWith(cacheFirstBounded(event, req, RUNTIME_CACHE, url.href, MAX_RUNTIME_ENTRIES, "/data/models/"));
+  }
+});
+"##
+    push_sw_manifest_entry(mut digest_in, "/sw.js#body", sw_body)
+    let ver_hex = std.enc.hex_32(std.crypto.sha256(digest_in.view_of()))
+    let version = ver_hex[0u64..12u64].clone()
+
+    let out = std.bytes.Bytes.with_capacity(sw_body.len() + 2048u64)
+    out.push_str("// Generated by site_build for offline cold reloads of /app.\n")
+    out.push_str("const VERSION = ")
+    push_js_string(mut out, version)
+    out.push_str(";\nconst WASM_URL = ")
+    push_js_string(mut out, if wasm_copied { wasm_href } else { "" })
+    out.push_str(";\nconst PRECACHE = [\n")
+    for i in 0u64..urls.len() {
+        out.push_str("  ")
+        push_js_string(mut out, urls[i])
+        out.push_str(",\n")
+    }
+    out.push_str("];\n")
+    out.push_str(sw_body)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds the Bleed static site into `cfg.out_dir`.
+pub fn build_site(cfg: BuildConfig) -> BuildSummary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    if !web_build.is_safe_out_dir_in(flavor, cfg.out_dir) {
+        fail std.sys.io(.Invalid, cfg.out_dir)
+    }
+    let out_dir = std.path.trim_dir_in(flavor, cfg.out_dir)
+
+    let sprite_svg = read_utf8(cfg.sprite_path)?
+    let icons_json = if !cfg.icons_json_path.is_empty() && std.sys.Fs.exists(cfg.icons_json_path)? {
+        read_utf8(cfg.icons_json_path)?
+    } else {
+        ""
+    }
+
+    let _ = icons_json
+    let favicon_href = "/brand/favicon.svg"
+
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    let pub_stats = if !cfg.public_dir.is_empty() && std.sys.Fs.exists(cfg.public_dir)? {
+        copy_dir_filtered(flavor, cfg.public_dir, out_dir)?
+    } else {
+        CopyStats { files: 0u64, bytes: 0u64 }
+    }
+
+    let host_dst = std.path.join_in(flavor, out_dir, "host")
+    let host_stats = if !cfg.host_dir.is_empty() && std.sys.Fs.exists(cfg.host_dir)? {
+        copy_dir_filtered(flavor, cfg.host_dir, host_dst)?
+    } else {
+        CopyStats { files: 0u64, bytes: 0u64 }
+    }
+
+    let wasm_copied = false
+    let wasm_bytes: u64 = 0u64
+    let wasm_href = "/editor.wasm"
+    let wasm_sha_hex = ""
+    if !cfg.wasm_src.is_empty() && std.sys.Fs.exists(cfg.wasm_src)? {
+        let wasm_data = std.sys.Fs.read(cfg.wasm_src)?
+        if cfg.verify_wasm || has_wasm_magic(wasm_data) {
+            let allowed = match cfg.allowed_env {
+                .Some(list) => list.clone(),
+                .None => default_allowed_env_imports(),
+            }
+            let rep = try {
+                check_wasm_bytes(cfg.wasm_src, wasm_data, allowed)?
+            } catch {
+                e => fail std.sys.io(.Invalid, "${cfg.wasm_src}: ${e.message} (at byte ${e.at})"),
+            }
+            if !rep.is_ok() {
+                fail std.sys.io(.Invalid, rep.format_error(allowed))
+            }
+        }
+        wasm_bytes = wasm_data.len()
+        wasm_sha_hex = std.enc.hex_32(std.crypto.sha256(wasm_data))
+        let wasm_short = wasm_sha_hex[0u64..8u64].clone()
+        wasm_href = "/editor.wasm?v=$wasm_short"
+        let wasm_dst = std.path.join_in(flavor, out_dir, "editor.wasm")
+        write_file_atomic(wasm_dst, wasm_data)?
+        wasm_copied = true
+    } else if cfg.verify_wasm {
+        fail std.sys.io(.NotFound, cfg.wasm_src)
+    }
+
+    let workers = stage_worker_wasm(flavor, cfg, out_dir)?
+
+    let app_html = render_app_html_with_wasm(sprite_svg, favicon_href, wasm_href, workers.manifest_href)
+    let webmanifest = render_webmanifest()
+    let sw_js = build_service_worker(
+        flavor,
+        out_dir,
+        app_html,
+        webmanifest,
+        wasm_copied,
+        wasm_href,
+        wasm_sha_hex,
+        workers.manifest_href,
+        workers.manifest_sha_hex,
+    )?
+
+    let pages: Vec<(str, str)> = [
+        ("index.html", render_landing_html_with_wasm(wasm_href)),
+        ("app.html", move app_html),
+        ("sw.js", move sw_js),
+        ("robots.txt", render_robots_txt()),
+        ("sitemap.xml", render_sitemap_xml()),
+        ("site.webmanifest", move webmanifest),
+        ("llms.txt", render_llms_txt()),
+        ("llms-full.txt", render_llms_full_txt()),
+        ("index.md", render_index_md()),
+    ]
+    let page_bytes: u64 = 0u64
+    for i in 0u64..pages.len() { page_bytes += pages[i].1.len() }
+
+    // Write generated pages via web_build.Site last so they always win over public/.
+    let site = web_build.Site.new(out_dir)
+    site.emit_sitemap = false
+    site.emit_robots = false
+    site.emit_cf_headers = false
+    site.emit_manifest = false
+    for i in 0u64..pages.len() { site.add_raw(pages[i].0, pages[i].1) }
+    let _rep = site.build()?
+
+    let wasm_files: u64 = if wasm_copied { 1u64 } else { 0u64 }
+    let total_files = pages.len() + pub_stats.files + host_stats.files + wasm_files + workers.files + 1u64
+    let total_bytes = page_bytes + pub_stats.bytes + host_stats.bytes + wasm_bytes + workers.bytes + workers.manifest_bytes
+
+    BuildSummary {
+        out_dir,
+        page_files: pages.len(),
+        page_bytes,
+        public_files: pub_stats.files,
+        public_bytes: pub_stats.bytes,
+        host_files: host_stats.files,
+        host_bytes: host_stats.bytes,
+        wasm_copied,
+        wasm_bytes,
+        worker_wasm_files: workers.files,
+        worker_wasm_bytes: workers.bytes,
+        wasm_manifest_bytes: workers.manifest_bytes,
+        total_files,
+        total_bytes,
+    }
+}
+
+priv fn cli_usage() -> str {
+    "usage:\n  site_build [--verify-wasm] [--allow <name,...>] [out_dir]\n  site_build --check-wasm <path> [--profile editor|worker|catalog] [--allow <name,...>]\n"
+}
+
+priv struct CliOpts {
+    priv show_help: bool = false
+    priv check_path: Option<str> = .None
+    priv profile: Option<WasmProfile> = .None
+    priv allow_override: Option<Vec<str>> = .None
+    priv verify_wasm: bool = false
+    priv out_dir: Option<str> = .None
+}
+
+priv fn parse_cli_args(args: [str]) -> Result<CliOpts, str> {
+    let opts = CliOpts {}
+    let check_mode = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            opts.show_help = true
+            return .Ok(opts)
+        } else if arg == "--check-wasm" {
+            check_mode = true
+            // Accept both `--check-wasm <path> --profile <p>` and `--check-wasm --profile <p> <path>`.
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                opts.check_path = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if arg == "--profile" {
+            if i + 1u64 >= args.len() {
+                return .Err("error: --profile requires one of: editor, worker, catalog")
+            }
+            let raw = args[i + 1u64]
+            let .Some(p) = WasmProfile.parse(raw) else {
+                return .Err("error: unknown --profile '$raw' (expected editor, worker, or catalog)")
+            }
+            opts.profile = .Some(p)
+            i += 2u64
+        } else if arg == "--allow" {
+            if i + 1u64 >= args.len() {
+                return .Err("error: --allow requires a comma-separated list")
+            }
+            opts.allow_override = .Some(parse_allow_list(args[i + 1u64]))
+            i += 2u64
+        } else if arg == "--verify-wasm" {
+            opts.verify_wasm = true
+            i += 1u64
+        } else if arg.starts_with("-") {
+            return .Err("error: unknown flag '$arg'")
+        } else if opts.out_dir is .None {
+            if !arg.is_empty() {
+                opts.out_dir = .Some(arg.clone())
+            }
+            i += 1u64
+        } else {
+            return .Err("error: unexpected extra argument '$arg'")
+        }
+    }
+    if check_mode {
+        if opts.check_path is .None {
+            if opts.out_dir is .Some(p) {
+                opts.check_path = .Some(p.clone())
+                opts.out_dir = .None
+            } else {
+                return .Err("error: --check-wasm requires a path")
+            }
+        } else if opts.out_dir is .Some(extra) {
+            return .Err("error: unexpected extra argument '$extra'")
+        }
+    } else if opts.profile is .Some(_) {
+        return .Err("error: --profile requires --check-wasm")
+    }
+    .Ok(opts)
+}
+
+priv fn run_check_wasm(
+    path: str,
+    profile_opt: Option<WasmProfile>,
+    allow_override: Option<Vec<str>>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let import_only = profile_opt is .None && allow_override is .Some(_)
+    let profile = profile_opt ?? WasmProfile.Editor
+    let allowed = match allow_override {
+        .Some(list) => list.clone(),
+        .None => profile.allowed_env_imports(),
+    }
+    let res: Result<WasmReport, WasmError> = try {
+        if import_only {
+            .Ok(check_wasm_file(path, allowed)?)
+        } else {
+            .Ok(check_wasm_profile_file(path, profile, allow_override)?)
+        }
+    } catch {
+        WasmError { at, message } => .Err(WasmError { at, message }),
+        _ => ?,
+    }
+    match res {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: invalid WASM '$path' at byte ${e.at}: ${e.message}")
+            1u8
+        }
+        .Ok(rep) => {
+            std.sys.Stdio.write_out(rep.format())?
+            if rep.is_ok() {
+                0u8
+            } else {
+                std.sys.Stdio.eprintln(rep.format_error(allowed))
+                1u8
+            }
+        }
+    }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let opts = match parse_cli_args(args) {
+        .Ok(o) => o,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            std.sys.Stdio.write_err_bytes(cli_usage())?
+            return 2u8
+        }
+    }
+    if opts.show_help {
+        std.sys.Stdio.write_out(cli_usage())?
+        return 0u8
+    }
+
+    if opts.check_path is .Some(path) {
+        return run_check_wasm(path, opts.profile, opts.allow_override)?
+    }
+
+    let target_dir = match opts.out_dir {
+        .Some(d) => d.clone(),
+        .None => "dist",
+    }
+    let cfg = BuildConfig.defaults(target_dir)
+    cfg.verify_wasm = opts.verify_wasm
+    cfg.allowed_env = opts.allow_override.clone()
+
+    if opts.verify_wasm {
+        let code = run_check_wasm(cfg.wasm_src, .Some(.Editor), opts.allow_override)?
+        if code != 0u8 {
+            return code
+        }
+    }
+
+    let summary = build_site(cfg)?
+    std.sys.Stdio.write_out(summary.format())?
+    0u8
+}
+
+/// CLI entrypoint: `site_build [--verify-wasm] [--allow <list>] [out_dir]`
+/// or `site_build --check-wasm <path> [--profile editor|worker|catalog] [--allow <list>]`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_cli()?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("site_build failed: $e")
+                1u8
+            }
+        }
+    }
+}
+
+test "build_favicon_data_uri reads brand-mark and tints Blood Red" {
+    let json = "{\"brand-mark\":{\"vb\":\"0 0 24 24\",\"body\":\"<path stroke=\\\"currentColor\\\" d=\\\"M1 2\\\"/>\"}}"
+    let uri = build_favicon_data_uri(json)
+    assert uri.starts_with("data:image/svg+xml,%3Csvg%20")
+    assert uri.contains("%23e12631")
+    assert !uri.contains("currentColor")
+    assert !uri.contains("\"")
+    assert uri.contains("M1%202")
+
+    let fallback = build_favicon_data_uri("{not-json")
+    assert fallback.starts_with("data:image/svg+xml,")
+    assert fallback.contains("%23e12631")
+    assert fallback.contains("M12%202H14")
+}
+
+test "normalize_inline_sprite hides root svg and preserves symbols" {
+    let raw = "  <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"0\" aria-hidden=\"true\">\n  <symbol id=\"i-frame\"></symbol>\n</svg>\n"
+    let out = normalize_inline_sprite(raw)
+    assert out.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"position:absolute;width:0;height:0;overflow:hidden\" aria-hidden=\"true\">")
+    assert !out.contains("width=\"0\"")
+    assert out.contains("<symbol id=\"i-frame\"></symbol>")
+    assert out.ends_with("</svg>")
+}
+
+test "render_app_html emits the full editor shell" {
+    let sprite = "<svg xmlns=\"http://www.w3.org/2000/svg\"><symbol id=\"i-brand-mark\"></symbol></svg>"
+    let fav = build_favicon_data_uri("")
+    let html = render_app_html(sprite, fav)
+
+    assert html.starts_with("<!doctype html>\n<html lang=\"en\" data-theme=\"dark\">\n")
+    assert html.contains("<meta charset=\"utf-8\">")
+    assert html.contains("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    assert html.contains("<meta name=\"color-scheme\" content=\"dark light\">")
+    assert html.contains("<title>Bleed — Editor</title>")
+    assert html.contains("<noscript>") && html.contains("<h1>Bleed</h1>")
+    assert html.contains("\"@type\":\"SoftwareApplication\"")
+    assert html.contains("https://bleed.build/og-app.png")
+    assert html.contains("href=\"/brand/favicon-32.png\"")
+    assert html.contains("<link rel=\"icon\" type=\"image/svg+xml\" sizes=\"any\" href=\"data:image/svg+xml,")
+    assert html.contains("<link rel=\"preload\" href=\"/fonts/InterVariable.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>")
+    assert html.contains("<link rel=\"stylesheet\" href=\"/css/tokens.css\">")
+    assert html.contains("<link rel=\"stylesheet\" href=\"/css/app.css\">")
+    assert html.contains("<link rel=\"stylesheet\" href=\"/css/photo.css\">")
+    assert html.contains("<link rel=\"stylesheet\" href=\"/css/vector.css\">")
+    assert html.contains("localStorage.getItem('bd-theme')")
+    assert html.contains("URLSearchParams(location.search).get('theme')")
+    assert !html.contains("bw-theme")
+    assert html.contains("style=\"position:absolute;width:0;height:0;overflow:hidden\" aria-hidden=\"true\"")
+    assert html.contains("<symbol id=\"i-brand-mark\"></symbol>")
+    assert html.contains("<div id=\"app\" data-wasm=\"/editor.wasm\" data-wasm-manifest=\"/wasm/manifest.json\"></div>")
+    assert html.contains("<link rel=\"preload\" href=\"/editor.wasm\" as=\"fetch\" type=\"application/wasm\" crossorigin>")
+    assert html.contains("<script type=\"module\" src=\"/host/bd-boot.js\"></script>")
+    assert !html.contains("src=\"/blood-dom.js\"")
+
+    let sprite_pos = html.find("<symbol id=\"i-brand-mark\">") ?? 999999u64
+    let app_pos = html.find("<div id=\"app\" data-wasm=\"/editor.wasm\" data-wasm-manifest=\"/wasm/manifest.json\"></div>") ?? 0u64
+    let boot_pos = html.find("/host/bd-boot.js") ?? 0u64
+    let tokens_pos = html.find("/css/tokens.css") ?? 999999u64
+    let app_css_pos = html.find("/css/app.css") ?? 0u64
+    let photo_css_pos = html.find("/css/photo.css") ?? 0u64
+    let vector_css_pos = html.find("/css/vector.css") ?? 0u64
+    assert tokens_pos < app_css_pos
+    assert app_css_pos < photo_css_pos
+    assert photo_css_pos < vector_css_pos
+    assert sprite_pos < app_pos
+    assert app_pos < boot_pos
+}
+
+test "build_site copies trees, skips .DS_Store, and handles optional wasm" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("web/public/css")?
+        std.sys.Fs.make_dir_all("web/public/icons")?
+        std.sys.Fs.make_dir_all("web/host")?
+        std.sys.write_text("web/public/.DS_Store", "junk")?
+        std.sys.write_text("web/public/css/.DS_Store", "junk")?
+        std.sys.write_text("web/public/css/tokens.css", ":root{}")?
+        std.sys.write_text("web/public/icons/sprite.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"><symbol id=\"i-a\"/></svg>")?
+        std.sys.write_text("web/host/.DS_Store", "junk")?
+        std.sys.write_text("web/host/bd-boot.js", "export {};")?
+
+        let s1 = build_site(BuildConfig.defaults("dist"))?
+        assert s1.public_files == 2u64
+        assert s1.host_files == 1u64
+        assert !s1.wasm_copied
+        assert s1.page_files == 9u64
+        assert s1.worker_wasm_files == 0u64
+        assert s1.wasm_manifest_bytes == 2u64
+        assert s1.total_files == 13u64
+        assert s1.total_bytes == s1.page_bytes + s1.public_bytes + s1.host_bytes + s1.wasm_manifest_bytes
+        assert std.sys.Fs.read_text("dist/wasm/manifest.json")? == "{}"
+        let empty_manifest_href = versioned_href("/wasm/manifest.json", "{}")
+        assert std.sys.Fs.read_text("dist/index.html")?.contains("/css/landing.css")
+        let app1 = std.sys.Fs.read_text("dist/app.html")?
+        assert app1.contains("/host/bd-boot.js")
+        assert app1.contains("data-wasm-manifest=\"$empty_manifest_href\"")
+        let sw1 = std.sys.Fs.read_text("dist/sw.js")?
+        assert sw1.contains("\"/app\"") && sw1.contains("\"/css/tokens.css\"") && sw1.contains("\"/host/bd-boot.js\"")
+        assert sw1.contains("const WASM_CACHE = \"bleed-wasm-\" + VERSION;")
+        assert sw1.contains("new Set([APP_CACHE, WASM_CACHE, RUNTIME_CACHE, FONT_CACHE])")
+        assert !sw1.contains("\"$empty_manifest_href\"")
+        assert !sw1.contains("birefnet-lite-q8.bin")
+        assert std.sys.Fs.exists("dist/robots.txt")?
+        assert std.sys.Fs.exists("dist/sitemap.xml")?
+        assert std.sys.Fs.exists("dist/site.webmanifest")?
+        assert std.sys.Fs.exists("dist/llms.txt")?
+        assert std.sys.Fs.exists("dist/llms-full.txt")?
+        assert std.sys.Fs.exists("dist/index.md")?
+        assert std.sys.Fs.read_text("dist/app.html")?.contains("href=\"/brand/favicon.svg\"")
+        assert std.sys.Fs.exists("dist/css/tokens.css")?
+        assert std.sys.Fs.exists("dist/host/bd-boot.js")?
+        assert !std.sys.Fs.exists("dist/.DS_Store")?
+        assert !std.sys.Fs.exists("dist/css/.DS_Store")?
+        assert !std.sys.Fs.exists("dist/host/.DS_Store")?
+        assert !std.sys.Fs.exists("dist/editor.wasm")?
+        assert !std.sys.Fs.exists("dist/_headers")?
+
+        std.sys.Fs.make_dir_all("target")?
+        std.sys.write_text("target/editor.wasm", "WASM")?
+        let s2 = build_site(BuildConfig.defaults("dist2"))?
+        assert s2.wasm_copied
+        assert s2.wasm_bytes == 4u64
+        assert s2.total_files == 14u64
+        assert std.sys.Fs.exists("dist2/editor.wasm")?
+        assert s2.format().contains("14 files")
+        let want_href = wasm_version_href("WASM")
+        assert want_href.len() == 23u64 && want_href.starts_with("/editor.wasm?v=")
+        let app2 = std.sys.Fs.read_text("dist2/app.html")?
+        let idx2 = std.sys.Fs.read_text("dist2/index.html")?
+        let sw2 = std.sys.Fs.read_text("dist2/sw.js")?
+        assert sw2.contains("\"$want_href\"") && sw2 != sw1
+        assert app2.contains("<link rel=\"preload\" href=\"$want_href\" as=\"fetch\" type=\"application/wasm\" crossorigin>")
+        assert app2.contains("<div id=\"app\" data-wasm=\"$want_href\" data-wasm-manifest=\"$empty_manifest_href\"></div>")
+        assert idx2.contains("<link rel=\"prefetch\" href=\"$want_href\" as=\"fetch\" crossorigin>")
+
+        // Optional large model stays out of PRECACHE; editing a host file bumps SW VERSION.
+        std.sys.Fs.make_dir_all("web/public/data/models")?
+        std.sys.write_text("web/public/data/models/birefnet-lite-q8.bin", "BIG")?
+        let _s2b = build_site(BuildConfig.defaults("dist2b"))?
+        let sw2b = std.sys.Fs.read_text("dist2b/sw.js")?
+        assert sw2b == sw2 && !sw2b.contains("birefnet-lite-q8.bin")
+        std.sys.write_text("web/host/bd-boot.js", "export const v = 2;")?
+        let _s2c = build_site(BuildConfig.defaults("dist2c"))?
+        let sw2c = std.sys.Fs.read_text("dist2c/sw.js")?
+        assert sw2c != sw2
+
+        let strict_cfg = BuildConfig.defaults("dist3")
+        strict_cfg.verify_wasm = true
+        assert (try build_site(strict_cfg)) is .Err(_)
+
+        // Real WASM with empty import/export sections succeeds automatically.
+        let empty_wasm: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+        std.sys.Fs.write("target/editor.wasm", empty_wasm)?
+        let s3 = build_site(strict_cfg)?
+        assert s3.wasm_copied && s3.wasm_bytes == 8u64
+
+        // Real WASM with a forbidden import is rejected even without verify_wasm.
+        let bad_imp = std.bytes.Bytes.new()
+        push_uleb32(mut bad_imp, 1u32)
+        push_wasm_name(mut bad_imp, "env")
+        push_wasm_name(mut bad_imp, "bd_gpu_plane")
+        bad_imp.push_byte(0x00u8)
+        push_uleb32(mut bad_imp, 0u32)
+        let bad_wasm = std.bytes.Bytes.new()
+        push_wasm_header(mut bad_wasm)
+        push_wasm_section(mut bad_wasm, 2u8, bad_imp.view_of())
+        std.sys.Fs.write("target/editor.wasm", std.bytes.Bytes.into_vec(move bad_wasm))?
+        assert (try build_site(BuildConfig.defaults("dist4"))) is .Err(_)
+    }
+}
+
+test "build_site stages worker wasm manifest and parse_cli_args handles --profile" {
+    let .Ok(c1) = parse_cli_args(["--check-wasm", "target/editor.wasm"]) else { assert false; return }
+    assert c1.check_path == .Some("target/editor.wasm") && c1.profile is .None
+    let .Ok(c2) = parse_cli_args(["--check-wasm", "target/wasm/raw.wasm", "--profile", "worker"]) else { assert false; return }
+    assert c2.check_path == .Some("target/wasm/raw.wasm") && c2.profile == .Some(.Worker)
+    let .Ok(c3) = parse_cli_args(["--check-wasm", "--profile", "catalog", "target/wasm/catalog.wasm"]) else { assert false; return }
+    assert c3.check_path == .Some("target/wasm/catalog.wasm") && c3.profile == .Some(.Catalog)
+    let .Ok(c4) = parse_cli_args(["--profile", "editor", "--check-wasm", "target/editor.wasm"]) else { assert false; return }
+    assert c4.check_path == .Some("target/editor.wasm") && c4.profile == .Some(.Editor)
+    assert parse_cli_args(["--check-wasm", "a.wasm", "--profile", "bogus"]) is .Err(_)
+    assert parse_cli_args(["--check-wasm", "--profile", "worker"]) is .Err(_)
+    assert parse_cli_args(["--profile", "worker", "dist"]) is .Err(_)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("web/public/icons")?
+        std.sys.Fs.make_dir_all("web/host")?
+        std.sys.write_text("web/public/icons/sprite.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")?
+        std.sys.write_text("web/host/bd-boot.js", "export {};")?
+
+        let base_s = build_site(BuildConfig.defaults("d0"))?
+        assert base_s.worker_wasm_files == 0u64
+        let sw0 = std.sys.Fs.read_text("d0/sw.js")?
+
+        std.sys.Fs.make_dir_all("target/wasm")?
+        let wk_exps = WasmProfile.Worker.required_exports()
+        let photo_bytes = build_test_wasm([("env", "bdw_emit")], wk_exps)
+        let cat_bytes = build_test_wasm([("env", "bdw_emit"), ("env", "cat_fs_open")], wk_exps)
+        let photo_href = versioned_href("/wasm/photo-worker.wasm", photo_bytes)
+        let cat_href = versioned_href("/wasm/catalog.wasm", cat_bytes)
+        std.sys.Fs.write("target/wasm/photo-worker.wasm", photo_bytes)?
+        std.sys.Fs.write("target/wasm/catalog.wasm", cat_bytes)?
+        std.sys.write_text("target/wasm/ignore.txt", "skip")?
+
+        let s = build_site(BuildConfig.defaults("d1"))?
+        assert s.worker_wasm_files == 2u64
+        assert std.sys.Fs.exists("d1/wasm/photo-worker.wasm")?
+        assert std.sys.Fs.exists("d1/wasm/catalog.wasm")?
+        assert !std.sys.Fs.exists("d1/wasm/ignore.txt")?
+
+        let manifest = std.sys.Fs.read_text("d1/wasm/manifest.json")?
+        let want_manifest = "{\"catalog\":\"$cat_href\",\"photo\":\"$photo_href\"}"
+        assert manifest == want_manifest
+        let want_mhref = versioned_href("/wasm/manifest.json", manifest)
+        let app = std.sys.Fs.read_text("d1/app.html")?
+        assert app.contains("data-wasm-manifest=\"$want_mhref\"")
+
+        // Lazy worker modules bump SW VERSION (via manifest) but never enter PRECACHE.
+        let sw1 = std.sys.Fs.read_text("d1/sw.js")?
+        assert sw1 != sw0
+        assert !sw1.contains("photo-worker.wasm")
+        assert !sw1.contains("catalog.wasm")
+
+        // Stray libc import in a worker module is rejected during build_site.
+        let bad_worker = build_test_wasm([("env", "pwrite")], wk_exps)
+        std.sys.Fs.write("target/wasm/raw.wasm", bad_worker)?
+        assert (try build_site(BuildConfig.defaults("d2"))) is .Err(_)
+    }
+}

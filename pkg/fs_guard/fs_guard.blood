@@ -1,0 +1,1049 @@
+/// Descriptor-pinned, symlink-refusing filesystem helpers for native Bleed hosts.
+///
+/// Every path below an anchor or root is opened one single component at a time
+/// using `std.os.DirFd` and `O_NOFOLLOW`. Regular-file reads open with
+/// `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`, `fstat` the opened
+/// descriptor, require `FileKind.File`, enforce `nlink <= 1` by default, and
+/// read through `std.sys.Fs.read_regular_bounded_fd` so files that grow after
+/// `fstat` cannot exceed `max_bytes`. Atomic writes stage into a unique sibling
+/// `.bleed-<32hex>.tmp` created with `O_CREAT | O_EXCL | O_NONBLOCK |
+/// O_NOFOLLOW | O_CLOEXEC`, flush via `sync_ordered`, re-verify the destination
+/// is not a symlink/directory/hardlink, and publish with `rename_at_bytes`.
+///
+/// Zero `unsafe` and zero custom C/FFI symbols. On Windows, `std.os.DirFd.rename_at_bytes`
+/// returns `ENOSYS` in Blood 0.0.25, so `write_atomic_at` returns `.Unsupported`;
+/// Windows hosts can call `create_temp_at` and publish via their handle-based
+/// `NtSetInformationFile` wrapper.
+namespace fs_guard
+
+/// Private regular-file permission bits (`0o600`).
+pub const MODE_FILE_PRIVATE: u32 = 384u32
+
+/// Default regular-file permission bits (`0o644`).
+pub const MODE_FILE_DEFAULT: u32 = 420u32
+
+/// Private directory permission bits (`0o700`).
+pub const MODE_DIR_PRIVATE: u32 = 448u32
+
+/// Default directory permission bits (`0o755`).
+pub const MODE_DIR_DEFAULT: u32 = 493u32
+
+/// POSIX permission-bit mask (`0o777`), excluding setuid/setgid/sticky bits.
+priv const MODE_PERM_MASK: u32 = 511u32
+
+priv const MAX_TEMP_ATTEMPTS: u64 = 32u64
+
+/// Failure categories returned by `fs_guard` operations.
+@derive(Eq, Show)
+pub enum FsGuardError {
+    InvalidPath { pub detail: str }
+    NotFound
+    AlreadyExists
+    Symlink
+    NotDirectory
+    NotRegularFile
+    HardLinked { pub nlink: u64 }
+    TooLarge { pub len: u64, pub max: u64 }
+    IdentityMismatch
+    Unsupported
+    Io { pub code: i32, pub detail: str }
+}
+
+/// Human-readable message for an `FsGuardError`.
+pub fn FsGuardError.message(e: FsGuardError) -> str {
+    match e {
+        .InvalidPath { detail } => "invalid path: $detail",
+        .NotFound => "file or directory not found",
+        .AlreadyExists => "entry already exists",
+        .Symlink => "refusing symbolic link",
+        .NotDirectory => "not a directory",
+        .NotRegularFile => "not a regular file",
+        .HardLinked { nlink } => "refusing hard-linked file (nlink=$nlink)",
+        .TooLarge { len, max } => "file exceeds byte limit ($len > $max)",
+        .IdentityMismatch => "directory descriptor identity mismatch",
+        .Unsupported => "operation is not supported on this platform",
+        .Io { code, detail } => "I/O error ($code): $detail",
+    }
+}
+
+/// Options for bounded regular-file opens and reads.
+@derive(Copy, Eq, Show)
+pub struct ReadOpts {
+    pub max_bytes: u64
+    /// Keep `false` (default) to enforce `nlink <= 1`. Set `true` only for
+    /// explicitly read-only user photo roots (e.g. hard-linked backups).
+    pub allow_hardlinks: bool = false
+}
+
+pub fn ReadOpts.bounded(max_bytes: u64) -> ReadOpts {
+    ReadOpts { max_bytes, allow_hardlinks: false }
+}
+
+/// Options for atomic sibling-temp file writes.
+@derive(Copy, Eq, Show)
+pub struct WriteOpts {
+    pub mode: u32 = MODE_FILE_PRIVATE
+    /// Preserve existing regular file's `0o777` permission bits on overwrite.
+    pub preserve_mode: bool = false
+    /// Sync the parent directory descriptor after a successful rename.
+    pub sync_dir: bool = true
+    /// Create missing parent directories under `root` in `write_rel_atomic`.
+    pub create_parents: bool = true
+    pub dir_mode: u32 = MODE_DIR_PRIVATE
+    /// When `false`, refuse to overwrite an existing destination file.
+    pub allow_overwrite: bool = true
+}
+
+pub fn WriteOpts.private_file() -> WriteOpts {
+    WriteOpts {}
+}
+
+pub fn WriteOpts.default_file() -> WriteOpts {
+    WriteOpts { mode: MODE_FILE_DEFAULT, dir_mode: MODE_DIR_DEFAULT }
+}
+
+priv fn fg_has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn fg_has_dotdot_component(s: str) -> bool {
+    let n = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_sep = i == n || s.byte(i) == '/' || (std.os.windows() && s.byte(i) == '\\')
+        if is_sep {
+            if i - start == 2u64 && s.byte(start) == '.' && s.byte(start + 1u64) == '.' {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fg_map_errno(e: std.os.Errno) -> FsGuardError {
+    if e.code == std.os.ENOENT { return .NotFound }
+    if e.code == std.os.EEXIST { return .AlreadyExists }
+    if e.code == std.os.ELOOP { return .Symlink }
+    if e.code == std.os.ENOTDIR { return .NotDirectory }
+    if e.code == std.os.EISDIR { return .NotRegularFile }
+    if e.code == std.os.ENOSYS || e.code == std.os.ENOTSUP { return .Unsupported }
+    .Io { code: e.code, detail: e.message() }
+}
+
+priv fn fg_map_open_err(parent: std.os.DirFd, leaf: str, e: std.os.Errno) -> FsGuardError
+    needs { std.os.Libc }
+{
+    if e.code == std.os.ELOOP { return .Symlink }
+    if e.code == std.os.ENOENT { return .NotFound }
+    // On some platforms O_NOFOLLOW with O_DIRECTORY or a symlink reports ENOTDIR/other;
+    // inspect without following to return an accurate `.Symlink` verdict.
+    if (try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(raw) {
+        if std.sys.stat_meta(raw).kind is .Symlink { return .Symlink }
+    }
+    fg_map_errno(e)
+}
+
+/// Validates a single component of a host-supplied root path (POSIX or Windows).
+priv fn fg_check_host_leaf(name: str) -> Result<(), FsGuardError> {
+    if (try std.os.validate_single_leaf_bytes_in(std.os.windows(), name)) is .Err(_) {
+        return .Err(.InvalidPath { detail: "invalid host path component" })
+    }
+    if std.os.windows() {
+        match path_safe.validate_leaf(name) {
+            .Ok(_) => {},
+            .Err(pe) => return .Err(.InvalidPath { detail: pe.message() }),
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a single portable leaf name using `path_safe` and `std.os`.
+pub fn check_leaf(name: str) -> Result<(), FsGuardError> {
+    match path_safe.validate_leaf(name) {
+        .Ok(_) => {},
+        .Err(pe) => return .Err(.InvalidPath { detail: pe.message() }),
+    }
+    if (try std.os.validate_single_leaf_bytes_in(true, name)) is .Err(_) {
+        return .Err(.InvalidPath { detail: "invalid leaf component" })
+    }
+    .Ok(())
+}
+
+/// Validates a portable relative path under a pinned root using `path_safe`.
+pub fn check_rel_path(rel: str) -> Result<(), FsGuardError> {
+    match path_safe.validate_rel_path(rel) {
+        .Ok(_) => .Ok(()),
+        .Err(pe) => .Err(.InvalidPath { detail: pe.message() }),
+    }
+}
+
+/// Expands only macOS's two fixed system symlink aliases (`/tmp` -> `/private/tmp`
+/// and `/var` -> `/private/var`), verifying each target via `std.sys.Fs.resolve`.
+/// Never resolves arbitrary user paths through the filesystem.
+pub fn expand_os_prefix(path: str) -> str needs { std.sys.Fs } {
+    if !std.os.macos() { return path.clone() }
+    if (path == "/tmp" || path.starts_with("/tmp/"))
+        && (try std.sys.Fs.resolve("/tmp")) is .Ok(rt)
+        && rt == "/private/tmp"
+    {
+        let tail: view str = path[4u64..path.len()]
+        return "/private/tmp$tail"
+    }
+    if (path == "/var" || path.starts_with("/var/"))
+        && (try std.sys.Fs.resolve("/var")) is .Ok(rv)
+        && rv == "/private/var"
+    {
+        let tail: view str = path[4u64..path.len()]
+        return "/private/var$tail"
+    }
+    path.clone()
+}
+
+priv fn fg_open_child_impl(
+    parent: std.os.DirFd,
+    name: str,
+    create: bool,
+    dir_mode: u32,
+    portable: bool,
+) -> Result<std.os.DirFd, FsGuardError> needs { std.os.Libc } {
+    if portable { check_leaf(name)? } else { fg_check_host_leaf(name)? }
+    match try parent.open_dir_at_nofollow(name) {
+        .Ok(child) => return .Ok(move child),
+        .Err(e) => {
+            if !create || e.code != std.os.ENOENT {
+                return .Err(fg_map_open_err(parent, name, e))
+            }
+        }
+    }
+    let mode = dir_mode & MODE_PERM_MASK
+    if (try parent.mkdir_at_bytes(name, mode)) is .Err(e) && e.code != std.os.EEXIST {
+        return .Err(fg_map_errno(e))
+    }
+    // Always reopen with O_NOFOLLOW, even after EEXIST, in case a symlink appeared.
+    match try parent.open_dir_at_nofollow(name) {
+        .Ok(child) => .Ok(move child),
+        .Err(e) => .Err(fg_map_open_err(parent, name, e)),
+    }
+}
+
+/// Opens (and optionally creates) a single child directory beneath `parent`
+/// without following symlinks. Validates `leaf` with `path_safe`.
+pub fn open_child_dir(
+    parent: std.os.DirFd,
+    leaf: str,
+    create: bool = false,
+    dir_mode: u32 = MODE_DIR_PRIVATE,
+) -> Result<std.os.DirFd, FsGuardError> needs { std.os.Libc } {
+    fg_open_child_impl(parent, leaf, create, dir_mode, true)
+}
+
+/// Creates a single child directory beneath `parent` (succeeding if a real
+/// directory already exists; refusing symlinks and non-directories).
+pub fn mkdir_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    dir_mode: u32 = MODE_DIR_PRIVATE,
+) -> Result<(), FsGuardError> needs { std.os.Libc } {
+    let child = fg_open_child_impl(parent, leaf, true, dir_mode, true)?
+    std.os.DirFd.close_quiet(move child)
+    .Ok(())
+}
+
+priv fn fg_descend(
+    move start: std.os.DirFd,
+    path: str,
+    create: bool,
+    dir_mode: u32,
+    portable: bool,
+) -> Result<std.os.DirFd, FsGuardError> needs { std.os.Libc } {
+    let cur = move start
+    let n = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == '/' { i += 1u64; continue }
+        let end = i
+        while end < n && path.byte(end) != '/' { end += 1u64 }
+        let part: view str = path[i..end]
+        if !portable && part == "." {
+            i = end
+            continue
+        }
+        let next = match fg_open_child_impl(cur, part, create, dir_mode, portable) {
+            .Ok(fd) => move fd,
+            .Err(err) => {
+                std.os.DirFd.close_quiet(move cur)
+                return .Err(move err)
+            }
+        }
+        std.os.DirFd.close_quiet(move cur)
+        cur = move next
+        i = end
+    }
+    .Ok(move cur)
+}
+
+/// Opens a directory path component-by-component with `O_NOFOLLOW`, rejecting
+/// empty strings, embedded NUL, and UNC `\\` prefixes. Leading `..` is resolved
+/// lexically against the current working directory (never via `openat("..")`).
+pub fn open_dir_nofollow(
+    raw_path: str,
+    create: bool = false,
+    dir_mode: u32 = MODE_DIR_PRIVATE,
+) -> Result<std.os.DirFd, FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    if raw_path.is_empty() { return .Err(.InvalidPath { detail: "empty directory path" }) }
+    if fg_has_nul(raw_path) { return .Err(.InvalidPath { detail: "NUL byte in path" }) }
+    if raw_path.starts_with("\\\\") { return .Err(.InvalidPath { detail: "UNC path is not allowed" }) }
+    let flavor = std.path.host_flavor()
+    let path = std.path.normalize_in(flavor, expand_os_prefix(raw_path))
+    if path == ".." || path.starts_with("../") || (std.os.windows() && path.starts_with("..\\")) {
+        let .Ok(cwd) = (try std.sys.Fs.resolve(".")) else {
+            return .Err(.InvalidPath { detail: "cannot resolve current directory" })
+        }
+        path = std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, path))
+    }
+    let anchor = if path.starts_with("/") { "/" } else { "." }
+    if std.os.windows() {
+        let prefix = std.path.parse_win_prefix(path)
+        if !(prefix.kind is .Relative | .Rooted | .DriveAbs) {
+            return .Err(.InvalidPath { detail: "expected local drive or relative path" })
+        }
+        if prefix.has_root { anchor = path[0u64..prefix.root_end].clone() }
+        let rel = path[prefix.root_end..path.len()].clone()
+        path = std.text.replace_ascii_byte(rel, '\\', '/')
+    }
+    let start = match try std.os.DirFd.open_dir_nofollow(anchor) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(fg_map_errno(e)),
+    }
+    if path == "." || path == "/" || path.is_empty() { return .Ok(move start) }
+    fg_descend(move start, path, create, dir_mode, false)
+}
+
+/// Strict variant of `open_dir_nofollow` that also rejects any `..` segment in
+/// `raw_path` before normalization (for agent/session-granted roots).
+pub fn open_root_strict(
+    raw_path: str,
+    create: bool = false,
+    dir_mode: u32 = MODE_DIR_PRIVATE,
+) -> Result<std.os.DirFd, FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    if fg_has_dotdot_component(raw_path) {
+        return .Err(.InvalidPath { detail: "parent traversal '..' is not allowed" })
+    }
+    open_dir_nofollow(raw_path, create, dir_mode)
+}
+
+/// Opens a validated relative directory beneath an already-pinned `root` `DirFd`.
+/// Pass `rel == ""` to duplicate `root` with identity verification.
+pub fn open_rel_dir_at(
+    root: std.os.DirFd,
+    rel: str,
+    create: bool = false,
+    dir_mode: u32 = MODE_DIR_PRIVATE,
+) -> Result<std.os.DirFd, FsGuardError> needs { std.os.Libc } {
+    if rel.is_empty() {
+        let (dup, _) = dup_dir_pinned(root)?
+        return .Ok(move dup)
+    }
+    check_rel_path(rel)?
+    let (dup, _) = dup_dir_pinned(root)?
+    fg_descend(move dup, rel, create, dir_mode, true)
+}
+
+/// Creates all components of a validated relative directory beneath `root`.
+pub fn mkdir_all_at(
+    root: std.os.DirFd,
+    rel: str,
+    dir_mode: u32 = MODE_DIR_PRIVATE,
+) -> Result<(), FsGuardError> needs { std.os.Libc } {
+    if rel.is_empty() { return .Ok(()) }
+    let d = open_rel_dir_at(root, rel, true, dir_mode)?
+    std.os.DirFd.close_quiet(move d)
+    .Ok(())
+}
+
+/// Opens `root` and descends through a validated portable `rel` directory path.
+pub fn open_rel_dir(
+    root: str,
+    rel: str,
+    create: bool = false,
+    dir_mode: u32 = MODE_DIR_PRIVATE,
+) -> Result<std.os.DirFd, FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    if !rel.is_empty() { check_rel_path(rel)? }
+    let base = open_dir_nofollow(root, create, dir_mode)?
+    if rel.is_empty() { return .Ok(move base) }
+    fg_descend(move base, rel, create, dir_mode, true)
+}
+
+/// Opens the parent directory of a validated portable `rel` path under `root`
+/// and returns `(parent_dir_fd, leaf_name)`.
+pub fn open_rel_parent(
+    root: str,
+    rel: str,
+    create: bool = false,
+    dir_mode: u32 = MODE_DIR_PRIVATE,
+) -> Result<(std.os.DirFd, str), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    let (parent_rel, leaf) = match path_safe.split_rel_parent_leaf(rel) {
+        .Ok(pair) => pair,
+        .Err(pe) => return .Err(.InvalidPath { detail: pe.message() }),
+    }
+    let dir = open_rel_dir(root, parent_rel, create, dir_mode)?
+    .Ok((move dir, move leaf))
+}
+
+/// Opens the parent directory of a host file path and returns `(parent_fd, leaf)`.
+pub fn open_file_parent(
+    path: str,
+    create: bool = false,
+    dir_mode: u32 = MODE_DIR_PRIVATE,
+) -> Result<(std.os.DirFd, str), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    if path.is_empty() || fg_has_nul(path) || path.starts_with("\\\\") {
+        return .Err(.InvalidPath { detail: "invalid file path" })
+    }
+    if path.ends_with("/") || (std.os.windows() && path.ends_with("\\")) {
+        return .Err(.InvalidPath { detail: "file path ends with separator" })
+    }
+    let flavor = std.path.host_flavor()
+    let .Ok(leaf) = (try std.path.file_name_in(flavor, path)) else {
+        return .Err(.InvalidPath { detail: "missing file name" })
+    }
+    let .Ok(parent) = (try std.path.parent_in(flavor, path)) else {
+        return .Err(.InvalidPath { detail: "missing parent directory" })
+    }
+    fg_check_host_leaf(leaf)?
+    let fd = open_dir_nofollow(if parent.is_empty() { "." } else { parent }, create, dir_mode)?
+    .Ok((move fd, move leaf))
+}
+
+/// Returns the volume + inode identity of a pinned `DirFd` without a path lookup.
+pub fn dir_identity(dir: std.os.DirFd) -> Result<std.sys.FileId, FsGuardError>
+    needs { std.os.Libc }
+{
+    let raw = match try dir.borrow_dir().as_fd().fstat() {
+        .Ok(st) => st,
+        .Err(e) => return .Err(fg_map_errno(e)),
+    }
+    let meta = std.sys.stat_meta(raw)
+    if !(meta.kind is .Dir) { return .Err(.NotDirectory) }
+    let .Some(id) = meta.file_id() else {
+        return .Err(.Io { code: std.os.EIO, detail: "directory identity unavailable" })
+    }
+    .Ok(id)
+}
+
+/// Duplicates a pinned `DirFd` via `open_dir_at_nofollow(".")` and verifies that
+/// the duplicate resolves to the exact same `FileId`.
+pub fn dup_dir_pinned(dir: std.os.DirFd) -> Result<(std.os.DirFd, std.sys.FileId), FsGuardError>
+    needs { std.os.Libc }
+{
+    let id = dir_identity(dir)?
+    let dup = match try dir.open_dir_at_nofollow(".") {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(fg_map_errno(e)),
+    }
+    let dup_id = match dir_identity(dup) {
+        .Ok(v) => v,
+        .Err(err) => {
+            std.os.DirFd.close_quiet(move dup)
+            return .Err(move err)
+        }
+    }
+    if dup_id != id {
+        std.os.DirFd.close_quiet(move dup)
+        return .Err(.IdentityMismatch)
+    }
+    .Ok((move dup, id))
+}
+
+/// Stats `parent/leaf` with `AT_SYMLINK_NOFOLLOW`. Returns `.Ok(.None)` on `ENOENT`.
+pub fn stat_nofollow_at(parent: std.os.DirFd, leaf: str) -> Result<Option<std.sys.Stat>, FsGuardError>
+    needs { std.os.Libc }
+{
+    check_leaf(leaf)?
+    match try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(raw) => .Ok(.Some(std.sys.stat_meta(raw))),
+        .Err(e) => {
+            if e.code == std.os.ENOENT { .Ok(.None) } else { .Err(fg_map_errno(e)) }
+        }
+    }
+}
+
+/// Checks `parent/leaf` without following symlinks, refusing symlinks and
+/// mismatched entry kinds. Returns `.Ok(.None)` when missing.
+/// A passing check is a policy guard only; subsequent opens still pass `O_NOFOLLOW`.
+pub fn check_entry_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    expect_dir: bool,
+) -> Result<Option<std.sys.Stat>, FsGuardError> needs { std.os.Libc } {
+    let .Some(st) = stat_nofollow_at(parent, leaf)? else { return .Ok(.None) }
+    if st.kind is .Symlink { return .Err(.Symlink) }
+    if expect_dir && !(st.kind is .Dir) { return .Err(.NotDirectory) }
+    if !expect_dir && !(st.kind is .File) { return .Err(.NotRegularFile) }
+    .Ok(.Some(st))
+}
+
+/// Returns `.Ok(true)` for a directory, `.Ok(false)` for a regular file, refusing symlinks.
+pub fn path_is_dir_nofollow(raw_path: str) -> Result<bool, FsGuardError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    if raw_path.is_empty() || fg_has_nul(raw_path) || raw_path.starts_with("\\\\") {
+        return .Err(.InvalidPath { detail: "invalid path" })
+    }
+    if raw_path == "." || raw_path == ".." || raw_path == "/"
+        || raw_path.ends_with("/") || (std.os.windows() && raw_path.ends_with("\\"))
+    {
+        let fd = open_dir_nofollow(raw_path, false)?
+        std.os.DirFd.close_quiet(move fd)
+        return .Ok(true)
+    }
+    let (parent, leaf) = open_file_parent(raw_path, false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let st = match try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(raw) => std.sys.stat_meta(raw),
+        .Err(e) => return .Err(fg_map_errno(e)),
+    }
+    if st.kind is .Symlink { return .Err(.Symlink) }
+    if st.kind is .Dir { return .Ok(true) }
+    if st.kind is .File { return .Ok(false) }
+    .Err(.NotRegularFile)
+}
+
+priv fn fg_open_read_impl(
+    parent: std.os.DirFd,
+    leaf: str,
+    opts: ReadOpts,
+    portable: bool,
+) -> Result<(std.os.Fd, std.sys.Stat), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    if portable { check_leaf(leaf)? } else { fg_check_host_leaf(leaf)? }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = match try parent.open_at_bytes(leaf, flags, 0u32) {
+        .Ok(f) => move f,
+        .Err(e) => return .Err(fg_map_open_err(parent, leaf, e)),
+    }
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.os.close_quiet(move fd)
+            return .Err(.Io { code: std.os.EIO, detail: "$e" })
+        }
+    }
+    if st.kind is .Symlink {
+        std.os.close_quiet(move fd)
+        return .Err(.Symlink)
+    }
+    if !(st.kind is .File) {
+        std.os.close_quiet(move fd)
+        return .Err(.NotRegularFile)
+    }
+    if !opts.allow_hardlinks && st.nlink > 1u64 {
+        std.os.close_quiet(move fd)
+        return .Err(.HardLinked { nlink: st.nlink })
+    }
+    if st.len > opts.max_bytes {
+        std.os.close_quiet(move fd)
+        return .Err(.TooLarge { len: st.len, max: opts.max_bytes })
+    }
+    .Ok((move fd, st))
+}
+
+/// Opens a verified regular file `parent/leaf` for reading with
+/// `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`, checking `FileKind.File`,
+/// `nlink <= 1` (unless `opts.allow_hardlinks`), and `st.len <= opts.max_bytes`.
+/// Callers receive the verified `Fd` directly (avoiding reopen TOCTOU).
+pub fn open_read_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    opts: ReadOpts,
+) -> Result<(std.os.Fd, std.sys.Stat), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    fg_open_read_impl(parent, leaf, opts, true)
+}
+
+/// Like `open_read_at`, validating `leaf` with host-OS rules (allowing e.g. `aux.bleed`
+/// on POSIX while still rejecting Windows reserved names on Windows). Use only for
+/// explicitly user-chosen local files; still enforces `O_NOFOLLOW`, regular-file check,
+/// `opts.allow_hardlinks`, and `st.len <= opts.max_bytes`.
+pub fn open_read_host_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    opts: ReadOpts,
+) -> Result<(std.os.Fd, std.sys.Stat), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    fg_open_read_impl(parent, leaf, opts, false)
+}
+
+priv fn fg_read_impl(
+    parent: std.os.DirFd,
+    leaf: str,
+    opts: ReadOpts,
+    portable: bool,
+) -> Result<Vec<u8>, FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    let (fd, _) = fg_open_read_impl(parent, leaf, opts, portable)?
+    defer std.os.close_quiet(move fd)
+    match try std.sys.Fs.read_regular_bounded_fd(fd, opts.max_bytes) {
+        .Ok(buf) => .Ok(std.bytes.Bytes.into_vec(move buf)),
+        .Err(e) => .Err(.Io { code: std.os.EIO, detail: "bounded read failed: $e" }),
+    }
+}
+
+/// Reads a regular file `parent/leaf` with `opts` (bounded even if file grows).
+pub fn read_file_at_opts(
+    parent: std.os.DirFd,
+    leaf: str,
+    opts: ReadOpts,
+) -> Result<Vec<u8>, FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    fg_read_impl(parent, leaf, opts, true)
+}
+
+/// Reads a regular file `parent/leaf` enforcing `nlink <= 1` and `len <= max_bytes`.
+pub fn read_file_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    fg_read_impl(parent, leaf, ReadOpts.bounded(max_bytes), true)
+}
+
+/// Reads `parent/leaf` if present, returning `.Ok(.None)` on `ENOENT`.
+pub fn read_optional_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    match fg_read_impl(parent, leaf, ReadOpts.bounded(max_bytes), true) {
+        .Ok(bytes) => .Ok(.Some(move bytes)),
+        .Err(err) => if err is .NotFound { .Ok(.None) } else { .Err(move err) },
+    }
+}
+
+/// Reads a host file path without following any symlink component (`nlink <= 1`).
+pub fn read_file_nofollow(path: str, max_bytes: u64) -> Result<Vec<u8>, FsGuardError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let (parent, leaf) = open_file_parent(path, false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    fg_read_impl(parent, leaf, ReadOpts.bounded(max_bytes), false)
+}
+
+/// Reads a validated portable relative path under `root` with `opts`.
+pub fn read_rel_opts(root: str, rel: str, opts: ReadOpts) -> Result<Vec<u8>, FsGuardError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let (parent, leaf) = open_rel_parent(root, rel, false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    fg_read_impl(parent, leaf, opts, true)
+}
+
+/// Reads a validated portable relative path under `root` (`nlink <= 1`).
+pub fn read_rel(root: str, rel: str, max_bytes: u64) -> Result<Vec<u8>, FsGuardError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    read_rel_opts(root, rel, ReadOpts.bounded(max_bytes))
+}
+
+/// Reads a validated portable relative path under `root`, returning `.Ok(.None)` if missing.
+pub fn read_rel_optional(root: str, rel: str, max_bytes: u64) -> Result<Option<Vec<u8>>, FsGuardError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    match read_rel(root, rel, max_bytes) {
+        .Ok(b) => .Ok(.Some(move b)),
+        .Err(e) => if e is .NotFound { .Ok(.None) } else { .Err(move e) },
+    }
+}
+
+@overflow(wrap)
+priv fn fg_mix64(x: u64) -> u64 {
+    let z = x + 0x9e37_79b9_7f4a_7c15u64
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+priv const FG_HEX: str = "0123456789abcdef"
+
+priv fn fg_push_hex16(mut b: std.bytes.Bytes, v: u64) {
+    let shift: u64 = 64u64
+    while shift > 0u64 {
+        shift -= 4u64
+        b.push_byte(FG_HEX.byte((v >> shift) & 15u64))
+    }
+}
+
+priv fn fg_temp_name(hi: u64, lo: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(43u64)
+    b.push_str(".bleed-")
+    fg_push_hex16(mut b, hi)
+    fg_push_hex16(mut b, lo)
+    b.push_str(".tmp")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Creates a unique sibling temporary file `.bleed-<32hex>.tmp` inside `parent`
+/// using `O_WRONLY | O_CREAT | O_EXCL | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`.
+/// Uses `std.sys.Fs.temp_seed` (no `.Random` capability required).
+@overflow(wrap)
+pub fn create_temp_at(
+    parent: std.os.DirFd,
+    hint_leaf: str,
+    mode: u32 = MODE_FILE_PRIVATE,
+) -> Result<(std.os.Fd, str), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+        | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let perm = mode & MODE_PERM_MASK
+    for attempt in 0u64..MAX_TEMP_ATTEMPTS {
+        let (pid1, s1) = std.sys.Fs.temp_seed(hint_leaf)
+        let (pid2, s2) = std.sys.Fs.temp_seed(".bleed.tmp")
+        let hi = fg_mix64(s1 ^ (pid1.to_u64() << 32u64) ^ attempt)
+        let lo = fg_mix64(s2 ^ pid2.to_u64() ^ (attempt * 0x9e37_79b9_7f4a_7c15u64) ^ hi)
+        let tmp = fg_temp_name(hi, lo)
+        if tmp == hint_leaf { continue }
+        match try parent.open_at_bytes(tmp, flags, perm) {
+            .Ok(fd) => return .Ok((move fd, move tmp)),
+            .Err(e) => {
+                if e.code != std.os.EEXIST { return .Err(fg_map_errno(e)) }
+            }
+        }
+    }
+    .Err(.AlreadyExists)
+}
+
+priv fn fg_check_write_target(
+    parent: std.os.DirFd,
+    leaf: str,
+    allow_overwrite: bool,
+    portable: bool,
+) -> Result<Option<std.sys.Stat>, FsGuardError> needs { std.os.Libc } {
+    if portable { check_leaf(leaf)? } else { fg_check_host_leaf(leaf)? }
+    let st = match try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(raw) => std.sys.stat_meta(raw),
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return .Ok(.None) }
+            return .Err(fg_map_errno(e))
+        }
+    }
+    if st.kind is .Symlink { return .Err(.Symlink) }
+    if !(st.kind is .File) { return .Err(.NotRegularFile) }
+    if st.nlink > 1u64 { return .Err(.HardLinked { nlink: st.nlink }) }
+    if !allow_overwrite { return .Err(.AlreadyExists) }
+    .Ok(.Some(st))
+}
+
+priv fn fg_publish_temp_impl(
+    parent: std.os.DirFd,
+    leaf: str,
+    tmp: str,
+    move fd: std.os.Fd,
+    data: [u8],
+    target_mode: u32,
+    apply_fchmod: bool,
+    opts: WriteOpts,
+    portable: bool,
+) -> Result<(), FsGuardError> needs { std.os.Libc } {
+    let published = false
+    defer { if !published { let _ = try parent.unlink_at(tmp, 0i32) } }
+    if apply_fchmod && !(std.os.target() is .Windows) {
+        if (try std.os.fchmod(fd.borrow().raw_fd(), target_mode & MODE_PERM_MASK)) is .Err(e) {
+            std.os.close_quiet(move fd)
+            return .Err(fg_map_errno(e))
+        }
+    }
+    let written = try {
+        std.os.write_all(fd, data)?
+        std.os.sync_ordered(fd)?
+    }
+    let closed = try std.os.close(move fd)
+    if written is .Err(e) { return .Err(fg_map_errno(e)) }
+    if closed is .Err(e) { return .Err(fg_map_errno(e)) }
+    if std.os.target() is .Windows {
+        return .Err(.Unsupported)
+    }
+    let _ = fg_check_write_target(parent, leaf, opts.allow_overwrite, portable)?
+    if (try parent.rename_at_bytes(tmp, parent, leaf)) is .Err(e) {
+        return .Err(fg_map_errno(e))
+    }
+    published = true
+    if opts.sync_dir { let _ = try parent.sync() }
+    .Ok(())
+}
+
+/// Writes, syncs, closes, and atomically publishes an already-created sibling
+/// temp file `tmp` over `parent/leaf`, always unlinking `tmp` on failure.
+pub fn publish_temp_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    tmp: str,
+    move fd: std.os.Fd,
+    data: [u8],
+    opts: WriteOpts = WriteOpts.private_file(),
+) -> Result<(), FsGuardError> needs { std.os.Libc } {
+    fg_publish_temp_impl(parent, leaf, tmp, move fd, data, opts.mode, false, opts, true)
+}
+
+priv fn fg_write_atomic_impl(
+    parent: std.os.DirFd,
+    leaf: str,
+    data: [u8],
+    opts: WriteOpts,
+    portable: bool,
+) -> Result<(), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    let existing = fg_check_write_target(parent, leaf, opts.allow_overwrite, portable)?
+    let target_mode = opts.mode & MODE_PERM_MASK
+    let apply_fchmod = false
+    if opts.preserve_mode {
+        if existing is .Some(st) && st.mode != 0u16 {
+            target_mode = st.mode.to_u32() & MODE_PERM_MASK
+            apply_fchmod = true
+        }
+    }
+    let (fd, tmp) = create_temp_at(parent, leaf, target_mode)?
+    fg_publish_temp_impl(parent, leaf, tmp, move fd, data, target_mode, apply_fchmod, opts, portable)
+}
+
+/// Atomically writes `data` to `parent/leaf` via a unique sibling temp file.
+/// Refuses symlinks, non-regular files, and hard-linked destinations (`nlink > 1`).
+pub fn write_atomic_at(
+    parent: std.os.DirFd,
+    leaf: str,
+    data: [u8],
+    opts: WriteOpts = WriteOpts.private_file(),
+) -> Result<(), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    fg_write_atomic_impl(parent, leaf, data, opts, true)
+}
+
+/// Atomically writes `data` to a validated portable relative path under `root`.
+pub fn write_rel_atomic(
+    root: str,
+    rel: str,
+    data: [u8],
+    opts: WriteOpts = WriteOpts.private_file(),
+) -> Result<(), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    let (parent, leaf) = open_rel_parent(root, rel, opts.create_parents, opts.dir_mode)?
+    defer std.os.DirFd.close_quiet(move parent)
+    fg_write_atomic_impl(parent, leaf, data, opts, true)
+}
+
+/// Atomically writes `data` to a host file path without following symlinks.
+pub fn write_file_nofollow(
+    path: str,
+    data: [u8],
+    opts: WriteOpts = WriteOpts.default_file(),
+) -> Result<(), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    let (parent, leaf) = open_file_parent(path, opts.create_parents, opts.dir_mode)?
+    defer std.os.DirFd.close_quiet(move parent)
+    fg_write_atomic_impl(parent, leaf, data, opts, false)
+}
+
+/// Creates a validated portable relative directory tree under `root`.
+pub fn mkdir_rel(
+    root: str,
+    rel: str,
+    dir_mode: u32 = MODE_DIR_PRIVATE,
+) -> Result<(), FsGuardError> needs { std.os.Libc, std.sys.Fs } {
+    let dir = open_rel_dir(root, rel, true, dir_mode)?
+    std.os.DirFd.close_quiet(move dir)
+    .Ok(())
+}
+
+/// Unlinks a regular single-link file `parent/leaf`. Returns `.Ok(false)` if
+/// missing. Refuses symlinks, directories, special files, and `nlink > 1`.
+pub fn unlink_file_at(parent: std.os.DirFd, leaf: str) -> Result<bool, FsGuardError>
+    needs { std.os.Libc }
+{
+    let .Some(st) = check_entry_at(parent, leaf, false)? else { return .Ok(false) }
+    if st.nlink > 1u64 { return .Err(.HardLinked { nlink: st.nlink }) }
+    match try parent.unlink_at(leaf, 0i32) {
+        .Ok(_) => .Ok(true),
+        .Err(e) => if e.code == std.os.ENOENT { .Ok(false) } else { .Err(fg_map_errno(e)) },
+    }
+}
+
+/// Removes an empty directory `parent/leaf`. Returns `.Ok(false)` if missing.
+/// Refuses symlinks and non-directories.
+pub fn rmdir_at(parent: std.os.DirFd, leaf: str) -> Result<bool, FsGuardError>
+    needs { std.os.Libc }
+{
+    let .Some(_) = check_entry_at(parent, leaf, true)? else { return .Ok(false) }
+    match try parent.unlink_at(leaf, std.os.AT_REMOVEDIR) {
+        .Ok(_) => .Ok(true),
+        .Err(e) => if e.code == std.os.ENOENT { .Ok(false) } else { .Err(fg_map_errno(e)) },
+    }
+}
+
+/// Unlinks a validated portable relative regular file under `root`.
+pub fn unlink_rel(root: str, rel: str) -> Result<bool, FsGuardError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let (parent_rel, leaf) = match path_safe.split_rel_parent_leaf(rel) {
+        .Ok(pair) => pair,
+        .Err(pe) => return .Err(.InvalidPath { detail: pe.message() }),
+    }
+    let parent = match open_rel_dir(root, parent_rel, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => if e is .NotFound { return .Ok(false) } else { return .Err(move e) },
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    unlink_file_at(parent, leaf)
+}
+
+/// Removes an empty validated portable relative directory under `root`.
+pub fn rmdir_rel(root: str, rel: str) -> Result<bool, FsGuardError>
+    needs { std.os.Libc, std.sys.Fs }
+{
+    let (parent_rel, leaf) = match path_safe.split_rel_parent_leaf(rel) {
+        .Ok(pair) => pair,
+        .Err(pe) => return .Err(.InvalidPath { detail: pe.message() }),
+    }
+    let parent = match open_rel_dir(root, parent_rel, false) {
+        .Ok(fd) => move fd,
+        .Err(e) => if e is .NotFound { return .Ok(false) } else { return .Err(move e) },
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    rmdir_at(parent, leaf)
+}
+
+test "fs_guard bounded read, atomic write, mkdir, unlink, mode preserve, and prefix" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.os.macos() {
+            assert expand_os_prefix("/tmp") == "/private/tmp"
+            assert expand_os_prefix("/tmp/bleed-x") == "/private/tmp/bleed-x"
+            assert expand_os_prefix("/var/folders") == "/private/var/folders"
+            assert expand_os_prefix("/tmp2/x") == "/tmp2/x"
+        }
+        let base_path = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let .Ok(base) = open_dir_nofollow(base_path, false) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move base)
+        let (pid, seed) = std.sys.Fs.temp_seed("fs_guard_test")
+        let name = fg_temp_name(fg_mix64(seed), fg_mix64(pid.to_u64() ^ seed))
+        assert mkdir_at(base, name, MODE_DIR_PRIVATE) is .Ok(_)
+        defer { let _ = try base.remove_tree_at_bytes(name) }
+
+        let root_path = if base_path.ends_with("/") { "$base_path$name" } else { "$base_path/$name" }
+        assert write_rel_atomic(root_path, "sub/hello.txt", b"hello bleed", WriteOpts.default_file()) is .Ok(_)
+        let .Ok(got) = read_rel(root_path, "sub/hello.txt", 64u64) else { assert false; return }
+        assert got.view_of() == b"hello bleed"
+        assert read_rel(root_path, "sub/hello.txt", 4u64) is .Err(.TooLarge { .. })
+        assert read_rel_optional(root_path, "sub/missing.txt", 64u64) is .Ok(.None)
+
+        // allow_overwrite = false refuses replacing an existing file.
+        let no_ow = WriteOpts { allow_overwrite: false }
+        assert write_rel_atomic(root_path, "sub/hello.txt", b"nope", no_ow) is .Err(.AlreadyExists)
+
+        // preserve_mode keeps existing 0o644 permission bits (modulo umask on create).
+        let .Ok(sub) = open_rel_dir(root_path, "sub", false) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move sub)
+        let .Ok(.Some(before)) = stat_nofollow_at(sub, "hello.txt") else { assert false; return }
+        let keep = WriteOpts { mode: MODE_FILE_PRIVATE, preserve_mode: true }
+        assert write_atomic_at(sub, "hello.txt", b"updated", keep) is .Ok(_)
+        let .Ok(.Some(after)) = stat_nofollow_at(sub, "hello.txt") else { assert false; return }
+        assert (before.mode.to_u32() & MODE_PERM_MASK) == (after.mode.to_u32() & MODE_PERM_MASK)
+        let .Ok(got2) = read_file_at(sub, "hello.txt", 64u64) else { assert false; return }
+        assert got2.view_of() == b"updated"
+
+        // Traversal, UNC, NUL, and reserved names are rejected.
+        match open_root_strict("$root_path/../x", false) {
+            .Ok(d) => { std.os.DirFd.close_quiet(move d); assert false }
+            .Err(e) => assert e is .InvalidPath { .. },
+        }
+        match open_dir_nofollow("\\\\server\\share", false) {
+            .Ok(d) => { std.os.DirFd.close_quiet(move d); assert false }
+            .Err(e) => assert e is .InvalidPath { .. },
+        }
+        match open_dir_nofollow("a\0b", false) {
+            .Ok(d) => { std.os.DirFd.close_quiet(move d); assert false }
+            .Err(e) => assert e is .InvalidPath { .. },
+        }
+        assert read_rel(root_path, "../escape", 64u64) is .Err(.InvalidPath { .. })
+        assert write_rel_atomic(root_path, "CON.txt", b"x") is .Err(.InvalidPath { .. })
+        assert write_rel_atomic(root_path, "a:b", b"x") is .Err(.InvalidPath { .. })
+
+        // Unlink and rmdir.
+        assert unlink_rel(root_path, "sub/hello.txt") == .Ok(true)
+        assert unlink_rel(root_path, "sub/hello.txt") == .Ok(false)
+        assert rmdir_rel(root_path, "sub") == .Ok(true)
+        assert rmdir_rel(root_path, "sub") == .Ok(false)
+    }
+}
+
+test "fs_guard refuses symlinks, symlinked parents, hardlinks, and cleans temp on race" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base_path = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let .Ok(base) = open_dir_nofollow(base_path, false) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move base)
+        let (pid, seed) = std.sys.Fs.temp_seed("fs_guard_sym")
+        let name = fg_temp_name(fg_mix64(seed ^ 0x55u64), fg_mix64(pid.to_u64() ^ 0xaau64))
+        let .Ok(box_dir) = open_child_dir(base, name, true, MODE_DIR_PRIVATE) else { assert false; return }
+        defer {
+            std.os.DirFd.close_quiet(move box_dir)
+            let _ = try base.remove_tree_at_bytes(name)
+        }
+        let .Ok(outside) = open_child_dir(box_dir, "outside", true, MODE_DIR_PRIVATE) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move outside)
+        assert write_atomic_at(outside, "secret.txt", b"keep") is .Ok(_)
+
+        let .Ok(root) = open_child_dir(box_dir, "root", true, MODE_DIR_PRIVATE) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move root)
+        let root_path = if base_path.ends_with("/") { "$base_path$name/root" } else { "$base_path/$name/root" }
+
+        // Symlinked file is refused on read, write, unlink, and mkdir.
+        std.os.symlinkat("../outside/secret.txt", root, "link.txt")?
+        assert read_file_at(root, "link.txt", 64u64) is .Err(.Symlink)
+        assert write_atomic_at(root, "link.txt", b"pwn") is .Err(.Symlink)
+        assert unlink_file_at(root, "link.txt") is .Err(.Symlink)
+        assert mkdir_at(root, "link.txt") is .Err(.Symlink)
+        assert path_is_dir_nofollow("$root_path/link.txt") is .Err(.Symlink)
+
+        // Symlinked directory is refused on descend, read, write, mkdir, and rmdir.
+        std.os.symlinkat("../outside", root, "linkdir")?
+        match open_child_dir(root, "linkdir", false) {
+            .Ok(d) => { std.os.DirFd.close_quiet(move d); assert false }
+            .Err(e) => assert e is .Symlink,
+        }
+        match open_child_dir(root, "linkdir", true) {
+            .Ok(d) => { std.os.DirFd.close_quiet(move d); assert false }
+            .Err(e) => assert e is .Symlink,
+        }
+        assert read_rel(root_path, "linkdir/secret.txt", 64u64) is .Err(.Symlink)
+        assert write_rel_atomic(root_path, "linkdir/new.txt", b"pwn") is .Err(.Symlink)
+        assert rmdir_at(root, "linkdir") is .Err(.Symlink)
+
+        // Outside target was never modified.
+        let .Ok(sec) = read_file_at(outside, "secret.txt", 64u64) else { assert false; return }
+        assert sec.view_of() == b"keep"
+
+        // Race: symlink installed at destination while temp file is open -> refused & temp unlinked.
+        let .Ok((tfd, tname)) = create_temp_at(root, "race.txt", MODE_FILE_PRIVATE) else { assert false; return }
+        if (try std.os.symlinkat("../outside/secret.txt", root, "race.txt")) is .Err(e) {
+            std.os.close_quiet(move tfd)
+            fail e
+        }
+        assert publish_temp_at(root, "race.txt", tname, move tfd, b"bad") is .Err(.Symlink)
+        assert stat_nofollow_at(root, tname) is .Ok(.None)
+
+        // Hard-linked file (nlink == 2) refused by default; allowed only with allow_hardlinks.
+        assert write_atomic_at(root, "orig.bin", b"data") is .Ok(_)
+        root.link_at_bytes("orig.bin", root, "hard.bin", 0i32)?
+        assert read_file_at(root, "hard.bin", 64u64) is .Err(.HardLinked { .. })
+        assert write_atomic_at(root, "hard.bin", b"new") is .Err(.HardLinked { .. })
+        assert unlink_file_at(root, "hard.bin") is .Err(.HardLinked { .. })
+        let ro = ReadOpts { max_bytes: 64u64, allow_hardlinks: true }
+        let .Ok(hdata) = read_file_at_opts(root, "hard.bin", ro) else { assert false; return }
+        assert hdata.view_of() == b"data"
+
+        // Directory is refused as a regular file.
+        assert mkdir_at(root, "adir") is .Ok(_)
+        assert read_file_at(root, "adir", 64u64) is .Err(.NotRegularFile)
+        assert unlink_file_at(root, "adir") is .Err(.NotRegularFile)
+
+        // Duplicate pinned directory preserves identity.
+        let .Ok((dup, id1)) = dup_dir_pinned(root) else { assert false; return }
+        let .Ok(id2) = dir_identity(dup) else { std.os.DirFd.close_quiet(move dup); assert false; return }
+        assert id1 == id2
+        std.os.DirFd.close_quiet(move dup)
+    }
+}

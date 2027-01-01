@@ -1,0 +1,147 @@
+/// Freestanding `wasm32-unknown-unknown` `cdylib` and sans-I/O engine for the
+/// `raw` worker (`mod_id = 2`, profile `worker`: imports subset of 6 `bdw_*`,
+/// 7 `bdw_*` exports + Blood runtime exports, optional `__wasm_call_ctors`).
+///
+/// Supports all common `WorkerShell` ops (`OP_NOOP`, `OP_ECHO`, `OP_YIELD`,
+/// `OP_CANCEL`, `OP_TRAP_TEST`, `OP_MEM_REPORT`) plus Wave 3 RAW/DNG ops:
+/// - `OP_RAW_PROBE`       (`0x0002_0001`): fast header + preview-span probe.
+/// - `OP_RAW_OPEN_DNG`    (`0x0002_0002`): cooperative open -> emit
+///   `DngDoc.tables.blobs[i]` via `BDW_EMIT_HOST_BUF_PUT` -> tile-by-tile decode
+///   (`decode_dng_tile_bytes`) -> `prepare_dng_linear` +
+///   `apply_dng_opcodes3(..., defer_warps: true)` -> emit linear `f32` plane
+///   row-bands (and optional clip mask) via `BDW_EMIT_HOST_BUF_PUT` -> solve
+///   as-shot WB -> return compact `RawOpenRes` (`< 4 KiB` typical) in `DONE`.
+/// - `OP_RAW_DECODE_TILE` (`0x0002_0003`): decode one DNG tile/strip to `HOST_BUF_PUT`.
+/// - `OP_RAW_SOLVE_WB`    (`0x0002_0004`): solve DCP WB (as-shot/neutral/xy/CCT+tint).
+/// - `OP_RAW_WRITE_DNG`   (`0x0002_0005`): deterministic DNG writer, strictly
+///   refusing `EmbedPolicy.EmbedNever` (`2`) with `raw.embed_forbidden`.
+///
+/// `RawWorker` is `pub` and sans-I/O over `worker_proto.ByteStore` and
+/// `worker_proto.JobSink` so inline tests and native `--worker-child` can drive
+/// it directly.
+namespace worker_raw
+
+// ---------------------------------------------------------------------------
+// WASM host ABI imports & service layers
+// ---------------------------------------------------------------------------
+
+extern service BdWorkerHost {
+    fn now_ms() -> f64 = "bdw_now_ms"
+    fn rand_u64() -> u64 = "bdw_rand_u64"
+    fn file_read_at(file_id: u32, offset: u64, mut dst: [u8]) -> i32 = "bdw_file_read_at"
+    fn file_write_at(file_id: u32, offset: u64, src: [u8]) -> i32 = "bdw_file_write_at"
+    fn file_ctl(file_id: u32, op: u32, arg: u64) -> i64 = "bdw_file_ctl"
+    fn emit(kind: u32, job_id: u32, payload: [u8]) -> u32 = "bdw_emit"
+}
+
+priv layer WasmByteStore: worker_proto.ByteStore needs { BdWorkerHost } {
+    fn size(file_id: u32) -> Result<u64, worker_proto.IoErr> {
+        let r = BdWorkerHost.file_ctl(file_id, worker_proto.FILE_CTL_SIZE, 0u64)
+        if r < 0i64 { .Err(worker_proto.IoErr.from_file_ctl(r)) } else { .Ok(r.to_u64()) }
+    }
+    fn read_at(file_id: u32, offset: u64, mut dst: [u8]) -> Result<u64, worker_proto.IoErr> {
+        if dst.len() == 0u64 { return .Ok(0u64) }
+        let take = if dst.len() > worker_proto.MAX_IO_CHUNK_BYTES { worker_proto.MAX_IO_CHUNK_BYTES } else { dst.len() }
+        let n = BdWorkerHost.file_read_at(file_id, offset, mut dst[0u64..take])
+        if n < 0i32 { return .Err(worker_proto.IoErr.from_file_err(n)) }
+        let got = n.to_u64()
+        if got > take { .Err(.Io) } else { .Ok(got) }
+    }
+    fn write_at(file_id: u32, offset: u64, src: [u8]) -> Result<u64, worker_proto.IoErr> {
+        if src.len() == 0u64 { return .Ok(0u64) }
+        let take = if src.len() > worker_proto.MAX_IO_CHUNK_BYTES { worker_proto.MAX_IO_CHUNK_BYTES } else { src.len() }
+        let n = BdWorkerHost.file_write_at(file_id, offset, src[0u64..take])
+        if n < 0i32 { return .Err(worker_proto.IoErr.from_file_err(n)) }
+        let wrote = n.to_u64()
+        if wrote > take { .Err(.Io) } else { .Ok(wrote) }
+    }
+    fn truncate(file_id: u32, len: u64) -> Result<(), worker_proto.IoErr> {
+        let r = BdWorkerHost.file_ctl(file_id, worker_proto.FILE_CTL_TRUNC, len)
+        if r < 0i64 { .Err(worker_proto.IoErr.from_file_ctl(r)) } else { .Ok(()) }
+    }
+    fn flush(file_id: u32) -> Result<(), worker_proto.IoErr> {
+        let r = BdWorkerHost.file_ctl(file_id, worker_proto.FILE_CTL_FLUSH, 0u64)
+        if r < 0i64 { .Err(worker_proto.IoErr.from_file_ctl(r)) } else { .Ok(()) }
+    }
+    fn is_writable(file_id: u32) -> Result<bool, worker_proto.IoErr> {
+        let r = BdWorkerHost.file_ctl(file_id, worker_proto.FILE_CTL_RW, 0u64)
+        if r < 0i64 { .Err(worker_proto.IoErr.from_file_ctl(r)) } else { .Ok(r != 0i64) }
+    }
+}
+
+priv layer WasmJobSink: worker_proto.JobSink needs { BdWorkerHost } {
+    fn now_ms() -> f64 { BdWorkerHost.now_ms() }
+    fn rand_u64() -> u64 { BdWorkerHost.rand_u64() }
+    fn is_cancelled(_job_id: u32) -> bool { false }
+    fn emit(kind: u32, job_id: u32, payload: [u8]) -> worker_proto.EmitStatus {
+        worker_proto.EmitStatus.from_u32(BdWorkerHost.emit(kind, job_id, payload))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported `bdw_*` WASM `cdylib` ABI (profile `worker`)
+// ---------------------------------------------------------------------------
+
+@export("bdw_abi_version")
+pub fn bdw_abi_version() -> u32 {
+    worker_proto.BDW_ABI_VERSION
+}
+
+@export("bdw_init")
+pub fn bdw_init(cfg: [u8]) -> u64 {
+    let .Ok(parsed) = worker_proto.decode_init_cfg(cfg) else { return 0u64 }
+    let wk = worker_raw_core.RawWorker.new(parsed)
+    match std.hot.try_box_new<worker_raw_core.RawWorker>(move wk) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+@export("bdw_close")
+pub fn bdw_close(h: u64) {
+    let _ = std.hot.try_box_drop<worker_raw_core.RawWorker>(h)
+}
+
+@export("bdw_submit")
+pub fn bdw_submit(h: u64, job_id: u32, op: u32, flags: u32, payload: [u8]) -> u32 {
+    let .Some(wk) = std.hot.try_box_take<worker_raw_core.RawWorker>(h) else { return worker_proto.WORKER_STATUS_CLOSED }
+    let rc = provide { BdWorkerHost } {
+        provide { WasmJobSink } {
+            wk.submit(job_id, op, flags, payload)
+        }
+    }
+    let _ = std.hot.try_box_put<worker_raw_core.RawWorker>(h, move wk)
+    rc
+}
+
+@export("bdw_step")
+pub fn bdw_step(h: u64, job_id: u32, budget_ms: u32) -> u32 {
+    let .Some(wk) = std.hot.try_box_take<worker_raw_core.RawWorker>(h) else { return worker_proto.BDW_STEP_ERR }
+    let rc = provide { BdWorkerHost } {
+        provide { WasmByteStore, WasmJobSink } {
+            wk.step(job_id, budget_ms)
+        }
+    }
+    let _ = std.hot.try_box_put<worker_raw_core.RawWorker>(h, move wk)
+    rc
+}
+
+@export("bdw_feed")
+pub fn bdw_feed(h: u64, job_id: u32, kind: u32, payload: [u8]) -> u32 {
+    let .Some(wk) = std.hot.try_box_take<worker_raw_core.RawWorker>(h) else { return worker_proto.WORKER_STATUS_CLOSED }
+    let rc = provide { BdWorkerHost } {
+        provide { WasmJobSink } {
+            wk.feed(job_id, kind, payload)
+        }
+    }
+    let _ = std.hot.try_box_put<worker_raw_core.RawWorker>(h, move wk)
+    rc
+}
+
+@export("bdw_cancel")
+pub fn bdw_cancel(h: u64, job_id: u32) -> u32 {
+    let .Some(wk) = std.hot.try_box_take<worker_raw_core.RawWorker>(h) else { return worker_proto.WORKER_STATUS_CLOSED }
+    let rc = wk.cancel(job_id)
+    let _ = std.hot.try_box_put<worker_raw_core.RawWorker>(h, move wk)
+    rc
+}

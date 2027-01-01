@@ -1,0 +1,1606 @@
+/// Shared, sans-I/O, zero-recursion TIFF 6.0 (`0x002A`), BigTIFF (`0x002B`),
+/// and DCP (`0x4352`) IFD parser for little-endian (`II`) and big-endian (`MM`).
+///
+/// Supports three calling styles over one iterative state machine (`IfdWalker`):
+/// 1. `parse_slice(data, limits)` for in-memory `[u8]` buffers (zero file copy).
+/// 2. `parse_reader(mut r, limits)` for any pure `ReadAt` implementation.
+/// 3. `IfdWalker` (`step` / `feed` / `finish`) for effectful or async callers
+///    such as `Fd.pread`, paged readers, or worker `File.slice` feeds.
+///
+/// Every offset, entry count, and byte length uses checked `u64` arithmetic.
+/// Enforces IFD cycle/diamond detection, IFD-vs-header and IFD-vs-IFD overlap
+/// rejection, optional value-span overlap rejection (`O(E log E)` iterative
+/// heapsort), count/depth/total-value-byte caps, and zero recursion.
+namespace tiff_ifd
+
+pub const MAGIC_TIFF: u16 = 0x002Au16
+pub const MAGIC_BIGTIFF: u16 = 0x002Bu16
+pub const MAGIC_DCP: u16 = 0x4352u16
+
+pub const CLASSIC_HEADER_LEN: u64 = 8u64
+pub const BIGTIFF_HEADER_LEN: u64 = 16u64
+pub const DEFAULT_MAX_PIXELS: u64 = 250_000_000u64
+
+// Common TIFF 6.0 / TIFF-EP / EXIF / DNG / DCP tag identifiers.
+pub const TAG_NEW_SUBFILE_TYPE: u16 = 0x00FEu16
+pub const TAG_IMAGE_WIDTH: u16 = 0x0100u16
+pub const TAG_IMAGE_LENGTH: u16 = 0x0101u16
+pub const TAG_BITS_PER_SAMPLE: u16 = 0x0102u16
+pub const TAG_COMPRESSION: u16 = 0x0103u16
+pub const TAG_PHOTOMETRIC: u16 = 0x0106u16
+pub const TAG_MAKE: u16 = 0x010Fu16
+pub const TAG_MODEL: u16 = 0x0110u16
+pub const TAG_STRIP_OFFSETS: u16 = 0x0111u16
+pub const TAG_ORIENTATION: u16 = 0x0112u16
+pub const TAG_SAMPLES_PER_PIXEL: u16 = 0x0115u16
+pub const TAG_ROWS_PER_STRIP: u16 = 0x0116u16
+pub const TAG_STRIP_BYTE_COUNTS: u16 = 0x0117u16
+pub const TAG_PLANAR_CONFIG: u16 = 0x011Cu16
+pub const TAG_SOFTWARE: u16 = 0x0131u16
+pub const TAG_PREDICTOR: u16 = 0x013Du16
+pub const TAG_TILE_WIDTH: u16 = 0x0142u16
+pub const TAG_TILE_LENGTH: u16 = 0x0143u16
+pub const TAG_TILE_OFFSETS: u16 = 0x0144u16
+pub const TAG_TILE_BYTE_COUNTS: u16 = 0x0145u16
+pub const TAG_SUB_IFDS: u16 = 0x014Au16
+pub const TAG_EXTRA_SAMPLES: u16 = 0x0152u16
+pub const TAG_SAMPLE_FORMAT: u16 = 0x0153u16
+pub const TAG_XMP: u16 = 0x02BCu16
+pub const TAG_EXIF_IFD: u16 = 0x8769u16
+pub const TAG_ICC_PROFILE: u16 = 0x8773u16
+pub const TAG_GPS_IFD: u16 = 0x8825u16
+pub const TAG_IMAGE_SOURCE_DATA: u16 = 0x935Cu16
+pub const TAG_INTEROP_IFD: u16 = 0xA005u16
+pub const TAG_DNG_VERSION: u16 = 0xC612u16
+pub const TAG_EXTRA_CAMERA_PROFILES: u16 = 0xC6F5u16
+pub const TAG_PROFILE_EMBED_POLICY: u16 = 0xC6FDu16
+
+/// Container byte order (`II` = little-endian, `MM` = big-endian).
+@derive(Copy, Eq, Show)
+pub enum ByteOrder {
+    Little
+    Big
+}
+
+@inline
+pub fn ByteOrder.load_u16(o: ByteOrder, b: [u8], at: u64) -> u16 {
+    if o is .Little { std.bytes.load_u16_le(b, at) } else { std.bytes.load_u16_be(b, at) }
+}
+
+@inline
+pub fn ByteOrder.load_u32(o: ByteOrder, b: [u8], at: u64) -> u32 {
+    if o is .Little { std.bytes.load_u32_le(b, at) } else { std.bytes.load_u32_be(b, at) }
+}
+
+@inline
+pub fn ByteOrder.load_u64(o: ByteOrder, b: [u8], at: u64) -> u64 {
+    if o is .Little { std.bytes.load_u64_le(b, at) } else { std.bytes.load_u64_be(b, at) }
+}
+
+@inline
+pub fn ByteOrder.load_i16(o: ByteOrder, b: [u8], at: u64) -> i16 {
+    if o is .Little { std.bytes.load_i16_le(b, at) } else { std.bytes.load_i16_be(b, at) }
+}
+
+@inline
+pub fn ByteOrder.load_i32(o: ByteOrder, b: [u8], at: u64) -> i32 {
+    if o is .Little { std.bytes.load_i32_le(b, at) } else { std.bytes.load_i32_be(b, at) }
+}
+
+@inline
+pub fn ByteOrder.load_i64(o: ByteOrder, b: [u8], at: u64) -> i64 {
+    if o is .Little { std.bytes.load_i64_le(b, at) } else { std.bytes.load_i64_be(b, at) }
+}
+
+@inline
+pub fn ByteOrder.load_f32(o: ByteOrder, b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(o.load_u32(b, at))
+}
+
+@inline
+pub fn ByteOrder.load_f64(o: ByteOrder, b: [u8], at: u64) -> f64 {
+    std.f64.from_bits(o.load_u64(b, at))
+}
+
+/// Supported TIFF-family container variants.
+@derive(Copy, Eq, Show)
+pub enum TiffKind {
+    Tiff
+    BigTiff
+    Dcp
+}
+
+/// Selects which 16-bit container magic values `parse_header` accepts.
+@derive(Copy, Eq, Show)
+pub struct MagicPolicy {
+    pub allow_tiff: bool = true
+    pub allow_bigtiff: bool = true
+    pub allow_dcp: bool = true
+}
+
+pub fn MagicPolicy.all() -> MagicPolicy { MagicPolicy {} }
+pub fn MagicPolicy.tiff_only() -> MagicPolicy { MagicPolicy { allow_dcp: false } }
+pub fn MagicPolicy.dcp_only() -> MagicPolicy {
+    MagicPolicy { allow_tiff: false, allow_bigtiff: false, allow_dcp: true }
+}
+
+/// TIFF 6.0 / TIFF-EP / BigTIFF tag field types.
+@derive(Copy, Eq, Show)
+pub enum FieldType {
+    Byte
+    Ascii
+    Short
+    Long
+    Rational
+    SByte
+    Undefined
+    SShort
+    SLong
+    SRational
+    Float
+    Double
+    Ifd
+    Long8
+    SLong8
+    Ifd8
+    Unknown
+}
+
+pub fn FieldType.from_u16(raw: u16) -> FieldType {
+    match raw {
+        1u16 => .Byte,
+        2u16 => .Ascii,
+        3u16 => .Short,
+        4u16 => .Long,
+        5u16 => .Rational,
+        6u16 => .SByte,
+        7u16 => .Undefined,
+        8u16 => .SShort,
+        9u16 => .SLong,
+        10u16 => .SRational,
+        11u16 => .Float,
+        12u16 => .Double,
+        13u16 => .Ifd,
+        16u16 => .Long8,
+        17u16 => .SLong8,
+        18u16 => .Ifd8,
+        _ => .Unknown,
+    }
+}
+
+/// Element size in bytes (`0` for `.Unknown`).
+pub fn FieldType.elem_size(t: FieldType) -> u64 {
+    match t {
+        .Byte | .Ascii | .SByte | .Undefined => 1u64,
+        .Short | .SShort => 2u64,
+        .Long | .SLong | .Float | .Ifd => 4u64,
+        .Rational | .SRational | .Double | .Long8 | .SLong8 | .Ifd8 => 8u64,
+        .Unknown => 0u64,
+    }
+}
+
+pub fn FieldType.is_bigtiff_only(t: FieldType) -> bool {
+    t is .Long8 | .SLong8 | .Ifd8
+}
+
+pub fn FieldType.is_ifd_pointer(t: FieldType) -> bool {
+    t is .Long | .Ifd | .Long8 | .Ifd8
+}
+
+/// Structural role of a discovered IFD.
+@derive(Copy, Eq, Show)
+pub enum IfdKind {
+    Root
+    SubIfd
+    Exif
+    Gps
+    Interop
+    ExtraProfile
+}
+
+/// Unsigned TIFF `RATIONAL` (`num / den`).
+@derive(Copy, Eq, Show)
+pub struct Rational {
+    pub num: u32
+    pub den: u32
+}
+
+/// Signed TIFF `SRATIONAL` (`num / den`).
+@derive(Copy, Eq, Show)
+pub struct SRational {
+    pub num: i32
+    pub den: i32
+}
+
+/// Parse and validation errors.
+@derive(Copy, Eq, Show)
+pub enum TiffError {
+    Truncated
+    BadByteOrder
+    BadMagic { pub magic: u16 }
+    BadBigTiffHeader
+    EmptyIfdChain
+    InvalidOffset { pub offset: u64 }
+    OutOfBounds { pub offset: u64, pub len: u64 }
+    Overflow
+    CycleDetected { pub offset: u64 }
+    IfdOverlap { pub offset: u64 }
+    ValueOverlap { pub tag: u16, pub offset: u64 }
+    TooManyIfds
+    DepthExceeded
+    TooManyEntries
+    TooManySubIfds
+    ValueTooLarge { pub tag: u16, pub len: u64 }
+    TotalValueTooLarge
+    BigTiffTypeInClassic { pub tag: u16, pub raw_type: u16 }
+    UnknownFieldType { pub tag: u16, pub raw_type: u16 }
+    DuplicateTag { pub tag: u16 }
+    BadPointerType { pub tag: u16, pub raw_type: u16 }
+    TypeMismatch { pub tag: u16 }
+    ZeroDenominator
+    PixelBudgetExceeded
+    BadFeed
+    ReadFailed { pub offset: u64, pub len: u64 }
+    InvalidState
+}
+
+/// Configurable traversal bounds and strictness knobs.
+@derive(Copy, Eq, Show)
+pub struct TiffLimits {
+    pub max_ifds: u32 = 64u32
+    pub max_depth: u32 = 4u32
+    pub max_entries_per_ifd: u32 = 4096u32
+    pub max_total_entries: u32 = 16_384u32
+    pub max_subifds_per_tag: u32 = 64u32
+    pub max_ifd_read_bytes: u64 = 1_048_576u64
+    pub max_value_bytes: u64 = 1_073_741_824u64
+    pub max_total_value_bytes: u64 = 4_294_967_296u64
+    pub follow_next: bool = true
+    pub follow_sub_ifds: bool = true
+    pub follow_exif: bool = true
+    pub follow_gps: bool = true
+    pub follow_interop: bool = true
+    pub follow_extra_profiles: bool = true
+    pub reject_value_ifd_overlap: bool = true
+    pub reject_value_overlap: bool = true
+    pub reject_duplicate_tags: bool = false
+    pub strict_types: bool = false
+    pub allow_empty: bool = false
+    pub magic: MagicPolicy = MagicPolicy {}
+}
+
+pub fn TiffLimits.default() -> TiffLimits { TiffLimits {} }
+
+pub fn TiffLimits.dcp() -> TiffLimits {
+    TiffLimits { magic: MagicPolicy.dcp_only() }
+}
+
+/// Parsed TIFF/BigTIFF/DCP file header.
+@derive(Copy, Eq, Show)
+pub struct TiffHeader {
+    pub order: ByteOrder
+    pub kind: TiffKind
+    pub magic: u16
+    pub header_len: u64
+    pub first_ifd: u64
+}
+
+@inline
+pub fn TiffHeader.is_big(h: TiffHeader) -> bool {
+    h.kind is .BigTiff
+}
+
+@inline
+pub fn TiffHeader.inline_cap(h: TiffHeader) -> u64 {
+    if h.kind is .BigTiff { 8u64 } else { 4u64 }
+}
+
+/// One parsed IFD directory entry.
+///
+/// When `is_inline` is `true`, the raw value bytes are left-justified in
+/// `inline_bytes[0..byte_len]` (matching both LE and BE TIFF/BigTIFF layout).
+/// When `is_inline` is `false` and `field_type` is known, the value lives at
+/// `[value_offset, value_offset + byte_len)` in the container.
+@derive(Copy, Eq, Show)
+pub struct IfdEntry {
+    pub tag: u16
+    pub field_type: FieldType
+    pub raw_type: u16
+    pub count: u64
+    pub byte_len: u64
+    pub is_inline: bool
+    pub value_offset: u64
+    pub inline_bytes: [u8; 8]
+}
+
+/// Location of an `IfdEntry`'s raw payload bytes.
+@derive(Copy, Eq, Show)
+pub enum ValueSpan {
+    Inline { pub len: u8, pub bytes: [u8; 8] }
+    Offset { pub offset: u64, pub len: u64 }
+    UnknownType
+}
+
+pub fn IfdEntry.span(e: IfdEntry) -> ValueSpan {
+    if e.field_type is .Unknown { return .UnknownType }
+    if e.is_inline {
+        .Inline { len: e.byte_len.to_u8(), bytes: e.inline_bytes }
+    } else {
+        .Offset { offset: e.value_offset, len: e.byte_len }
+    }
+}
+
+/// One parsed Image File Directory.
+pub struct Ifd {
+    pub index: u32
+    pub kind: IfdKind
+    pub depth: u32
+    pub parent: Option<u32>
+    pub parent_tag: u16
+    pub offset: u64
+    pub end_offset: u64
+    pub next_ifd: u64
+    pub entries: Vec<IfdEntry>
+}
+
+/// Finds the first entry matching `tag` in `ifd`.
+pub fn Ifd.find(ifd: Ifd, tag: u16) -> Option<IfdEntry> {
+    for i in 0u64..ifd.entries.len() {
+        if ifd.entries[i].tag == tag { return .Some(ifd.entries[i]) }
+    }
+    .None
+}
+
+/// Returns `true` if `ifd` contains `tag`.
+pub fn Ifd.has(ifd: Ifd, tag: u16) -> bool {
+    ifd.find(tag) is .Some(_)
+}
+
+/// Complete validated IFD graph of a TIFF/BigTIFF/DCP container.
+pub struct TiffDoc {
+    pub header: TiffHeader
+    pub total_len: u64
+    pub ifds: Vec<Ifd>
+    pub total_entries: u64
+    pub total_value_bytes: u64
+}
+
+/// Parses an 8-byte (TIFF/DCP) or 16-byte (BigTIFF) header slice.
+pub fn parse_header(data: [u8], policy: MagicPolicy = MagicPolicy.all()) -> Result<TiffHeader, TiffError> {
+    if data.len < CLASSIC_HEADER_LEN { return .Err(.Truncated) }
+    let order: ByteOrder = if data[0u64] == 0x49u8 && data[1u64] == 0x49u8 {
+        .Little
+    } else if data[0u64] == 0x4Du8 && data[1u64] == 0x4Du8 {
+        .Big
+    } else {
+        return .Err(.BadByteOrder)
+    }
+    let magic = order.load_u16(data, 2u64)
+    if magic == MAGIC_TIFF {
+        if !policy.allow_tiff { return .Err(.BadMagic { magic }) }
+        let first = order.load_u32(data, 4u64).to_u64()
+        return .Ok(TiffHeader { order, kind: .Tiff, magic, header_len: CLASSIC_HEADER_LEN, first_ifd: first })
+    }
+    if magic == MAGIC_DCP {
+        if !policy.allow_dcp { return .Err(.BadMagic { magic }) }
+        let first = order.load_u32(data, 4u64).to_u64()
+        return .Ok(TiffHeader { order, kind: .Dcp, magic, header_len: CLASSIC_HEADER_LEN, first_ifd: first })
+    }
+    if magic == MAGIC_BIGTIFF {
+        if !policy.allow_bigtiff { return .Err(.BadMagic { magic }) }
+        if data.len < BIGTIFF_HEADER_LEN { return .Err(.Truncated) }
+        let off_size = order.load_u16(data, 4u64)
+        let reserved = order.load_u16(data, 6u64)
+        if off_size != 8u16 || reserved != 0u16 { return .Err(.BadBigTiffHeader) }
+        let first = order.load_u64(data, 8u64)
+        return .Ok(TiffHeader { order, kind: .BigTiff, magic, header_len: BIGTIFF_HEADER_LEN, first_ifd: first })
+    }
+    .Err(.BadMagic { magic })
+}
+
+/// Checks `w * h <= max_pixels` using checked `u64` multiplication.
+pub fn check_pixel_budget(w: u64, h: u64, max_pixels: u64 = DEFAULT_MAX_PIXELS) -> Result<u64, TiffError> {
+    let px = std.u64.checked_mul(w, h) catch { _ => return .Err(.Overflow) }
+    if px > max_pixels { return .Err(.PixelBudgetExceeded) }
+    .Ok(px)
+}
+
+@derive(Copy, Eq, Show)
+priv struct TiSpan {
+    start: u64
+    end: u64
+    tag: u16
+}
+
+@inline
+priv fn ti_span_gt(a: TiSpan, b: TiSpan) -> bool {
+    a.start > b.start || (a.start == b.start && a.end > b.end)
+}
+
+/// Iterative in-place heapsort of `TiSpan` by `(start, end)` — `O(n log n)` worst case.
+priv fn ti_sort_spans(mut spans: Vec<TiSpan>) {
+    let n = spans.len()
+    if n <= 1u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while true {
+            let child = root * 2u64 + 1u64
+            if child >= n { break }
+            let swap = root
+            if ti_span_gt(spans[child], spans[swap]) { swap = child }
+            if child + 1u64 < n && ti_span_gt(spans[child + 1u64], spans[swap]) {
+                swap = child + 1u64
+            }
+            if swap == root { break }
+            let tmp = spans[root]
+            spans[root] = spans[swap]
+            spans[swap] = tmp
+            root = swap
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = spans[0u64]
+        spans[0u64] = spans[end]
+        spans[end] = tmp
+        let root: u64 = 0u64
+        while true {
+            let child = root * 2u64 + 1u64
+            if child >= end { break }
+            let swap = root
+            if ti_span_gt(spans[child], spans[swap]) { swap = child }
+            if child + 1u64 < end && ti_span_gt(spans[child + 1u64], spans[swap]) {
+                swap = child + 1u64
+            }
+            if swap == root { break }
+            let t2 = spans[root]
+            spans[root] = spans[swap]
+            spans[swap] = t2
+            root = swap
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct TiPendingIfd {
+    offset: u64
+    kind: IfdKind
+    depth: u32
+    parent: Option<u32>
+    parent_tag: u16
+}
+
+@derive(Copy, Eq, Show)
+priv struct TiPendingChild {
+    parent_idx: u32
+    parent_depth: u32
+    tag: u16
+    kind: IfdKind
+    field_type: FieldType
+    count: u64
+    offset: u64
+    byte_len: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum TiPhase {
+    Header
+    IfdCount
+    IfdBody
+    ChildPtrs
+    Done
+    Failed
+}
+
+/// Next action requested by `IfdWalker.step`.
+@derive(Copy, Eq, Show)
+pub enum WalkStep {
+    /// Caller must read `len` bytes at `offset` and pass them to `IfdWalker.feed`.
+    NeedRead { pub offset: u64, pub len: u64 }
+    /// Traversal succeeded; call `IfdWalker.finish` to take the `TiffDoc`.
+    Done
+    /// Traversal failed with `err`.
+    Failed { pub err: TiffError }
+}
+
+/// Pure, iterative, sans-I/O TIFF/BigTIFF/DCP IFD walker.
+pub struct IfdWalker {
+    priv total_len: u64
+    priv limits: TiffLimits
+    priv phase: TiPhase
+    priv err: TiffError
+    priv want_off: u64
+    priv want_len: u64
+    priv header: TiffHeader
+    priv cur_ifd: TiPendingIfd
+    priv cur_count: u64
+    priv cur_end: u64
+    priv cur_ptr: TiPendingChild
+    priv ifd_queue: Vec<TiPendingIfd>
+    priv ifd_head: u64
+    priv ptr_queue: Vec<TiPendingChild>
+    priv ptr_head: u64
+    priv ifds: Vec<Ifd>
+    priv val_spans: Vec<TiSpan>
+    priv total_entries: u64
+    priv total_value_bytes: u64
+}
+
+/// Creates a new `IfdWalker` for a container of `total_len` bytes.
+pub fn IfdWalker.new(total_len: u64, limits: TiffLimits = TiffLimits.default()) -> IfdWalker {
+    let dummy_hdr = TiffHeader {
+        order: .Little, kind: .Tiff, magic: 0u16, header_len: CLASSIC_HEADER_LEN, first_ifd: 0u64,
+    }
+    let dummy_ifd = TiPendingIfd {
+        offset: 0u64, kind: .Root, depth: 0u32, parent: .None, parent_tag: 0u16,
+    }
+    let dummy_ptr = TiPendingChild {
+        parent_idx: 0u32, parent_depth: 0u32, tag: 0u16, kind: .SubIfd,
+        field_type: .Long, count: 0u64, offset: 0u64, byte_len: 0u64,
+    }
+    let phase: TiPhase = if total_len < CLASSIC_HEADER_LEN { .Failed } else { .Header }
+    let want_len = if total_len < BIGTIFF_HEADER_LEN { total_len } else { BIGTIFF_HEADER_LEN }
+    IfdWalker {
+        total_len,
+        limits,
+        phase,
+        err: .Truncated,
+        want_off: 0u64,
+        want_len,
+        header: dummy_hdr,
+        cur_ifd: dummy_ifd,
+        cur_count: 0u64,
+        cur_end: 0u64,
+        cur_ptr: dummy_ptr,
+        ifd_queue: [],
+        ifd_head: 0u64,
+        ptr_queue: [],
+        ptr_head: 0u64,
+        ifds: [],
+        val_spans: [],
+        total_entries: 0u64,
+        total_value_bytes: 0u64,
+    }
+}
+
+priv fn ti_fail(mut w: IfdWalker, e: TiffError) -> Result<(), TiffError> {
+    w.phase = .Failed
+    w.err = e
+    .Err(e)
+}
+
+priv fn ti_enqueue_ifd(
+    mut w: IfdWalker,
+    offset: u64,
+    kind: IfdKind,
+    depth: u32,
+    parent: Option<u32>,
+    parent_tag: u16,
+) -> Result<(), TiffError> {
+    if offset == 0u64 { return .Ok(()) }
+    if depth > w.limits.max_depth { return ti_fail(mut w, .DepthExceeded) }
+    if offset < w.header.header_len { return ti_fail(mut w, .IfdOverlap { offset }) }
+    if offset >= w.total_len { return ti_fail(mut w, .InvalidOffset { offset }) }
+    for i in 0u64..w.ifds.len() {
+        let ex = w.ifds[i].offset
+        let ex_end = w.ifds[i].end_offset
+        if offset == ex { return ti_fail(mut w, .CycleDetected { offset }) }
+        if offset > ex && offset < ex_end { return ti_fail(mut w, .IfdOverlap { offset }) }
+    }
+    for i in w.ifd_head..w.ifd_queue.len() {
+        if w.ifd_queue[i].offset == offset {
+            return ti_fail(mut w, .CycleDetected { offset })
+        }
+    }
+    let pending = w.ifd_queue.len() - w.ifd_head
+    let total_planned = std.u64.saturating_add(w.ifds.len(), pending)
+    if total_planned >= w.limits.max_ifds.to_u64() {
+        return ti_fail(mut w, .TooManyIfds)
+    }
+    w.ifd_queue.push(TiPendingIfd { offset, kind, depth, parent, parent_tag })
+    .Ok(())
+}
+
+priv fn ti_verify_overlaps(mut w: IfdWalker) -> Result<(), TiffError> {
+    if !w.limits.reject_value_ifd_overlap && !w.limits.reject_value_overlap {
+        return .Ok(())
+    }
+    if w.val_spans.is_empty() { return .Ok(()) }
+    ti_sort_spans(mut w.val_spans)
+    if w.limits.reject_value_overlap {
+        for i in 1u64..w.val_spans.len() {
+            let prev = w.val_spans[i - 1u64]
+            let cur = w.val_spans[i]
+            if cur.start < prev.end {
+                return ti_fail(mut w, .ValueOverlap { tag: cur.tag, offset: cur.start })
+            }
+        }
+    }
+    if w.limits.reject_value_ifd_overlap {
+        let ifd_spans = std.Vec.with_capacity<TiSpan>(w.ifds.len())
+        for i in 0u64..w.ifds.len() {
+            ifd_spans.push(TiSpan { start: w.ifds[i].offset, end: w.ifds[i].end_offset, tag: 0u16 })
+        }
+        ti_sort_spans(mut ifd_spans)
+        let vi: u64 = 0u64
+        let ii: u64 = 0u64
+        while vi < w.val_spans.len() && ii < ifd_spans.len() {
+            let vs = w.val_spans[vi]
+            let is_ = ifd_spans[ii]
+            if vs.end <= is_.start {
+                vi += 1u64
+            } else if is_.end <= vs.start {
+                ii += 1u64
+            } else {
+                return ti_fail(mut w, .ValueOverlap { tag: vs.tag, offset: vs.start })
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn ti_advance(mut w: IfdWalker) -> Result<(), TiffError> {
+    if w.ptr_head < w.ptr_queue.len() {
+        let p = w.ptr_queue[w.ptr_head]
+        w.ptr_head += 1u64
+        w.cur_ptr = p
+        w.want_off = p.offset
+        w.want_len = p.byte_len
+        w.phase = .ChildPtrs
+        return .Ok(())
+    }
+    if w.ifd_head < w.ifd_queue.len() {
+        let item = w.ifd_queue[w.ifd_head]
+        w.ifd_head += 1u64
+        let cnt_sz = if w.header.is_big() { 8u64 } else { 2u64 }
+        let end = std.u64.checked_add(item.offset, cnt_sz) catch {
+            _ => return ti_fail(mut w, .Overflow)
+        }
+        if end > w.total_len {
+            return ti_fail(mut w, .OutOfBounds { offset: item.offset, len: cnt_sz })
+        }
+        w.cur_ifd = item
+        w.want_off = item.offset
+        w.want_len = cnt_sz
+        w.phase = .IfdCount
+        return .Ok(())
+    }
+    ti_verify_overlaps(mut w)?
+    w.phase = .Done
+    .Ok(())
+}
+
+priv fn ti_child_kind(limits: TiffLimits, parent_kind: IfdKind, tag: u16) -> Option<IfdKind> {
+    if tag == TAG_SUB_IFDS && limits.follow_sub_ifds { return .Some(.SubIfd) }
+    if tag == TAG_EXIF_IFD && limits.follow_exif { return .Some(.Exif) }
+    if tag == TAG_GPS_IFD && limits.follow_gps { return .Some(.Gps) }
+    if tag == TAG_INTEROP_IFD && limits.follow_interop && (parent_kind is .Exif) {
+        return .Some(.Interop)
+    }
+    if tag == TAG_EXTRA_CAMERA_PROFILES && limits.follow_extra_profiles {
+        return .Some(.ExtraProfile)
+    }
+    .None
+}
+
+priv fn ti_enqueue_ptr_bytes(
+    mut w: IfdWalker,
+    raw: [u8],
+    ft: FieldType,
+    count: u64,
+    kind: IfdKind,
+    parent_idx: u32,
+    parent_depth: u32,
+    tag: u16,
+) -> Result<(), TiffError> {
+    let elem = ft.elem_size()
+    for i in 0u64..count {
+        let at = i * elem
+        let off = if elem == 8u64 {
+            w.header.order.load_u64(raw, at)
+        } else {
+            w.header.order.load_u32(raw, at).to_u64()
+        }
+        if off == 0u64 { continue }
+        if parent_depth >= w.limits.max_depth { return ti_fail(mut w, .DepthExceeded) }
+        ti_enqueue_ifd(mut w, off, kind, parent_depth + 1u32, .Some(parent_idx), tag)?
+    }
+    .Ok(())
+}
+
+/// Returns the next read request, `.Done`, or `.Failed`.
+pub fn IfdWalker.step(w: IfdWalker) -> WalkStep {
+    match w.phase {
+        .Header | .IfdCount | .IfdBody | .ChildPtrs => {
+            .NeedRead { offset: w.want_off, len: w.want_len }
+        }
+        .Done => .Done,
+        .Failed => .Failed { err: w.err },
+    }
+}
+
+/// Supplies the exact byte slice requested by the preceding `IfdWalker.step`.
+pub fn IfdWalker.feed(mut w: IfdWalker, offset: u64, data: [u8]) -> Result<(), TiffError> {
+    if w.phase is .Done | .Failed { return .Err(.InvalidState) }
+    if offset != w.want_off || data.len != w.want_len {
+        return ti_fail(mut w, .BadFeed)
+    }
+    match w.phase {
+        .Header => {
+            let hdr = match parse_header(data, w.limits.magic) {
+                .Ok(h) => h,
+                .Err(e) => return ti_fail(mut w, e),
+            }
+            w.header = hdr
+            if hdr.first_ifd == 0u64 {
+                if w.limits.allow_empty {
+                    w.phase = .Done
+                    return .Ok(())
+                }
+                return ti_fail(mut w, .EmptyIfdChain)
+            }
+            ti_enqueue_ifd(mut w, hdr.first_ifd, .Root, 0u32, .None, 0u16)?
+            ti_advance(mut w)
+        }
+        .IfdCount => {
+            let is_big = w.header.is_big()
+            let cnt = if is_big {
+                w.header.order.load_u64(data, 0u64)
+            } else {
+                w.header.order.load_u16(data, 0u64).to_u64()
+            }
+            if cnt > w.limits.max_entries_per_ifd.to_u64() {
+                return ti_fail(mut w, .TooManyEntries)
+            }
+            let new_total = std.u64.checked_add(w.total_entries, cnt) catch {
+                _ => return ti_fail(mut w, .Overflow)
+            }
+            if new_total > w.limits.max_total_entries.to_u64() {
+                return ti_fail(mut w, .TooManyEntries)
+            }
+            let cnt_sz = if is_big { 8u64 } else { 2u64 }
+            let ent_sz = if is_big { 20u64 } else { 12u64 }
+            let nxt_sz = if is_big { 8u64 } else { 4u64 }
+            let ents_bytes = std.u64.checked_mul(cnt, ent_sz) catch {
+                _ => return ti_fail(mut w, .Overflow)
+            }
+            let body_len = std.u64.checked_add(ents_bytes, nxt_sz) catch {
+                _ => return ti_fail(mut w, .Overflow)
+            }
+            let full_len = std.u64.checked_add(cnt_sz, body_len) catch {
+                _ => return ti_fail(mut w, .Overflow)
+            }
+            if full_len > w.limits.max_ifd_read_bytes {
+                return ti_fail(mut w, .TooManyEntries)
+            }
+            let start = w.cur_ifd.offset
+            let end = std.u64.checked_add(start, full_len) catch {
+                _ => return ti_fail(mut w, .Overflow)
+            }
+            if end > w.total_len {
+                return ti_fail(mut w, .OutOfBounds { offset: start, len: full_len })
+            }
+            // Reject overlap with any previously parsed IFD table.
+            for i in 0u64..w.ifds.len() {
+                let ex_s = w.ifds[i].offset
+                let ex_e = w.ifds[i].end_offset
+                if start < ex_e && ex_s < end {
+                    return ti_fail(mut w, .IfdOverlap { offset: start })
+                }
+            }
+            w.cur_count = cnt
+            w.cur_end = end
+            w.want_off = start + cnt_sz
+            w.want_len = body_len
+            w.phase = .IfdBody
+            .Ok(())
+        }
+        .IfdBody => {
+            let is_big = w.header.is_big()
+            let order = w.header.order
+            let ent_sz = if is_big { 20u64 } else { 12u64 }
+            let inl_cap = if is_big { 8u64 } else { 4u64 }
+            let cnt = w.cur_count
+            let ifd_idx = w.ifds.len().to_u32()
+            let item = w.cur_ifd
+            let entries = std.Vec.with_capacity<IfdEntry>(cnt)
+            let inline_children: Vec<(IfdEntry, IfdKind)> = []
+
+            for i in 0u64..cnt {
+                let base = i * ent_sz
+                let tag = order.load_u16(data, base)
+                let raw_type = order.load_u16(data, base + 2u64)
+                let count = if is_big {
+                    order.load_u64(data, base + 4u64)
+                } else {
+                    order.load_u32(data, base + 4u64).to_u64()
+                }
+                let val_at = if is_big { base + 12u64 } else { base + 8u64 }
+                if w.limits.reject_duplicate_tags {
+                    for prev_i in 0u64..entries.len() {
+                        if entries[prev_i].tag == tag {
+                            return ti_fail(mut w, .DuplicateTag { tag })
+                        }
+                    }
+                }
+                let ft = FieldType.from_u16(raw_type)
+                if !is_big && ft.is_bigtiff_only() {
+                    return ti_fail(mut w, .BigTiffTypeInClassic { tag, raw_type })
+                }
+                let inl: [u8; 8] = [0u8; 8]
+                let entry = if ft is .Unknown {
+                    if w.limits.strict_types {
+                        return ti_fail(mut w, .UnknownFieldType { tag, raw_type })
+                    }
+                    IfdEntry {
+                        tag, field_type: .Unknown, raw_type, count,
+                        byte_len: 0u64, is_inline: false, value_offset: 0u64, inline_bytes: inl,
+                    }
+                } else {
+                    let elem = ft.elem_size()
+                    let byte_len = std.u64.checked_mul(count, elem) catch {
+                        _ => return ti_fail(mut w, .Overflow)
+                    }
+                    if byte_len <= inl_cap {
+                        for k in 0u64..byte_len { inl[k] = data[val_at + k] }
+                        IfdEntry {
+                            tag, field_type: ft, raw_type, count,
+                            byte_len, is_inline: true, value_offset: 0u64, inline_bytes: inl,
+                        }
+                    } else {
+                        if byte_len > w.limits.max_value_bytes {
+                            return ti_fail(mut w, .ValueTooLarge { tag, len: byte_len })
+                        }
+                        let voff = if is_big {
+                            order.load_u64(data, val_at)
+                        } else {
+                            order.load_u32(data, val_at).to_u64()
+                        }
+                        if w.limits.reject_value_ifd_overlap && voff < w.header.header_len {
+                            return ti_fail(mut w, .ValueOverlap { tag, offset: voff })
+                        }
+                        let vend = std.u64.checked_add(voff, byte_len) catch {
+                            _ => return ti_fail(mut w, .Overflow)
+                        }
+                        if vend > w.total_len {
+                            return ti_fail(mut w, .OutOfBounds { offset: voff, len: byte_len })
+                        }
+                        let new_tv = std.u64.checked_add(w.total_value_bytes, byte_len) catch {
+                            _ => return ti_fail(mut w, .Overflow)
+                        }
+                        if new_tv > w.limits.max_total_value_bytes {
+                            return ti_fail(mut w, .TotalValueTooLarge)
+                        }
+                        w.total_value_bytes = new_tv
+                        w.val_spans.push(TiSpan { start: voff, end: vend, tag })
+                        IfdEntry {
+                            tag, field_type: ft, raw_type, count,
+                            byte_len, is_inline: false, value_offset: voff, inline_bytes: inl,
+                        }
+                    }
+                }
+
+                if ti_child_kind(w.limits, item.kind, tag) is .Some(ck) && !(ft is .Unknown) && count > 0u64 {
+                    if !ft.is_ifd_pointer() {
+                        return ti_fail(mut w, .BadPointerType { tag, raw_type })
+                    }
+                    if count > w.limits.max_subifds_per_tag.to_u64() {
+                        return ti_fail(mut w, .TooManySubIfds)
+                    }
+                    if entry.is_inline {
+                        inline_children.push((entry, ck))
+                    } else {
+                        if entry.byte_len > w.limits.max_ifd_read_bytes {
+                            return ti_fail(mut w, .TooManySubIfds)
+                        }
+                        w.ptr_queue.push(TiPendingChild {
+                            parent_idx: ifd_idx,
+                            parent_depth: item.depth,
+                            tag,
+                            kind: ck,
+                            field_type: ft,
+                            count,
+                            offset: entry.value_offset,
+                            byte_len: entry.byte_len,
+                        })
+                    }
+                }
+                entries.push(entry)
+            }
+
+            let nxt_at = cnt * ent_sz
+            let next_ifd = if is_big {
+                order.load_u64(data, nxt_at)
+            } else {
+                order.load_u32(data, nxt_at).to_u64()
+            }
+            w.total_entries += cnt
+            // Record this IFD before enqueueing children/next so self-cycles are caught immediately.
+            w.ifds.push(Ifd {
+                index: ifd_idx,
+                kind: item.kind,
+                depth: item.depth,
+                parent: item.parent,
+                parent_tag: item.parent_tag,
+                offset: item.offset,
+                end_offset: w.cur_end,
+                next_ifd,
+                entries: move entries,
+            })
+
+            for k in 0u64..inline_children.len() {
+                let (ce, ck) = inline_children[k]
+                let raw_inl: [u8] = ce.inline_bytes
+                ti_enqueue_ptr_bytes(mut w, raw_inl, ce.field_type, ce.count, ck, ifd_idx, item.depth, ce.tag)?
+            }
+            // Follow NextIFD on Root, SubIfd, and ExtraProfile chains (EXIF/GPS/Interop are single IFDs).
+            if w.limits.follow_next && next_ifd != 0u64
+                && (item.kind is .Root | .SubIfd | .ExtraProfile)
+            {
+                // Some writers both list sibling SubIFDs in tag 330 and link them
+                // via NextIFD (a DAG diamond). Skip only an already-queued sibling
+                // SubIFD from the same parent tag; visited IFDs and Root cycles
+                // still fail with CycleDetected.
+                let dup_sibling = if item.kind is .SubIfd {
+                    for qi in w.ifd_head..w.ifd_queue.len() {
+                        let q = w.ifd_queue[qi]
+                        if q.offset == next_ifd && (q.kind is .SubIfd)
+                            && q.parent == item.parent && q.parent_tag == item.parent_tag
+                        {
+                            break true
+                        }
+                    } else { false }
+                } else { false }
+                if !dup_sibling {
+                    ti_enqueue_ifd(mut w, next_ifd, item.kind, item.depth, item.parent, item.parent_tag)?
+                }
+            }
+            ti_advance(mut w)
+        }
+        .ChildPtrs => {
+            let p = w.cur_ptr
+            ti_enqueue_ptr_bytes(mut w, data, p.field_type, p.count, p.kind, p.parent_idx, p.parent_depth, p.tag)?
+            ti_advance(mut w)
+        }
+        .Done | .Failed => .Err(.InvalidState),
+    }
+}
+
+/// Consumes a completed `IfdWalker` and returns the validated `TiffDoc`.
+pub fn IfdWalker.finish(move w: IfdWalker) -> Result<TiffDoc, TiffError> {
+    match w.phase {
+        .Done => .Ok(TiffDoc {
+            header: w.header,
+            total_len: w.total_len,
+            ifds: move w.ifds,
+            total_entries: w.total_entries,
+            total_value_bytes: w.total_value_bytes,
+        }),
+        .Failed => .Err(w.err),
+        _ => .Err(.InvalidState),
+    }
+}
+
+/// Pure positional-read trait for driving `parse_reader`.
+/// (Effectful or async readers should drive `IfdWalker` directly.)
+pub trait ReadAt {
+    fn total_len(r: Self) -> u64
+    fn read_exact_at(mut r: Self, offset: u64, mut dst: [u8]) -> bool
+}
+
+/// `ReadAt` adapter over an owned byte vector.
+pub struct BufReader {
+    pub data: Vec<u8>
+}
+
+impl ReadAt for BufReader {
+    fn total_len(r: BufReader) -> u64 { r.data.len() }
+    fn read_exact_at(mut r: BufReader, offset: u64, mut dst: [u8]) -> bool {
+        let end = std.u64.checked_add(offset, dst.len) catch { _ => return false }
+        if end > r.data.len() { return false }
+        for i in 0u64..dst.len { dst[i] = r.data[offset + i] }
+        true
+    }
+}
+
+priv fn ti_max_steps(limits: TiffLimits) -> u64 {
+    let a = std.u64.saturating_mul(limits.max_ifds.to_u64(), 4u64)
+    let b = std.u64.saturating_add(a, limits.max_total_entries.to_u64())
+    std.u64.saturating_add(b, 16u64)
+}
+
+/// Parses a TIFF/BigTIFF/DCP container from an in-memory `[u8]` slice.
+pub fn parse_slice(data: [u8], limits: TiffLimits = TiffLimits.default()) -> Result<TiffDoc, TiffError> {
+    let w = IfdWalker.new(data.len, limits)
+    let max_steps = ti_max_steps(limits)
+    let steps: u64 = 0u64
+    while steps < max_steps {
+        steps += 1u64
+        match w.step() {
+            .NeedRead { offset, len } => {
+                let end = std.u64.checked_add(offset, len) catch { _ => return .Err(.Overflow) }
+                if end > data.len { return .Err(.OutOfBounds { offset, len }) }
+                w.feed(offset, data[offset..end])?
+            }
+            .Done => return w.finish(),
+            .Failed { err } => return .Err(err),
+        }
+    }
+    .Err(.TooManyIfds)
+}
+
+/// Parses a TIFF/BigTIFF/DCP container through a pure `ReadAt` implementation.
+pub fn parse_reader<R: ReadAt>(mut r: R, limits: TiffLimits = TiffLimits.default()) -> Result<TiffDoc, TiffError> {
+    let w = IfdWalker.new(r.total_len(), limits)
+    let max_steps = ti_max_steps(limits)
+    let buf: Vec<u8> = []
+    let steps: u64 = 0u64
+    while steps < max_steps {
+        steps += 1u64
+        match w.step() {
+            .NeedRead { offset, len } => {
+                std.Vec.resize_u8(mut buf, len, 0u8)
+                let dst = buf.slice_mut(0u64, len)
+                if !r.read_exact_at(offset, mut dst) {
+                    return .Err(.ReadFailed { offset, len })
+                }
+                w.feed(offset, buf.view_of())?
+            }
+            .Done => return w.finish(),
+            .Failed { err } => return .Err(err),
+        }
+    }
+    .Err(.TooManyIfds)
+}
+
+/// Parses a single IFD at `offset` without following `NextIFD` or child IFDs.
+pub fn parse_single_ifd(
+    data: [u8],
+    header: TiffHeader,
+    offset: u64,
+    limits: TiffLimits = TiffLimits.default(),
+) -> Result<Ifd, TiffError> {
+    let lim = limits
+    lim.follow_next = false
+    lim.follow_sub_ifds = false
+    lim.follow_exif = false
+    lim.follow_gps = false
+    lim.follow_interop = false
+    lim.follow_extra_profiles = false
+    let w = IfdWalker.new(data.len, lim)
+    w.header = header
+    w.phase = .Done
+    if offset == 0u64 { return .Err(.EmptyIfdChain) }
+    ti_enqueue_ifd(mut w, offset, .Root, 0u32, .None, 0u16)?
+    ti_advance(mut w)?
+    for _ in 0u64..8u64 {
+        match w.step() {
+            .NeedRead { offset: off, len } => {
+                let end = std.u64.checked_add(off, len) catch { _ => return .Err(.Overflow) }
+                if end > data.len { return .Err(.OutOfBounds { offset: off, len }) }
+                w.feed(off, data[off..end])?
+            }
+            .Done => {
+                let doc = w.finish()?
+                if doc.ifds.is_empty() { return .Err(.EmptyIfdChain) }
+                let first = doc.ifds[0u64]
+                return .Ok(Ifd {
+                    index: first.index, kind: first.kind, depth: first.depth,
+                    parent: first.parent, parent_tag: first.parent_tag,
+                    offset: first.offset, end_offset: first.end_offset,
+                    next_ifd: first.next_ifd, entries: first.entries.clone(),
+                })
+            }
+            .Failed { err } => return .Err(err),
+        }
+    }
+    .Err(.InvalidState)
+}
+
+// ---------------------------------------------------------------------------
+// IFD / tag lookup helpers on `TiffDoc`
+// ---------------------------------------------------------------------------
+
+pub fn TiffDoc.root_ifds(doc: TiffDoc) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..doc.ifds.len() {
+        if doc.ifds[i].kind is .Root { out.push(i.to_u32()) }
+    }
+    out
+}
+
+pub fn TiffDoc.find_ifd_by_kind(doc: TiffDoc, kind: IfdKind) -> Option<u32> {
+    for i in 0u64..doc.ifds.len() {
+        if doc.ifds[i].kind == kind { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+pub fn TiffDoc.children_of(doc: TiffDoc, ifd_idx: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..doc.ifds.len() {
+        if doc.ifds[i].parent == .Some(ifd_idx) { out.push(i.to_u32()) }
+    }
+    out
+}
+
+pub fn TiffDoc.sub_ifds_of(doc: TiffDoc, ifd_idx: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..doc.ifds.len() {
+        if doc.ifds[i].parent == .Some(ifd_idx) && (doc.ifds[i].kind is .SubIfd) {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+pub fn TiffDoc.exif_ifd(doc: TiffDoc) -> Option<u32> { doc.find_ifd_by_kind(.Exif) }
+pub fn TiffDoc.gps_ifd(doc: TiffDoc) -> Option<u32> { doc.find_ifd_by_kind(.Gps) }
+pub fn TiffDoc.interop_ifd(doc: TiffDoc) -> Option<u32> { doc.find_ifd_by_kind(.Interop) }
+
+pub fn TiffDoc.find_tag(doc: TiffDoc, ifd_idx: u32, tag: u16) -> Option<IfdEntry> {
+    let i = ifd_idx.to_u64()
+    if i >= doc.ifds.len() { return .None }
+    doc.ifds[i].find(tag)
+}
+
+pub fn TiffDoc.find_exif_tag(doc: TiffDoc, tag: u16) -> Option<IfdEntry> {
+    let .Some(idx) = doc.exif_ifd() else { return .None }
+    doc.find_tag(idx, tag)
+}
+
+pub fn TiffDoc.find_gps_tag(doc: TiffDoc, tag: u16) -> Option<IfdEntry> {
+    let .Some(idx) = doc.gps_ifd() else { return .None }
+    doc.find_tag(idx, tag)
+}
+
+// ---------------------------------------------------------------------------
+// Value extraction & decoding (works for both inline and out-of-line payloads)
+// ---------------------------------------------------------------------------
+
+/// Copies an entry's raw payload bytes from `e.inline_bytes` or `data`, capped by `max_bytes`.
+pub fn entry_bytes_in_slice(e: IfdEntry, data: [u8], max_bytes: u64) -> Result<Vec<u8>, TiffError> {
+    if e.field_type is .Unknown {
+        return .Err(.UnknownFieldType { tag: e.tag, raw_type: e.raw_type })
+    }
+    if e.byte_len > max_bytes {
+        return .Err(.ValueTooLarge { tag: e.tag, len: e.byte_len })
+    }
+    let out = std.Vec.with_capacity_u8(e.byte_len)
+    if e.is_inline {
+        if e.byte_len > 8u64 { return .Err(.Overflow) }
+        for i in 0u64..e.byte_len { out.push(e.inline_bytes[i]) }
+        return .Ok(move out)
+    }
+    let end = std.u64.checked_add(e.value_offset, e.byte_len) catch { _ => return .Err(.Overflow) }
+    if end > data.len { return .Err(.OutOfBounds { offset: e.value_offset, len: e.byte_len }) }
+    for i in 0u64..e.byte_len { out.push(data[e.value_offset + i]) }
+    .Ok(move out)
+}
+
+/// Decodes unsigned integer values (`BYTE`, `SHORT`, `LONG`, `IFD`, `LONG8`, `IFD8`)
+/// from an entry's already-fetched raw payload bytes `raw`.
+pub fn decode_u64_vec(order: ByteOrder, e: IfdEntry, raw: [u8], max_count: u64) -> Result<Vec<u64>, TiffError> {
+    if e.count > max_count { return .Err(.ValueTooLarge { tag: e.tag, len: e.byte_len }) }
+    let elem = e.field_type.elem_size()
+    if elem == 0u64 { return .Err(.TypeMismatch { tag: e.tag }) }
+    let need = std.u64.checked_mul(e.count, elem) catch { _ => return .Err(.Overflow) }
+    if raw.len < need { return .Err(.Truncated) }
+    let out = std.Vec.with_capacity<u64>(e.count)
+    match e.field_type {
+        .Byte => for i in 0u64..e.count { out.push(raw[i].to_u64()) },
+        .Short => for i in 0u64..e.count { out.push(order.load_u16(raw, i * 2u64).to_u64()) },
+        .Long | .Ifd => for i in 0u64..e.count { out.push(order.load_u32(raw, i * 4u64).to_u64()) },
+        .Long8 | .Ifd8 => for i in 0u64..e.count { out.push(order.load_u64(raw, i * 8u64)) },
+        _ => return .Err(.TypeMismatch { tag: e.tag }),
+    }
+    .Ok(move out)
+}
+
+/// Decodes signed integer values (`SBYTE`, `SSHORT`, `SLONG`, `SLONG8`) from `raw`.
+pub fn decode_i64_vec(order: ByteOrder, e: IfdEntry, raw: [u8], max_count: u64) -> Result<Vec<i64>, TiffError> {
+    if e.count > max_count { return .Err(.ValueTooLarge { tag: e.tag, len: e.byte_len }) }
+    let elem = e.field_type.elem_size()
+    if elem == 0u64 { return .Err(.TypeMismatch { tag: e.tag }) }
+    let need = std.u64.checked_mul(e.count, elem) catch { _ => return .Err(.Overflow) }
+    if raw.len < need { return .Err(.Truncated) }
+    let out = std.Vec.with_capacity<i64>(e.count)
+    match e.field_type {
+        .SByte => for i in 0u64..e.count { out.push(raw[i].to_i8().to_i64()) },
+        .SShort => for i in 0u64..e.count { out.push(order.load_i16(raw, i * 2u64).to_i64()) },
+        .SLong => for i in 0u64..e.count { out.push(order.load_i32(raw, i * 4u64).to_i64()) },
+        .SLong8 => for i in 0u64..e.count { out.push(order.load_i64(raw, i * 8u64)) },
+        _ => return .Err(.TypeMismatch { tag: e.tag }),
+    }
+    .Ok(move out)
+}
+
+/// Decodes `RATIONAL` values from `raw`.
+pub fn decode_rationals(order: ByteOrder, e: IfdEntry, raw: [u8], max_count: u64) -> Result<Vec<Rational>, TiffError> {
+    if !(e.field_type is .Rational) { return .Err(.TypeMismatch { tag: e.tag }) }
+    if e.count > max_count { return .Err(.ValueTooLarge { tag: e.tag, len: e.byte_len }) }
+    let need = std.u64.checked_mul(e.count, 8u64) catch { _ => return .Err(.Overflow) }
+    if raw.len < need { return .Err(.Truncated) }
+    let out = std.Vec.with_capacity<Rational>(e.count)
+    for i in 0u64..e.count {
+        let at = i * 8u64
+        out.push(Rational { num: order.load_u32(raw, at), den: order.load_u32(raw, at + 4u64) })
+    }
+    .Ok(move out)
+}
+
+/// Decodes `SRATIONAL` values from `raw`.
+pub fn decode_srationals(order: ByteOrder, e: IfdEntry, raw: [u8], max_count: u64) -> Result<Vec<SRational>, TiffError> {
+    if !(e.field_type is .SRational) { return .Err(.TypeMismatch { tag: e.tag }) }
+    if e.count > max_count { return .Err(.ValueTooLarge { tag: e.tag, len: e.byte_len }) }
+    let need = std.u64.checked_mul(e.count, 8u64) catch { _ => return .Err(.Overflow) }
+    if raw.len < need { return .Err(.Truncated) }
+    let out = std.Vec.with_capacity<SRational>(e.count)
+    for i in 0u64..e.count {
+        let at = i * 8u64
+        out.push(SRational { num: order.load_i32(raw, at), den: order.load_i32(raw, at + 4u64) })
+    }
+    .Ok(move out)
+}
+
+/// Decodes `FLOAT`, `DOUBLE`, `RATIONAL`, or `SRATIONAL` values as `f64` from `raw`.
+/// Rejects zero denominators in rationals with `.ZeroDenominator`.
+pub fn decode_f64_vec(order: ByteOrder, e: IfdEntry, raw: [u8], max_count: u64) -> Result<Vec<f64>, TiffError> {
+    if e.count > max_count { return .Err(.ValueTooLarge { tag: e.tag, len: e.byte_len }) }
+    let elem = e.field_type.elem_size()
+    if elem == 0u64 { return .Err(.TypeMismatch { tag: e.tag }) }
+    let need = std.u64.checked_mul(e.count, elem) catch { _ => return .Err(.Overflow) }
+    if raw.len < need { return .Err(.Truncated) }
+    let out = std.Vec.with_capacity<f64>(e.count)
+    match e.field_type {
+        .Float => for i in 0u64..e.count { out.push(order.load_f32(raw, i * 4u64).to_f64()) },
+        .Double => for i in 0u64..e.count { out.push(order.load_f64(raw, i * 8u64)) },
+        .Rational => for i in 0u64..e.count {
+            let at = i * 8u64
+            let num = order.load_u32(raw, at)
+            let den = order.load_u32(raw, at + 4u64)
+            if den == 0u32 { return .Err(.ZeroDenominator) }
+            out.push(num.to_f64() / den.to_f64())
+        },
+        .SRational => for i in 0u64..e.count {
+            let at = i * 8u64
+            let num = order.load_i32(raw, at)
+            let den = order.load_i32(raw, at + 4u64)
+            if den == 0i32 { return .Err(.ZeroDenominator) }
+            out.push(num.to_f64() / den.to_f64())
+        },
+        _ => return .Err(.TypeMismatch { tag: e.tag }),
+    }
+    .Ok(move out)
+}
+
+/// Decodes the first NUL-terminated string from an `ASCII` entry's `raw` bytes.
+pub fn decode_ascii(e: IfdEntry, raw: [u8], max_bytes: u64) -> Result<str, TiffError> {
+    if !(e.field_type is .Ascii) { return .Err(.TypeMismatch { tag: e.tag }) }
+    if e.byte_len > max_bytes { return .Err(.ValueTooLarge { tag: e.tag, len: e.byte_len }) }
+    if raw.len < e.byte_len { return .Err(.Truncated) }
+    let end: u64 = 0u64
+    while end < e.byte_len && raw[end] != 0u8 { end += 1u64 }
+    .Ok(std.text.from_utf8_lossy(raw[0u64..end]))
+}
+
+pub fn TiffDoc.read_u64_vec(doc: TiffDoc, data: [u8], e: IfdEntry, max_count: u64) -> Result<Vec<u64>, TiffError> {
+    let max_b = std.u64.saturating_mul(max_count, 8u64)
+    let raw = entry_bytes_in_slice(e, data, max_b)?
+    decode_u64_vec(doc.header.order, e, raw.view_of(), max_count)
+}
+
+pub fn TiffDoc.read_u64(doc: TiffDoc, data: [u8], e: IfdEntry) -> Result<u64, TiffError> {
+    if e.count == 0u64 { return .Err(.Truncated) }
+    let elem = e.field_type.elem_size()
+    if elem == 0u64 { return .Err(.TypeMismatch { tag: e.tag }) }
+    let tmp: [u8; 8] = [0u8; 8]
+    if e.is_inline {
+        if e.byte_len < elem || elem > 8u64 { return .Err(.Truncated) }
+        for i in 0u64..elem { tmp[i] = e.inline_bytes[i] }
+    } else {
+        let end = std.u64.checked_add(e.value_offset, elem) catch { _ => return .Err(.Overflow) }
+        if end > data.len { return .Err(.OutOfBounds { offset: e.value_offset, len: elem }) }
+        for i in 0u64..elem { tmp[i] = data[e.value_offset + i] }
+    }
+    let raw: [u8] = tmp
+    let o = doc.header.order
+    match e.field_type {
+        .Byte => .Ok(raw[0u64].to_u64()),
+        .Short => .Ok(o.load_u16(raw, 0u64).to_u64()),
+        .Long | .Ifd => .Ok(o.load_u32(raw, 0u64).to_u64()),
+        .Long8 | .Ifd8 => .Ok(o.load_u64(raw, 0u64)),
+        _ => .Err(.TypeMismatch { tag: e.tag }),
+    }
+}
+
+pub fn TiffDoc.read_i64_vec(doc: TiffDoc, data: [u8], e: IfdEntry, max_count: u64) -> Result<Vec<i64>, TiffError> {
+    let max_b = std.u64.saturating_mul(max_count, 8u64)
+    let raw = entry_bytes_in_slice(e, data, max_b)?
+    decode_i64_vec(doc.header.order, e, raw.view_of(), max_count)
+}
+
+pub fn TiffDoc.read_f64_vec(doc: TiffDoc, data: [u8], e: IfdEntry, max_count: u64) -> Result<Vec<f64>, TiffError> {
+    let max_b = std.u64.saturating_mul(max_count, 8u64)
+    let raw = entry_bytes_in_slice(e, data, max_b)?
+    decode_f64_vec(doc.header.order, e, raw.view_of(), max_count)
+}
+
+pub fn TiffDoc.read_rationals(doc: TiffDoc, data: [u8], e: IfdEntry, max_count: u64) -> Result<Vec<Rational>, TiffError> {
+    let max_b = std.u64.saturating_mul(max_count, 8u64)
+    let raw = entry_bytes_in_slice(e, data, max_b)?
+    decode_rationals(doc.header.order, e, raw.view_of(), max_count)
+}
+
+pub fn TiffDoc.read_srationals(doc: TiffDoc, data: [u8], e: IfdEntry, max_count: u64) -> Result<Vec<SRational>, TiffError> {
+    let max_b = std.u64.saturating_mul(max_count, 8u64)
+    let raw = entry_bytes_in_slice(e, data, max_b)?
+    decode_srationals(doc.header.order, e, raw.view_of(), max_count)
+}
+
+pub fn TiffDoc.read_ascii(doc: TiffDoc, data: [u8], e: IfdEntry, max_bytes: u64) -> Result<str, TiffError> {
+    let _ = doc.header.order
+    let raw = entry_bytes_in_slice(e, data, max_bytes)?
+    decode_ascii(e, raw.view_of(), max_bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "tiff_ifd parses LE TIFF, SubIFDs, EXIF, GPS, and ReadAt" {
+    // Layout (LE classic TIFF):
+    // 0..8:   header (II, 42, first_ifd=8)
+    // 8..74:  IFD0: count=5 (2B) + 5*12 (60B) + next=0 (4B) = 66B (ends 74)
+    //   0: ImageWidth SHORT 1 = 640
+    //   1: Make ASCII 6 -> off 74 ("Bleed\0")
+    //   2: SubIFDs LONG 2 -> off 80 ([88, 106])
+    //   3: ExifIFD LONG 1 = 124
+    //   4: GPSIFD IFD 1 = 142
+    // 74..80: "Bleed\0"
+    // 80..88: [88u32, 106u32]
+    // 88..106: SubIFD 0 (1 entry: ImageWidth LONG 1 = 4000, next=0)
+    // 106..124: SubIFD 1 (1 entry: ImageWidth LONG 1 = 160, next=0)
+    // 124..142: ExifIFD (1 entry: 0x829A RATIONAL 1 -> off 160, next=0)
+    // 142..160: GPSIFD (1 entry: 0x0001 ASCII 2 = "N\0", next=0)
+    // 160..168: Rational 1/250
+    let b: Vec<u8> = []
+    b.push_byte('I'); b.push_byte('I')
+    b.push_u16_le(MAGIC_TIFF)
+    b.push_u32_le(8u32)
+
+    b.push_u16_le(5u16)
+    // ImageWidth SHORT 1 = 640
+    b.push_u16_le(TAG_IMAGE_WIDTH); b.push_u16_le(3u16); b.push_u32_le(1u32); b.push_u16_le(640u16); b.push_u16_le(0u16)
+    // Make ASCII 6 @ 74
+    b.push_u16_le(TAG_MAKE); b.push_u16_le(2u16); b.push_u32_le(6u32); b.push_u32_le(74u32)
+    // SubIFDs LONG 2 @ 80
+    b.push_u16_le(TAG_SUB_IFDS); b.push_u16_le(4u16); b.push_u32_le(2u32); b.push_u32_le(80u32)
+    // ExifIFD LONG 1 = 124
+    b.push_u16_le(TAG_EXIF_IFD); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(124u32)
+    // GPSIFD IFD 1 = 142
+    b.push_u16_le(TAG_GPS_IFD); b.push_u16_le(13u16); b.push_u32_le(1u32); b.push_u32_le(142u32)
+    b.push_u32_le(0u32)
+    assert b.len() == 74u64
+
+    b.push_str("Bleed"); b.push_byte(0u8)
+    b.push_u32_le(88u32); b.push_u32_le(106u32)
+    assert b.len() == 88u64
+
+    // SubIFD 0
+    b.push_u16_le(1u16)
+    b.push_u16_le(TAG_IMAGE_WIDTH); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(4000u32)
+    b.push_u32_le(0u32)
+    // SubIFD 1
+    b.push_u16_le(1u16)
+    b.push_u16_le(TAG_IMAGE_WIDTH); b.push_u16_le(4u16); b.push_u32_le(1u32); b.push_u32_le(160u32)
+    b.push_u32_le(0u32)
+    // ExifIFD
+    b.push_u16_le(1u16)
+    b.push_u16_le(0x829Au16); b.push_u16_le(5u16); b.push_u32_le(1u32); b.push_u32_le(160u32)
+    b.push_u32_le(0u32)
+    // GPSIFD
+    b.push_u16_le(1u16)
+    b.push_u16_le(0x0001u16); b.push_u16_le(2u16); b.push_u32_le(2u32)
+    b.push_byte('N'); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+    b.push_u32_le(0u32)
+    // Rational 1/250
+    b.push_u32_le(1u32); b.push_u32_le(250u32)
+    assert b.len() == 168u64
+
+    let .Ok(doc) = parse_slice(b.view_of()) else { assert false; return }
+    assert doc.header.order is .Little && doc.header.kind is .Tiff
+    assert doc.ifds.len() == 5u64
+    assert doc.root_ifds().len() == 1u64
+    let subs = doc.sub_ifds_of(0u32)
+    assert subs.len() == 2u64
+    let .Some(w0) = doc.find_tag(0u32, TAG_IMAGE_WIDTH) else { assert false; return }
+    assert doc.read_u64(b.view_of(), w0) == .Ok(640u64)
+    let .Some(mk) = doc.find_tag(0u32, TAG_MAKE) else { assert false; return }
+    assert doc.read_ascii(b.view_of(), mk, 64u64) == .Ok("Bleed")
+    let .Some(sw0) = doc.find_tag(subs[0u64], TAG_IMAGE_WIDTH) else { assert false; return }
+    assert doc.read_u64(b.view_of(), sw0) == .Ok(4000u64)
+    let .Some(exp) = doc.find_exif_tag(0x829Au16) else { assert false; return }
+    let .Ok(rats) = doc.read_rationals(b.view_of(), exp, 4u64) else { assert false; return }
+    assert rats.len() == 1u64 && rats[0u64].num == 1u32 && rats[0u64].den == 250u32
+    let .Some(lat_ref) = doc.find_gps_tag(0x0001u16) else { assert false; return }
+    assert doc.read_ascii(b.view_of(), lat_ref, 8u64) == .Ok("N")
+
+    // Same result via ReadAt trait.
+    let reader = BufReader { data: b.clone() }
+    let .Ok(doc2) = parse_reader(mut reader) else { assert false; return }
+    assert doc2.ifds.len() == 5u64
+}
+
+test "tiff_ifd parses BE classic, BE BigTIFF (LONG8/IFD8), and DCP 0x4352" {
+    // BE BigTIFF: 16B header + IFD0 @ 16 (8 + 2*20 + 8 = 56B, ends 72) + SubIFD @ 72 (8 + 20 + 8 = 36B).
+    let b: Vec<u8> = []
+    b.push_byte('M'); b.push_byte('M')
+    b.push_u16_be(MAGIC_BIGTIFF)
+    b.push_u16_be(8u16)
+    b.push_u16_be(0u16)
+    b.push_u64_be(16u64)
+    // IFD0
+    b.push_u64_be(2u64)
+    // Inline BE SHORT (left-justified in 8-byte slot!) = 16
+    b.push_u16_be(TAG_BITS_PER_SAMPLE); b.push_u16_be(3u16); b.push_u64_be(1u64)
+    b.push_u16_be(16u16); b.push_u16_be(0u16); b.push_u32_be(0u32)
+    // SubIFDs IFD8 1 = 72
+    b.push_u16_be(TAG_SUB_IFDS); b.push_u16_be(18u16); b.push_u64_be(1u64)
+    b.push_u64_be(72u64)
+    b.push_u64_be(0u64)
+    assert b.len() == 72u64
+    // SubIFD0: ImageWidth LONG8 1 = 5_000_000_000 (inline in 8B)
+    b.push_u64_be(1u64)
+    b.push_u16_be(TAG_IMAGE_WIDTH); b.push_u16_be(16u16); b.push_u64_be(1u64)
+    b.push_u64_be(5_000_000_000u64)
+    b.push_u64_be(0u64)
+
+    let .Ok(doc) = parse_slice(b.view_of()) else { assert false; return }
+    assert doc.header.order is .Big && doc.header.kind is .BigTiff
+    assert doc.ifds.len() == 2u64
+    let .Some(bps) = doc.find_tag(0u32, TAG_BITS_PER_SAMPLE) else { assert false; return }
+    assert doc.read_u64(b.view_of(), bps) == .Ok(16u64)
+    let .Some(w) = doc.find_tag(1u32, TAG_IMAGE_WIDTH) else { assert false; return }
+    assert doc.read_u64(b.view_of(), w) == .Ok(5_000_000_000u64)
+
+    // Bad BigTIFF offset size rejected.
+    let bad = b.clone()
+    bad[5u64] = 4u8
+    assert parse_slice(bad.view_of()) is .Err(.BadBigTiffHeader)
+
+    // DCP 0x4352 (BE) with ProfileEmbedPolicy = 2.
+    let dcp: Vec<u8> = []
+    dcp.push_byte('M'); dcp.push_byte('M')
+    dcp.push_u16_be(MAGIC_DCP)
+    dcp.push_u32_be(8u32)
+    dcp.push_u16_be(1u16)
+    dcp.push_u16_be(TAG_PROFILE_EMBED_POLICY); dcp.push_u16_be(4u16); dcp.push_u32_be(1u32); dcp.push_u32_be(2u32)
+    dcp.push_u32_be(0u32)
+    let .Ok(dd) = parse_slice(dcp.view_of(), TiffLimits.dcp()) else { assert false; return }
+    assert dd.header.kind is .Dcp
+    let .Some(ep) = dd.find_tag(0u32, TAG_PROFILE_EMBED_POLICY) else { assert false; return }
+    assert dd.read_u64(dcp.view_of(), ep) == .Ok(2u64)
+    assert parse_slice(dcp.view_of(), TiffLimits { magic: MagicPolicy.tiff_only() }) is .Err(.BadMagic { .. })
+}
+
+test "tiff_ifd rejects cycles, overlaps, depth/count bombs, overflow, and BigTIFF types in classic" {
+    // 1. Self-cycle via NextIFD (IFD0 @ 8 -> next = 8).
+    let cyc: Vec<u8> = []
+    cyc.push_byte('I'); cyc.push_byte('I'); cyc.push_u16_le(MAGIC_TIFF); cyc.push_u32_le(8u32)
+    cyc.push_u16_le(0u16); cyc.push_u32_le(8u32)
+    assert parse_slice(cyc.view_of()) is .Err(.CycleDetected { offset: 8u64 })
+
+    // 1b. Two-IFD cycle (IFD0 @ 8 -> IFD1 @ 14 -> IFD0 @ 8) and BE classic 2-IFD chain.
+    let cyc2: Vec<u8> = []
+    cyc2.push_byte('I'); cyc2.push_byte('I'); cyc2.push_u16_le(MAGIC_TIFF); cyc2.push_u32_le(8u32)
+    cyc2.push_u16_le(0u16); cyc2.push_u32_le(14u32)
+    cyc2.push_u16_le(0u16); cyc2.push_u32_le(8u32)
+    assert parse_slice(cyc2.view_of()) is .Err(.CycleDetected { offset: 8u64 })
+
+    // 1c. SubIFDs sibling DAG diamond (tag 330 = [34, 40] and sub@34.next = 40) is deduplicated,
+    // while a back-edge (sub@40.next = 34) and duplicate tag 330 entries remain CycleDetected.
+    let dag: Vec<u8> = []
+    dag.push_byte('I'); dag.push_byte('I'); dag.push_u16_le(MAGIC_TIFF); dag.push_u32_le(8u32)
+    dag.push_u16_le(1u16)
+    dag.push_u16_le(TAG_SUB_IFDS); dag.push_u16_le(4u16); dag.push_u32_le(2u32); dag.push_u32_le(26u32)
+    dag.push_u32_le(0u32) // IFD0 ends at 26
+    dag.push_u32_le(34u32); dag.push_u32_le(40u32) // tag 330 array @ 26..34
+    dag.push_u16_le(0u16); dag.push_u32_le(40u32)  // sub0 @ 34..40 -> next 40
+    dag.push_u16_le(0u16); dag.push_u32_le(0u32)   // sub1 @ 40..46 -> next 0
+    let .Ok(dag_doc) = parse_slice(dag.view_of()) else { assert false; return }
+    assert dag_doc.ifds.len() == 3u64
+    let dag_back = dag.clone()
+    dag_back[42u64] = 34u8
+    assert parse_slice(dag_back.view_of()) is .Err(.CycleDetected { offset: 34u64 })
+    let dag_dup = dag.clone()
+    dag_dup[30u64] = 34u8
+    assert parse_slice(dag_dup.view_of()) is .Err(.CycleDetected { offset: 34u64 })
+
+    let bec: Vec<u8> = []
+    bec.push_byte('M'); bec.push_byte('M'); bec.push_u16_be(MAGIC_TIFF); bec.push_u32_be(8u32)
+    bec.push_u16_be(1u16)
+    bec.push_u16_be(TAG_ORIENTATION); bec.push_u16_be(3u16); bec.push_u32_be(1u32)
+    bec.push_u16_be(6u16); bec.push_u16_be(0u16)
+    bec.push_u32_be(26u32)
+    bec.push_u16_be(0u16); bec.push_u32_be(0u32)
+    let .Ok(bed) = parse_slice(bec.view_of()) else { assert false; return }
+    assert bed.root_ifds().len() == 2u64
+    let .Some(ori) = bed.find_tag(0u32, TAG_ORIENTATION) else { assert false; return }
+    assert bed.read_u64(bec.view_of(), ori) == .Ok(6u64)
+
+    // 2. IFD overlapping header (first_ifd = 4).
+    let hdr_ov = cyc.clone()
+    hdr_ov[4u64] = 4u8
+    assert parse_slice(hdr_ov.view_of()) is .Err(.IfdOverlap { offset: 4u64 })
+
+    // 3. IFD1 starting inside IFD0 (IFD0 @ 8..26, next = 12).
+    let iov: Vec<u8> = []
+    iov.push_byte('I'); iov.push_byte('I'); iov.push_u16_le(MAGIC_TIFF); iov.push_u32_le(8u32)
+    iov.push_u16_le(1u16)
+    iov.push_u16_le(TAG_IMAGE_WIDTH); iov.push_u16_le(4u16); iov.push_u32_le(1u32); iov.push_u32_le(1u32)
+    iov.push_u32_le(12u32)
+    assert parse_slice(iov.view_of()) is .Err(.IfdOverlap { offset: 12u64 })
+
+    // 4. Two out-of-line tags overlapping the same payload bytes.
+    let vov: Vec<u8> = []
+    vov.push_byte('I'); vov.push_byte('I'); vov.push_u16_le(MAGIC_TIFF); vov.push_u32_le(8u32)
+    vov.push_u16_le(2u16)
+    vov.push_u16_le(TAG_MAKE); vov.push_u16_le(2u16); vov.push_u32_le(6u32); vov.push_u32_le(38u32)
+    vov.push_u16_le(TAG_MODEL); vov.push_u16_le(2u16); vov.push_u32_le(6u32); vov.push_u32_le(40u32)
+    vov.push_u32_le(0u32)
+    vov.push_str("abcdefgh")
+    assert parse_slice(vov.view_of()) is .Err(.ValueOverlap { .. })
+    assert parse_slice(vov.view_of(), TiffLimits { reject_value_overlap: false }) is .Ok(_)
+
+    // 5. BigTIFF count * elem_size u64 overflow.
+    let ov: Vec<u8> = []
+    ov.push_byte('I'); ov.push_byte('I'); ov.push_u16_le(MAGIC_BIGTIFF)
+    ov.push_u16_le(8u16); ov.push_u16_le(0u16); ov.push_u64_le(16u64)
+    ov.push_u64_le(1u64)
+    ov.push_u16_le(TAG_STRIP_OFFSETS); ov.push_u16_le(16u16) // LONG8 (8B)
+    ov.push_u64_le(0x4000_0000_0000_0000u64) // * 8 overflows u64
+    ov.push_u64_le(16u64)
+    ov.push_u64_le(0u64)
+    assert parse_slice(ov.view_of()) is .Err(.Overflow)
+
+    // 6. LONG8 inside classic TIFF rejected.
+    let bt_in_c: Vec<u8> = []
+    bt_in_c.push_byte('I'); bt_in_c.push_byte('I'); bt_in_c.push_u16_le(MAGIC_TIFF); bt_in_c.push_u32_le(8u32)
+    bt_in_c.push_u16_le(1u16)
+    bt_in_c.push_u16_le(TAG_IMAGE_WIDTH); bt_in_c.push_u16_le(16u16); bt_in_c.push_u32_le(1u32); bt_in_c.push_u32_le(0u32)
+    bt_in_c.push_u32_le(0u32)
+    assert parse_slice(bt_in_c.view_of()) is .Err(.BigTiffTypeInClassic { .. })
+
+    // 7. Depth guard: IFD0 -> SubIFD (depth 1) -> SubIFD (depth 2) rejected when max_depth = 1.
+    let dp: Vec<u8> = []
+    dp.push_byte('I'); dp.push_byte('I'); dp.push_u16_le(MAGIC_TIFF); dp.push_u32_le(8u32)
+    // IFD0 @ 8..26
+    dp.push_u16_le(1u16)
+    dp.push_u16_le(TAG_SUB_IFDS); dp.push_u16_le(4u16); dp.push_u32_le(1u32); dp.push_u32_le(26u32)
+    dp.push_u32_le(0u32)
+    // IFD1 @ 26..44
+    dp.push_u16_le(1u16)
+    dp.push_u16_le(TAG_SUB_IFDS); dp.push_u16_le(4u16); dp.push_u32_le(1u32); dp.push_u32_le(44u32)
+    dp.push_u32_le(0u32)
+    // IFD2 @ 44..50
+    dp.push_u16_le(0u16); dp.push_u32_le(0u32)
+    assert parse_slice(dp.view_of(), TiffLimits { max_depth: 1u32 }) is .Err(.DepthExceeded)
+    assert parse_slice(dp.view_of(), TiffLimits { max_ifds: 2u32 }) is .Err(.TooManyIfds)
+    assert parse_slice(dp.view_of(), TiffLimits { max_depth: 2u32 }) is .Ok(_)
+
+    // 8. Pixel budget check.
+    assert check_pixel_budget(10_000u64, 10_000u64) == .Ok(100_000_000u64)
+    assert check_pixel_budget(20_000u64, 20_000u64) == .Err(.PixelBudgetExceeded)
+    assert check_pixel_budget(0xffff_ffff_ffff_ffffu64, 2u64) == .Err(.Overflow)
+
+    // 9. Zero-denominator rational fails cleanly.
+    let e = IfdEntry {
+        tag: 0x829Au16, field_type: .Rational, raw_type: 5u16, count: 1u64,
+        byte_len: 8u64, is_inline: false, value_offset: 0u64, inline_bytes: [0u8; 8],
+    }
+    assert decode_f64_vec(.Little, e, [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 1u64) is .Err(.ZeroDenominator)
+}

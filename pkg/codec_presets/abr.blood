@@ -1,0 +1,1319 @@
+/// `.abr` brush preset library codec (v1, v2, v6, v7, v9, v10 read; v6/v10 write).
+///
+/// Key invariants (B-M26):
+/// - In v6/v7/v9/v10 `8BIM` `samp` items, after reading the unpadded Pascal `id`
+///   string, skip **10** bytes (`subver == 1`) or **264** bytes (`subver == 2`) —
+///   never 47/301 (which would double-count a 37-byte UUID Pascal string).
+/// - In `desc` brush entries, read `Wtdg` (wet edges), `Nose` (noise), `'Rpt '`
+///   (repeat/airbrush buildup), and `dualBrush.useDualBrush` (not nonexistent
+///   `useWetEdges`/`useNoise` keys).
+/// - `phry` preset-group hierarchy (v10) is traversed strictly iteratively.
+/// - Sampled tips support 1/8/16-bit (v1/v2) and 8/16-bit (v6+), raw and PackBits
+///   RLE, up to `limits.max_brush_dim` (5,000 px browser / 10,000 px desktop),
+///   charged against `ByteBudget` before allocation.
+namespace codec_presets
+
+/// One decoded sampled brush tip bitmap.
+/// `data` holds uncompressed row-major planar bytes (1-bit MSB-first, 8-bit, or
+/// 16-bit big-endian `u16` wire samples).
+@derive(Eq, Show)
+pub struct SampledBrushTip {
+    /// UUID string from `samp` (v6+), or synthetic `"v1-<idx>"` / `"v2-<idx>"` for v1/v2.
+    pub id: str
+    pub top: i32
+    pub left: i32
+    pub width: u32
+    pub height: u32
+    /// Bit depth: `1`, `8`, or `16`.
+    pub depth: u16
+    /// Original compression (`0` = raw, `1` = PackBits RLE).
+    pub compression: u8 = 0u8
+    pub antialias: bool = true
+    pub data: Vec<u8>
+}
+
+/// Converts a sampled tip to 8-bit grayscale alpha (`0..=255`), bounded by `max_bytes`.
+/// 16-bit wire samples (`0..=32768`) are rescaled via `codec_io.vmal_u16_to_full`.
+pub fn SampledBrushTip.to_u8(t: SampledBrushTip, max_bytes: u64) -> Result<Vec<u8>, PresetError> {
+    let .Some(px) = codec_io.checked_mul_u64(t.width.to_u64(), t.height.to_u64()) else {
+        return .Err(perr(.LimitExceeded, 0u64, "brush tip pixel count overflow"))
+    }
+    if px > max_bytes {
+        return .Err(perr(.LimitExceeded, 0u64, "brush tip exceeds max_bytes"))
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(codec_io.capped_reserve(px, 1u64))
+    if px == 0u64 { return .Ok(move out) }
+    if t.depth == 8u16 {
+        if t.data.len() < px { return .Err(perr(.Truncated, 0u64, "8-bit brush tip truncated")) }
+        out.push_bytes(t.data.view_range(0u64, px))
+        return .Ok(move out)
+    }
+    if t.depth == 16u16 {
+        let .Some(need) = codec_io.checked_mul_u64(px, 2u64) else {
+            return .Err(perr(.LimitExceeded, 0u64, "16-bit brush tip size overflow"))
+        }
+        if t.data.len() < need { return .Err(perr(.Truncated, 0u64, "16-bit brush tip truncated")) }
+        let i: u64 = 0u64
+        while i < px {
+            let raw = std.bytes.load_u16_be(t.data.view_of(), i * 2u64)
+            let full = codec_io.vmal_u16_to_full(raw)
+            out.push_byte(((full.to_u32() + 128u32) / 257u32).to_u8())
+            i += 1u64
+        }
+        return .Ok(move out)
+    }
+    if t.depth == 1u16 {
+        let rb = ((t.width.to_u64() - 1u64) / 8u64) + 1u64
+        let y: u64 = 0u64
+        while y < t.height.to_u64() {
+            let x: u64 = 0u64
+            while x < t.width.to_u64() {
+                let idx = y * rb + (x / 8u64)
+                if idx >= t.data.len() { return .Err(perr(.Truncated, 0u64, "1-bit brush tip truncated")) }
+                let bit = (t.data[idx] >> (7u64 - (x & 7u64)).to_u8()) & 1u8
+                out.push_byte(if bit != 0u8 { 255u8 } else { 0u8 })
+                x += 1u64
+            }
+            y += 1u64
+        }
+        return .Ok(move out)
+    }
+    .Err(perr(.Unsupported, 0u64, "unsupported brush tip bit depth"))
+}
+
+/// Brush tip geometry kind.
+@derive(Copy, Eq, Show)
+pub enum AbrTipKind {
+    Computed
+    Sampled
+    Other
+}
+
+/// One decoded dynamic-jitter control (`bVTy`, `jitter`, `Mnm `).
+@derive(Copy, Eq, Show)
+pub struct BrushJitter {
+    pub control: i32 = 0i32
+    pub jitter_pct: f32 = 0.0f32
+    pub minimum_pct: f32 = 0.0f32
+}
+
+/// Parsed brush dynamics flags and key parameters (B-M26 keys).
+@derive(Eq, Show)
+pub struct BrushDynamics {
+    pub use_tip_dynamics: bool = false
+    pub use_scatter: bool = false
+    pub use_texture: bool = false
+    pub use_dual_brush: bool = false
+    pub use_color_dynamics: bool = false
+    pub use_paint_dynamics: bool = false
+    pub use_brush_pose: bool = false
+    pub use_smoothing: bool = false
+    /// `Wtdg` (B-M26).
+    pub wet_edges: bool = false
+    /// `Nose` (B-M26).
+    pub noise: bool = false
+    /// `'Rpt '` — repeat / airbrush buildup (B-M26).
+    pub repeat: bool = false
+    pub protect_texture: bool = false
+    pub both_axes: bool = false
+    pub flip_x_jitter: bool = false
+    pub flip_y_jitter: bool = false
+    pub count: f32 = 1.0f32
+    pub size_jitter: BrushJitter = BrushJitter {}
+    pub angle_jitter: BrushJitter = BrushJitter {}
+    pub roundness_jitter: BrushJitter = BrushJitter {}
+    pub scatter_jitter: BrushJitter = BrushJitter {}
+    pub opacity_jitter: BrushJitter = BrushJitter {}
+    pub flow_jitter: BrushJitter = BrushJitter {}
+    pub texture_id: str = ""
+    pub texture_name: str = ""
+    pub texture_scale_pct: f32 = 100.0f32
+    pub texture_depth_pct: f32 = 100.0f32
+    pub texture_invert: bool = false
+    pub dual_brush_id: str = ""
+    pub dual_brush_blend: doc.BlendMode = .Multiply
+    pub hue_jitter_pct: f32 = 0.0f32
+    pub sat_jitter_pct: f32 = 0.0f32
+    pub brightness_jitter_pct: f32 = 0.0f32
+    pub purity_pct: f32 = 0.0f32
+}
+
+/// One decoded `.abr` brush preset.
+@derive(Eq, Show)
+pub struct AbrBrush {
+    pub name: str
+    pub tip_kind: AbrTipKind = .Computed
+    /// Matching `SampledBrushTip.id` when `tip_kind is .Sampled`.
+    pub sampled_id: str = ""
+    pub diameter: f32 = 24.0f32
+    /// Hardness in `0..=100` (computed tips).
+    pub hardness_pct: f32 = 100.0f32
+    /// Angle in degrees (`-180..=180`).
+    pub angle_deg: f32 = 0.0f32
+    /// Roundness in `0..=100`.
+    pub roundness_pct: f32 = 100.0f32
+    /// Spacing in percent (e.g. `25.0` = 25%).
+    pub spacing_pct: f32 = 25.0f32
+    pub spacing_enabled: bool = true
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+    pub dynamics: BrushDynamics = BrushDynamics {}
+}
+
+/// Converts an `AbrBrush` into a `doc.BrushPreset` metadata entry.
+pub fn AbrBrush.to_doc_preset(b: AbrBrush, id: geom.NodeId, tip_asset: str, texture_asset: str) -> doc.BrushPreset {
+    let kind: doc.BrushKind = if b.tip_kind is .Sampled { .RasterSampled } else { .RasterRound }
+    doc.BrushPreset {
+        id,
+        name: b.name.clone(),
+        kind,
+        size: geom.clamp_f32(finite_f32_or(b.diameter, 24.0f32), 1.0f32, 10_000.0f32),
+        hardness: geom.clamp_f32(finite_f32_or(b.hardness_pct, 100.0f32) / 100.0f32, 0.0f32, 1.0f32),
+        spacing: geom.clamp_f32(finite_f32_or(b.spacing_pct, 25.0f32) / 100.0f32, 0.01f32, 10.0f32),
+        angle_deg: finite_f32_or(b.angle_deg, 0.0f32),
+        roundness: geom.clamp_f32(finite_f32_or(b.roundness_pct, 100.0f32) / 100.0f32, 0.01f32, 1.0f32),
+        tip_asset: tip_asset.clone(),
+        texture_asset: texture_asset.clone(),
+    }
+}
+
+/// Flat node in a v10 `phry` preset-group hierarchy (`parent == -1` for roots).
+@derive(Eq, Show)
+pub struct BrushHierarchyNode {
+    pub parent: i32 = -1i32
+    pub is_group: bool = false
+    pub name: str = ""
+    pub uuid: str = ""
+    pub class_id: str = ""
+}
+
+/// Decoded `.abr` brush library.
+@derive(Eq, Show)
+pub struct AbrSet {
+    pub version: u16 = 6u16
+    pub subversion: u16 = 2u16
+    pub brushes: Vec<AbrBrush> = []
+    pub tips: Vec<SampledBrushTip> = []
+    pub patterns: Vec<PatternEntry> = []
+    pub hierarchy: Vec<BrushHierarchyNode> = []
+    /// Raw `desc` section bytes (v16 descriptor) retained for unmapped dynamics.
+    pub raw_desc: Vec<u8> = []
+    /// Raw `phry` section bytes (v10 hierarchy) retained for lossless round-trip.
+    pub raw_phry: Vec<u8> = []
+    pub issues: Vec<doc.ImportIssue> = []
+}
+
+/// Decodes a sampled tip bitmap (raw or PackBits RLE with `u16` BE row counts)
+/// with strict dimension, overflow, and `ByteBudget` checks.
+priv fn abr_decode_tip_pixels(
+    payload: [u8],
+    width: u64,
+    height: u64,
+    depth: u16,
+    comp: u8,
+    allow_1bit: bool,
+    offset: u64,
+    limits: PresetLimits,
+    mut budget: ByteBudget,
+) -> Result<Vec<u8>, PresetError> {
+    let depth_ok = depth == 8u16 || depth == 16u16 || (allow_1bit && depth == 1u16)
+    if !depth_ok {
+        return .Err(perr(.Malformed, offset, "unsupported .abr tip bit depth $depth"))
+    }
+    if width > limits.max_brush_dim.to_u64() || height > limits.max_brush_dim.to_u64() {
+        return .Err(perr(.LimitExceeded, offset, ".abr brush tip ${width}x${height} exceeds max_brush_dim"))
+    }
+    let row_bytes = match codec_io.plane_row_bytes(width, depth) {
+        .Ok(v) => v
+        .Err(e) => return .Err(perr(.LimitExceeded, offset, e))
+    }
+    let .Some(expected) = codec_io.checked_mul_u64(row_bytes, height) else {
+        return .Err(perr(.LimitExceeded, offset, ".abr brush tip byte size overflow"))
+    }
+    if expected > limits.max_channel_bytes {
+        return .Err(perr(.LimitExceeded, offset, ".abr brush tip exceeds max_channel_bytes"))
+    }
+    if expected == 0u64 {
+        return .Ok([])
+    }
+    // Pre-check minimum wire bytes before charging/allocating.
+    if comp == 0u8 {
+        if payload.len() < expected {
+            return .Err(perr(.Truncated, offset, "truncated raw .abr brush tip"))
+        }
+        return copy_bytes_budgeted(payload[0u64..expected], mut budget, offset, ".abr raw tip")
+    }
+    if comp == 1u8 {
+        let .Some(table_bytes) = codec_io.checked_mul_u64(height, 2u64) else {
+            return .Err(perr(.LimitExceeded, offset, ".abr RLE row table overflow"))
+        }
+        if payload.len() < table_bytes {
+            return .Err(perr(.Truncated, offset, "truncated .abr RLE row table"))
+        }
+        match budget.charge(expected, offset, ".abr RLE tip") {
+            .Ok(_) => {}
+            .Err(e) => return .Err(move e)
+        }
+        return match codec_io.packbits_decode_rows(payload, height, row_bytes, false, .Big, expected) {
+            .Ok(buf) => .Ok(move buf)
+            .Err(e) => {
+                let kind: PresetErrorKind = if str_contains_ascii_ci(e, "truncat") { .Truncated } else { .Malformed }
+                .Err(perr(kind, offset, e))
+            }
+        }
+    }
+    .Err(perr(.Malformed, offset, "unsupported .abr tip compression $comp"))
+}
+
+priv fn parse_abr_v12(data: [u8], ver: u16, limits: PresetLimits) -> Result<AbrSet, PresetError> {
+    let c = match codec_io.BinCursor.at(data, 2u64, .Big) {
+        .Ok(v) => v
+        .Err(e) => return .Err(perr(.Truncated, 2u64, e))
+    }
+    let .Ok(count_u16) = c.read_u16() else {
+        return .Err(perr(.Truncated, 2u64, "truncated .abr v$ver brush count"))
+    }
+    let count = count_u16.to_u64()
+    match check_count_wire(count, limits.max_items.to_u64(), 6u64, c.remaining(), 2u64, ".abr brush") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(move e)
+    }
+    let budget = ByteBudget.new(limits.max_preset_bytes)
+    let brushes: Vec<AbrBrush> = Vec.with_capacity(codec_io.capped_reserve(count, 64u64))
+    let tips: Vec<SampledBrushTip> = []
+    let issues: Vec<doc.ImportIssue> = []
+    let i: u64 = 0u64
+    while i < count {
+        let rec_off = c.pos()
+        let .Ok(btype) = c.read_u16() else {
+            return .Err(perr(.Truncated, rec_off, "truncated .abr brush type"))
+        }
+        let .Ok(size_u32) = c.read_u32() else {
+            return .Err(perr(.Truncated, rec_off + 2u64, "truncated .abr brush size"))
+        }
+        let body_off = c.pos()
+        let sub = match c.sub(size_u32.to_u64()) {
+            .Ok(s) => s
+            .Err(_) => return .Err(perr(.Truncated, body_off, "truncated .abr brush body"))
+        }
+        if btype == 1u16 {
+            let .Ok(_misc) = sub.read_u32() else { return .Err(perr(.Truncated, body_off, "truncated computed brush misc")) }
+            let .Ok(spacing) = sub.read_u16() else { return .Err(perr(.Truncated, body_off, "truncated computed brush spacing")) }
+            let name = if ver == 2u16 {
+                match sub.read_ustring(limits.max_string_units) {
+                    .Ok(u) => u.display_name()
+                    .Err(e) => return .Err(perr(.Truncated, body_off + sub.pos(), e))
+                }
+            } else { "" }
+            let .Ok(diam) = sub.read_u16() else { return .Err(perr(.Truncated, body_off, "truncated computed brush diameter")) }
+            let .Ok(round) = sub.read_u16() else { return .Err(perr(.Truncated, body_off, "truncated computed brush roundness")) }
+            let .Ok(angle) = sub.read_i16() else { return .Err(perr(.Truncated, body_off, "truncated computed brush angle")) }
+            let .Ok(hard) = sub.read_u16() else { return .Err(perr(.Truncated, body_off, "truncated computed brush hardness")) }
+            brushes.push(AbrBrush {
+                name: move name,
+                tip_kind: .Computed,
+                diameter: diam.to_f32(),
+                hardness_pct: geom.clamp_f32(hard.to_f32(), 0.0f32, 100.0f32),
+                angle_deg: angle.to_f32(),
+                roundness_pct: geom.clamp_f32(round.to_f32(), 0.0f32, 100.0f32),
+                spacing_pct: spacing.to_f32(),
+                spacing_enabled: spacing > 0u16,
+            })
+        } else if btype == 2u16 {
+            let .Ok(_misc) = sub.read_u32() else { return .Err(perr(.Truncated, body_off, "truncated sampled brush misc")) }
+            let .Ok(spacing) = sub.read_u16() else { return .Err(perr(.Truncated, body_off, "truncated sampled brush spacing")) }
+            let name = if ver == 2u16 {
+                match sub.read_ustring(limits.max_string_units) {
+                    .Ok(u) => u.display_name()
+                    .Err(e) => return .Err(perr(.Truncated, body_off + sub.pos(), e))
+                }
+            } else { "" }
+            let .Ok(aa) = sub.read_u8() else { return .Err(perr(.Truncated, body_off, "truncated sampled brush aa")) }
+            // short_bounds: i16[4] (8 bytes)
+            if sub.skip(8u64) is .Err {
+                return .Err(perr(.Truncated, body_off, "truncated sampled brush short bounds"))
+            }
+            let .Ok(top) = sub.read_i32() else { return .Err(perr(.Truncated, body_off, "truncated sampled brush bounds")) }
+            let .Ok(left) = sub.read_i32() else { return .Err(perr(.Truncated, body_off, "truncated sampled brush bounds")) }
+            let .Ok(bottom) = sub.read_i32() else { return .Err(perr(.Truncated, body_off, "truncated sampled brush bounds")) }
+            let .Ok(right) = sub.read_i32() else { return .Err(perr(.Truncated, body_off, "truncated sampled brush bounds")) }
+            let (w, h) = match codec_io.checked_rect_dims(top, left, bottom, right) {
+                .Ok(d) => d
+                .Err(e) => return .Err(perr(.Malformed, body_off, e))
+            }
+            let .Ok(depth) = sub.read_u16() else { return .Err(perr(.Truncated, body_off, "truncated sampled brush depth")) }
+            let .Ok(comp) = sub.read_u8() else { return .Err(perr(.Truncated, body_off, "truncated sampled brush compression")) }
+            let pix_off = body_off + sub.pos()
+            let rem = sub.remaining()
+            let .Ok(payload) = sub.read_bytes(rem) else {
+                return .Err(perr(.Truncated, pix_off, "truncated sampled brush payload"))
+            }
+            let pix = match abr_decode_tip_pixels(payload, w, h, depth, comp, true, pix_off, limits, mut budget) {
+                .Ok(v) => v
+                .Err(e) => return .Err(move e)
+            }
+            let tip_id = "v$ver-$i"
+            let diam = if w > h { w.to_f32() } else { h.to_f32() }
+            tips.push(SampledBrushTip {
+                id: tip_id.clone(),
+                top,
+                left,
+                width: w.to_u32(),
+                height: h.to_u32(),
+                depth,
+                compression: comp,
+                antialias: aa != 0u8,
+                data: move pix,
+            })
+            brushes.push(AbrBrush {
+                name: move name,
+                tip_kind: .Sampled,
+                sampled_id: move tip_id,
+                diameter: diam,
+                spacing_pct: spacing.to_f32(),
+                spacing_enabled: spacing > 0u16,
+            })
+        } else {
+            issues.push(make_issue_arg(.Skipped, "abr.unknown_brush_type", "abr", "$btype"))
+        }
+        i += 1u64
+    }
+    .Ok(AbrSet {
+        version: ver,
+        subversion: 0u16,
+        brushes: move brushes,
+        tips: move tips,
+        issues: move issues,
+    })
+}
+
+priv fn abr_parse_samp(
+    sec_bytes: [u8],
+    sec_off: u64,
+    subver: u16,
+    limits: PresetLimits,
+    mut budget: ByteBudget,
+    mut tips: Vec<SampledBrushTip>,
+) -> Result<(), PresetError> {
+    // B-M26: skip 10 bytes (subver == 1) or 264 bytes (subver == 2) AFTER the id.
+    let skip_after_id: u64 = if subver == 1u16 { 10u64 } else { 264u64 }
+    let c = codec_io.BinCursor.be(sec_bytes)
+    while c.remaining() >= 4u64 {
+        let item_off = c.pos()
+        let .Ok(item_len_u32) = c.read_u32() else {
+            return .Err(perr(.Truncated, sec_off + item_off, "truncated .abr samp item length"))
+        }
+        let item_len = item_len_u32.to_u64()
+        if item_len == 0u64 {
+            if c.remaining() == 0u64 { break }
+            return .Err(perr(.Malformed, sec_off + item_off, "zero-length .abr samp item"))
+        }
+        if tips.len() >= limits.max_items.to_u64() {
+            return .Err(perr(.LimitExceeded, sec_off + item_off, ".abr sampled tip count exceeds limit"))
+        }
+        let body_off = sec_off + c.pos()
+        let item = match c.sub(item_len) {
+            .Ok(s) => s
+            .Err(_) => return .Err(perr(.Truncated, body_off, "truncated .abr samp item body"))
+        }
+        let pad = codec_io.pad_len_u64(item_len, 4u64)
+        match skip_align_pad_eof_ok(mut c, pad) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(move e)
+        }
+        // Unpadded Pascal string (typically 1 + 36 = 37 bytes UUID).
+        let id_raw = match item.read_pascal_latin1(1u64) {
+            .Ok(s) => s
+            .Err(e) => return .Err(perr(.Truncated, body_off, e))
+        }
+        let id = codec_io.sanitize_display_name(codec_io.strip_trailing_nuls(id_raw))
+        // Skip 10 (subver 1) or 264 (subver 2) bytes strictly AFTER id (B-M26).
+        if item.skip(skip_after_id) is .Err {
+            return .Err(perr(.Truncated, body_off + item.pos(), "truncated .abr samp header after id"))
+        }
+        let .Ok(top) = item.read_i32() else { return .Err(perr(.Truncated, body_off + item.pos(), "truncated .abr samp bounds")) }
+        let .Ok(left) = item.read_i32() else { return .Err(perr(.Truncated, body_off + item.pos(), "truncated .abr samp bounds")) }
+        let .Ok(bottom) = item.read_i32() else { return .Err(perr(.Truncated, body_off + item.pos(), "truncated .abr samp bounds")) }
+        let .Ok(right) = item.read_i32() else { return .Err(perr(.Truncated, body_off + item.pos(), "truncated .abr samp bounds")) }
+        let (w, h) = match codec_io.checked_rect_dims(top, left, bottom, right) {
+            .Ok(d) => d
+            .Err(e) => return .Err(perr(.Malformed, body_off + item.pos(), e))
+        }
+        let .Ok(depth) = item.read_u16() else { return .Err(perr(.Truncated, body_off + item.pos(), "truncated .abr samp depth")) }
+        let .Ok(comp) = item.read_u8() else { return .Err(perr(.Truncated, body_off + item.pos(), "truncated .abr samp compression")) }
+        let pix_off = body_off + item.pos()
+        let rem = item.remaining()
+        let .Ok(payload) = item.read_bytes(rem) else {
+            return .Err(perr(.Truncated, pix_off, "truncated .abr samp pixels"))
+        }
+        let pix = match abr_decode_tip_pixels(payload, w, h, depth, comp, false, pix_off, limits, mut budget) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        tips.push(SampledBrushTip {
+            id: move id,
+            top,
+            left,
+            width: w.to_u32(),
+            height: h.to_u32(),
+            depth,
+            compression: comp,
+            antialias: true,
+            data: move pix,
+        })
+    }
+    .Ok(())
+}
+
+priv fn abr_read_jitter(a: codec_io.DescArena, obj: codec_io.DescId, key: str) -> BrushJitter {
+    let .Some(id) = a.get(obj, key) else { return BrushJitter {} }
+    BrushJitter {
+        control: a.get_i32(id, "bVTy") ?? 0i32,
+        jitter_pct: finite_f64_or(desc_get_num(a, id, "jitter") ?? 0.0, 0.0).to_f32(),
+        minimum_pct: finite_f64_or(desc_get_num(a, id, "Mnm ") ?? 0.0, 0.0).to_f32(),
+    }
+}
+
+priv fn abr_parse_desc(
+    sec_bytes: [u8],
+    sec_off: u64,
+    limits: PresetLimits,
+    mut budget: ByteBudget,
+    mut brushes: Vec<AbrBrush>,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<(), PresetError> {
+    let caps = limits.to_desc_caps(budget.remaining())
+    let (a, root, _end) = match codec_io.desc_read_v16(sec_bytes, 0u64, caps, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(perr(.Malformed, sec_off, "invalid .abr desc section: $e"))
+    }
+    let .Some(list_id) = a.get(root, "Brsh") else {
+        return .Err(perr(.Malformed, sec_off, ".abr desc section missing 'Brsh' list"))
+    }
+    let .Some((first, len)) = desc_list_span(a, list_id) else {
+        return .Err(perr(.Malformed, sec_off, ".abr desc 'Brsh' is not a list"))
+    }
+    if len > limits.max_items.to_u64() || brushes.len() > limits.max_items.to_u64() - len {
+        return .Err(perr(.LimitExceeded, sec_off, ".abr brush preset count exceeds limit"))
+    }
+    let i: u64 = 0u64
+    while i < len {
+        let item = a.list_items[first + i]
+        let name = match a.get_text(item, "Nm  ") {
+            .Some(s) => codec_io.sanitize_display_name(codec_io.strip_trailing_nuls(s))
+            .None => ""
+        }
+        let tip_kind: AbrTipKind = .Computed
+        let sampled_id = ""
+        let diameter = 24.0f32
+        let hardness = 100.0f32
+        let angle = 0.0f32
+        let roundness = 100.0f32
+        let spacing = 25.0f32
+        let spacing_en = true
+        let flip_x = false
+        let flip_y = false
+        if a.get(item, "Brsh") is .Some(bo) {
+            let cls = desc_class_id(a, bo) ?? ""
+            if cls == "computedBrush" {
+                tip_kind = .Computed
+            } else if cls == "sampledBrush" {
+                tip_kind = .Sampled
+            } else {
+                tip_kind = .Other
+                issues.push(make_issue_arg(.Approx, "abr.unknown_tip_class", "desc", cls))
+            }
+            diameter = finite_f64_or(desc_get_num(a, bo, "Dmtr") ?? 24.0, 24.0).to_f32()
+            hardness = clamp_f64(desc_get_num(a, bo, "Hrdn") ?? 100.0, 0.0, 100.0).to_f32()
+            angle = finite_f64_or(desc_get_num(a, bo, "Angl") ?? 0.0, 0.0).to_f32()
+            roundness = clamp_f64(desc_get_num(a, bo, "Rndn") ?? 100.0, 0.0, 100.0).to_f32()
+            spacing = clamp_f64(desc_get_num(a, bo, "Spcn") ?? 25.0, 0.0, 1000.0).to_f32()
+            spacing_en = a.get_bool(bo, "Intr") ?? true
+            flip_x = a.get_bool(bo, "flipX") ?? false
+            flip_y = a.get_bool(bo, "flipY") ?? false
+            if a.get_text(bo, "sampledData") is .Some(sd) {
+                sampled_id = codec_io.sanitize_display_name(codec_io.strip_trailing_nuls(sd))
+            }
+        }
+        // B-M26: Wtdg, Nose, 'Rpt ', and dualBrush.useDualBrush!
+        let dyn = BrushDynamics {}
+        dyn.use_tip_dynamics = a.get_bool(item, "useTipDynamics") ?? false
+        dyn.use_scatter = a.get_bool(item, "useScatter") ?? false
+        dyn.use_texture = a.get_bool(item, "useTexture") ?? false
+        dyn.use_color_dynamics = a.get_bool(item, "useColorDynamics") ?? false
+        dyn.use_paint_dynamics = a.get_bool(item, "usePaintDynamics") ?? false
+        dyn.use_brush_pose = a.get_bool(item, "useBrushPose") ?? false
+        dyn.use_smoothing = match a.get_bool(item, "Smth") {
+            .Some(v) => v
+            .None => a.get_bool(item, "useSmoothing") ?? false
+        }
+        dyn.wet_edges = a.get_bool(item, "Wtdg") ?? false
+        dyn.noise = a.get_bool(item, "Nose") ?? false
+        dyn.repeat = a.get_bool(item, "Rpt ") ?? false
+        dyn.protect_texture = a.get_bool(item, "protectTexture") ?? false
+        dyn.both_axes = a.get_bool(item, "bothAxes") ?? false
+        dyn.flip_x_jitter = a.get_bool(item, "flipXJitter") ?? false
+        dyn.flip_y_jitter = a.get_bool(item, "flipYJitter") ?? false
+        dyn.count = finite_f64_or(desc_get_num(a, item, "Cnt ") ?? 1.0, 1.0).to_f32()
+        dyn.size_jitter = abr_read_jitter(a, item, "szVr")
+        if desc_get_num(a, item, "minimumDiameter") is .Some(md) {
+            dyn.size_jitter.minimum_pct = md.to_f32()
+        }
+        dyn.angle_jitter = abr_read_jitter(a, item, "angleDynamics")
+        dyn.roundness_jitter = abr_read_jitter(a, item, "roundnessDynamics")
+        if desc_get_num(a, item, "minimumRoundness") is .Some(mr) {
+            dyn.roundness_jitter.minimum_pct = mr.to_f32()
+        }
+        dyn.scatter_jitter = abr_read_jitter(a, item, "scatterDynamics")
+        dyn.opacity_jitter = abr_read_jitter(a, item, "opVr")
+        dyn.flow_jitter = abr_read_jitter(a, item, "prVr")
+        if a.get(item, "Txtr") is .Some(tx) {
+            if a.get_text(tx, "Idnt") is .Some(tid) {
+                dyn.texture_id = codec_io.sanitize_display_name(codec_io.strip_trailing_nuls(tid))
+            }
+            if a.get_text(tx, "Nm  ") is .Some(tnm) {
+                dyn.texture_name = codec_io.sanitize_display_name(codec_io.strip_trailing_nuls(tnm))
+            }
+        }
+        dyn.texture_scale_pct = finite_f64_or(desc_get_num(a, item, "Scl ") ?? 100.0, 100.0).to_f32()
+        dyn.texture_depth_pct = finite_f64_or(desc_get_num(a, item, "textureDepth") ?? 100.0, 100.0).to_f32()
+        dyn.texture_invert = a.get_bool(item, "InvT") ?? false
+        if a.get(item, "dualBrush") is .Some(db) {
+            dyn.use_dual_brush = a.get_bool(db, "useDualBrush") ?? false
+            if a.get_enum_val(db, "BlnM") is .Some(bm) {
+                dyn.dual_brush_blend = blend_mode_from_desc(bm)
+            }
+            if a.get(db, "Brsh") is .Some(dbb) {
+                if a.get_text(dbb, "sampledData") is .Some(sd) {
+                    dyn.dual_brush_id = codec_io.sanitize_display_name(codec_io.strip_trailing_nuls(sd))
+                }
+            }
+        }
+        dyn.hue_jitter_pct = finite_f64_or(desc_get_num(a, item, "H   ") ?? 0.0, 0.0).to_f32()
+        dyn.sat_jitter_pct = finite_f64_or(desc_get_num(a, item, "Strt") ?? 0.0, 0.0).to_f32()
+        dyn.brightness_jitter_pct = finite_f64_or(desc_get_num(a, item, "Brgh") ?? 0.0, 0.0).to_f32()
+        dyn.purity_pct = finite_f64_or(desc_get_num(a, item, "purity") ?? 0.0, 0.0).to_f32()
+
+        brushes.push(AbrBrush {
+            name: move name,
+            tip_kind,
+            sampled_id: move sampled_id,
+            diameter,
+            hardness_pct: hardness,
+            angle_deg: angle,
+            roundness_pct: roundness,
+            spacing_pct: spacing,
+            spacing_enabled: spacing_en,
+            flip_x,
+            flip_y,
+            dynamics: move dyn,
+        })
+        i += 1u64
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+priv struct PhryFrame {
+    id: codec_io.DescId
+    parent: i32
+    depth: u32
+}
+
+/// Strictly iterative parser for `.abr` v10 `phry` (preset hierarchy) section.
+priv fn abr_parse_phry(
+    sec_bytes: [u8],
+    sec_off: u64,
+    limits: PresetLimits,
+    remaining_bytes: u64,
+    mut out: Vec<BrushHierarchyNode>,
+) -> Result<(), PresetError> {
+    let caps = limits.to_desc_caps(remaining_bytes)
+    let (a, root, _end) = match codec_io.desc_read_v16(sec_bytes, 0u64, caps, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(perr(.Malformed, sec_off, "invalid .abr phry section: $e"))
+    }
+    let .Some(hlist) = a.get(root, "hierarchy") else { return .Ok(()) }
+    let .Some((rf, rl)) = desc_list_span(a, hlist) else { return .Ok(()) }
+    let stack: Vec<PhryFrame> = []
+    let max_nodes = limits.max_items.to_u64() * 2u64
+    // Push in reverse so pre-order matches file order.
+    let k = rl
+    while k > 0u64 {
+        k -= 1u64
+        if stack.len() >= max_nodes {
+            return .Err(perr(.LimitExceeded, sec_off, ".abr phry node count exceeds limit"))
+        }
+        stack.push(PhryFrame { id: a.list_items[rf + k], parent: -1i32, depth: 1u32 })
+    }
+    while !stack.is_empty() {
+        let fr = stack.pop() catch { std.NotFound { .. } => break }
+        if fr.depth > limits.max_desc_depth {
+            return .Err(perr(.LimitExceeded, sec_off, ".abr phry nesting depth exceeds limit"))
+        }
+        if out.len() >= max_nodes {
+            return .Err(perr(.LimitExceeded, sec_off, ".abr phry node count exceeds limit"))
+        }
+        let cls = desc_class_id(a, fr.id) ?? ""
+        let nm = match a.get_text(fr.id, "Nm  ") {
+            .Some(s) => codec_io.sanitize_display_name(codec_io.strip_trailing_nuls(s))
+            .None => ""
+        }
+        let uuid = match a.get_text(fr.id, "zuid") {
+            .Some(s) => codec_io.sanitize_display_name(codec_io.strip_trailing_nuls(s))
+            .None => ""
+        }
+        let children_opt: Option<(u64, u64)> = match a.get(fr.id, "children") {
+            .Some(cid) => desc_list_span(a, cid)
+            .None => .None
+        }
+        let is_group = cls == "presetGroup" || cls == "group" || children_opt.is_some()
+        let my_idx = out.len().to_i32()
+        out.push(BrushHierarchyNode {
+            parent: fr.parent,
+            is_group,
+            name: move nm,
+            uuid: move uuid,
+            class_id: move cls,
+        })
+        if children_opt is .Some((cf, cl)) {
+            let j = cl
+            while j > 0u64 {
+                j -= 1u64
+                if stack.len() + out.len() > max_nodes {
+                    return .Err(perr(.LimitExceeded, sec_off, ".abr phry node count exceeds limit"))
+                }
+                stack.push(PhryFrame { id: a.list_items[cf + j], parent: my_idx, depth: fr.depth + 1u32 })
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Parses an `.abr` brush preset file (versions `1`, `2`, `6`, `7`, `9`, `10`).
+pub fn parse_abr(data: [u8], limits: PresetLimits = PresetLimits.for_target()) -> Result<AbrSet, PresetError> {
+    match check_input_size(data.len(), limits.max_preset_bytes, ".abr") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(move e)
+    }
+    if data.len() < 4u64 {
+        return .Err(perr(.Truncated, 0u64, ".abr header shorter than 4 bytes"))
+    }
+    let ver = std.bytes.load_u16_be(data, 0u64)
+    if ver == 1u16 || ver == 2u16 {
+        return parse_abr_v12(data, ver, limits)
+    }
+    if ver != 6u16 && ver != 7u16 && ver != 9u16 && ver != 10u16 {
+        return .Err(perr(.UnsupportedVersion, 0u64, "unsupported .abr version $ver (expected 1, 2, 6, 7, 9, or 10)"))
+    }
+    let subver = std.bytes.load_u16_be(data, 2u64)
+    if subver != 1u16 && subver != 2u16 {
+        return .Err(perr(.UnsupportedVersion, 2u64, "unsupported .abr subversion $subver (expected 1 or 2)"))
+    }
+    let c = match codec_io.BinCursor.at(data, 4u64, .Big) {
+        .Ok(v) => v
+        .Err(e) => return .Err(perr(.Truncated, 4u64, e))
+    }
+    let budget = ByteBudget.new(limits.max_preset_bytes)
+    let brushes: Vec<AbrBrush> = []
+    let tips: Vec<SampledBrushTip> = []
+    let patterns: Vec<PatternEntry> = []
+    let hierarchy: Vec<BrushHierarchyNode> = []
+    let raw_desc: Vec<u8> = []
+    let raw_phry: Vec<u8> = []
+    let issues: Vec<doc.ImportIssue> = []
+    let sections_seen: u32 = 0u32
+    while c.remaining() > 0u64 {
+        if c.remaining() < 12u64 {
+            // Tolerate up to 3 trailing zero alignment bytes only.
+            if c.remaining() <= 3u64 {
+                let rem = c.remaining()
+                let tpos = c.pos()
+                let .Ok(tail) = c.read_bytes(rem) else { break }
+                let ti: u64 = 0u64
+                while ti < tail.len() {
+                    if tail[ti] != 0u8 {
+                        return .Err(perr(.Truncated, tpos, "non-zero trailing bytes in .abr"))
+                    }
+                    ti += 1u64
+                }
+                break
+            }
+            return .Err(perr(.Truncated, c.pos(), "truncated .abr 8BIM section header"))
+        }
+        sections_seen += 1u32
+        if sections_seen > 256u32 {
+            return .Err(perr(.LimitExceeded, c.pos(), ".abr section count exceeds limit"))
+        }
+        let hdr_off = c.pos()
+        let .Ok(sig) = c.read_raw4() else { return .Err(perr(.Truncated, hdr_off, "truncated .abr section sig")) }
+        if !codec_io.fourcc_eq(sig, "8BIM") {
+            return .Err(perr(.BadMagic, hdr_off, "expected '8BIM' section signature in .abr"))
+        }
+        let .Ok(tag) = c.read_raw4() else { return .Err(perr(.Truncated, hdr_off + 4u64, "truncated .abr section tag")) }
+        let .Ok(sec_len_u32) = c.read_u32() else { return .Err(perr(.Truncated, hdr_off + 8u64, "truncated .abr section len")) }
+        let sec_len = sec_len_u32.to_u64()
+        let sec_off = c.pos()
+        let .Ok(sec_bytes) = c.read_bytes(sec_len) else {
+            return .Err(perr(.Truncated, sec_off, "truncated .abr section body"))
+        }
+        let pad = codec_io.pad_len_u64(sec_len, 4u64)
+        match skip_align_pad_eof_ok(mut c, pad) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(move e)
+        }
+        if codec_io.fourcc_eq(tag, "samp") {
+            match abr_parse_samp(sec_bytes, sec_off, subver, limits, mut budget, mut tips) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(move e)
+            }
+        } else if codec_io.fourcc_eq(tag, "patt") {
+            let mut_pats = match read_patt_block(sec_bytes, sec_off, limits, mut budget) {
+                .Ok(v) => v
+                .Err(e) => return .Err(move e)
+            }
+            if mut_pats.len() > limits.max_items.to_u64() - patterns.len() {
+                return .Err(perr(.LimitExceeded, sec_off, ".abr pattern count exceeds limit"))
+            }
+            patterns.append_move(move mut_pats)
+        } else if codec_io.fourcc_eq(tag, "desc") {
+            raw_desc = match copy_bytes_budgeted(sec_bytes, mut budget, sec_off, ".abr desc") {
+                .Ok(v) => v
+                .Err(e) => return .Err(move e)
+            }
+            match abr_parse_desc(sec_bytes, sec_off, limits, mut budget, mut brushes, mut issues) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(move e)
+            }
+        } else if codec_io.fourcc_eq(tag, "phry") {
+            raw_phry = match copy_bytes_budgeted(sec_bytes, mut budget, sec_off, ".abr phry") {
+                .Ok(v) => v
+                .Err(e) => return .Err(move e)
+            }
+            match abr_parse_phry(sec_bytes, sec_off, limits, budget.remaining(), mut hierarchy) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(move e)
+            }
+        } else {
+            issues.push(make_issue(.Info, "abr.unknown_section", codec_io.fourcc_to_str_lossy(tag)))
+        }
+    }
+    .Ok(AbrSet {
+        version: ver,
+        subversion: subver,
+        brushes: move brushes,
+        tips: move tips,
+        patterns: move patterns,
+        hierarchy: move hierarchy,
+        raw_desc: move raw_desc,
+        raw_phry: move raw_phry,
+        issues: move issues,
+    })
+}
+
+priv fn abr_write_section(mut w: codec_io.BinWriter, tag: str, body: [u8]) -> Result<(), PresetError> {
+    if body.len() > codec_io.U32_MAX_U64 {
+        return .Err(perr(.LimitExceeded, w.len(), ".abr section exceeds u32 length"))
+    }
+    w.write_raw4(tag4("8BIM"))
+    w.write_raw4(tag4(tag))
+    w.write_u32(body.len().to_u32())
+    let start = w.len()
+    w.write_bytes(body)
+    match w.pad_from(start, 4u64) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(perr(.EncodeError, w.len(), e))
+    }
+}
+
+priv fn abr_push_jitter(mut a: codec_io.DescArena, j: BrushJitter) -> codec_io.DescId {
+    let bv = a.push_long(j.control)
+    let jv = a.push_unit_float(tag4("#Prc"), finite_f32_or(j.jitter_pct, 0.0f32).to_f64())
+    let mv = a.push_unit_float(tag4("#Prc"), finite_f32_or(j.minimum_pct, 0.0f32).to_f64())
+    let es: Vec<codec_io.DescEntry> = [
+        codec_io.DescEntry { key: codec_io.DescKey.fourcc("bVTy"), val: bv },
+        codec_io.DescEntry { key: codec_io.DescKey.ident("jitter"), val: jv },
+        codec_io.DescEntry { key: codec_io.DescKey.fourcc("Mnm "), val: mv },
+    ]
+    a.push_obj("", false, codec_io.DescKey.fourcc("brVr"), move es)
+}
+
+priv fn abr_build_desc(brushes: [AbrBrush]) -> Result<Vec<u8>, PresetError> {
+    let a = codec_io.DescArena.new()
+    let items: Vec<codec_io.DescId> = Vec.with_capacity(brushes.len())
+    let i: u64 = 0u64
+    while i < brushes.len() {
+        let b = brushes[i]
+        let be: Vec<codec_io.DescEntry> = []
+        let dmtr = a.push_unit_float(tag4("#Pxl"), finite_f32_or(b.diameter, 24.0f32).to_f64())
+        let angl = a.push_unit_float(tag4("#Ang"), finite_f32_or(b.angle_deg, 0.0f32).to_f64())
+        let rndn = a.push_unit_float(tag4("#Prc"), clamp_f64(b.roundness_pct.to_f64(), 0.0, 100.0))
+        let spcn = a.push_unit_float(tag4("#Prc"), clamp_f64(b.spacing_pct.to_f64(), 0.0, 1000.0))
+        let intr = a.push_bool(b.spacing_enabled)
+        let fx = a.push_bool(b.flip_x)
+        let fy = a.push_bool(b.flip_y)
+        be.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Dmtr"), val: dmtr })
+        if b.tip_kind is .Computed {
+            let hrdn = a.push_unit_float(tag4("#Prc"), clamp_f64(b.hardness_pct.to_f64(), 0.0, 100.0))
+            be.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Hrdn"), val: hrdn })
+        }
+        be.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Angl"), val: angl })
+        be.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Rndn"), val: rndn })
+        be.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Spcn"), val: spcn })
+        be.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Intr"), val: intr })
+        be.push(codec_io.DescEntry { key: codec_io.DescKey.ident("flipX"), val: fx })
+        be.push(codec_io.DescEntry { key: codec_io.DescKey.ident("flipY"), val: fy })
+        let cls_name = if b.tip_kind is .Sampled {
+            let sd = a.push_text(b.sampled_id, true)
+            be.push(codec_io.DescEntry { key: codec_io.DescKey.ident("sampledData"), val: sd })
+            "sampledBrush"
+        } else {
+            "computedBrush"
+        }
+        let brsh_obj = a.push_obj("", false, codec_io.DescKey.ident(cls_name), move be)
+
+        let d = b.dynamics
+        let pe: Vec<codec_io.DescEntry> = []
+        let nm = a.push_text(b.name, true)
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Nm  "), val: nm })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Brsh"), val: brsh_obj })
+        let utd = a.push_bool(d.use_tip_dynamics)
+        let usc = a.push_bool(d.use_scatter)
+        let utx = a.push_bool(d.use_texture)
+        let ucd = a.push_bool(d.use_color_dynamics)
+        let upd = a.push_bool(d.use_paint_dynamics)
+        let ubp = a.push_bool(d.use_brush_pose)
+        let smt = a.push_bool(d.use_smoothing)
+        // B-M26 canonical keys: Wtdg, Nose, 'Rpt ', dualBrush.useDualBrush.
+        let wtdg = a.push_bool(d.wet_edges)
+        let nose = a.push_bool(d.noise)
+        let rpt = a.push_bool(d.repeat)
+        let ptx = a.push_bool(d.protect_texture)
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.ident("useTipDynamics"), val: utd })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.ident("useScatter"), val: usc })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.ident("useTexture"), val: utx })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.ident("useColorDynamics"), val: ucd })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.ident("usePaintDynamics"), val: upd })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.ident("useBrushPose"), val: ubp })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Smth"), val: smt })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Wtdg"), val: wtdg })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Nose"), val: nose })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Rpt "), val: rpt })
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.ident("protectTexture"), val: ptx })
+        if d.use_tip_dynamics {
+            let sz = abr_push_jitter(mut a, d.size_jitter)
+            let aj = abr_push_jitter(mut a, d.angle_jitter)
+            let rj = abr_push_jitter(mut a, d.roundness_jitter)
+            pe.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("szVr"), val: sz })
+            pe.push(codec_io.DescEntry { key: codec_io.DescKey.ident("angleDynamics"), val: aj })
+            pe.push(codec_io.DescEntry { key: codec_io.DescKey.ident("roundnessDynamics"), val: rj })
+        }
+        if d.use_texture && !d.texture_id.is_empty() {
+            let tnm = a.push_text(d.texture_name, true)
+            let tid = a.push_text(d.texture_id, true)
+            let tx = a.push_obj("", false, codec_io.DescKey.fourcc("Ptrn"), [
+                codec_io.DescEntry { key: codec_io.DescKey.fourcc("Nm  "), val: tnm },
+                codec_io.DescEntry { key: codec_io.DescKey.fourcc("Idnt"), val: tid },
+            ])
+            pe.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Txtr"), val: tx })
+        }
+        let udb = a.push_bool(d.use_dual_brush)
+        let dbe: Vec<codec_io.DescEntry> = [
+            codec_io.DescEntry { key: codec_io.DescKey.ident("useDualBrush"), val: udb },
+        ]
+        if d.use_dual_brush {
+            let bm = a.push_enum(codec_io.DescKey.fourcc("BlnM"), blend_mode_to_desc_key(d.dual_brush_blend))
+            dbe.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("BlnM"), val: bm })
+            if !d.dual_brush_id.is_empty() {
+                let dsd = a.push_text(d.dual_brush_id, true)
+                let dbb = a.push_obj("", false, codec_io.DescKey.ident("sampledBrush"), [
+                    codec_io.DescEntry { key: codec_io.DescKey.ident("sampledData"), val: dsd },
+                ])
+                dbe.push(codec_io.DescEntry { key: codec_io.DescKey.fourcc("Brsh"), val: dbb })
+            }
+        }
+        let db_obj = a.push_obj("", false, codec_io.DescKey.ident("dualBrush"), move dbe)
+        pe.push(codec_io.DescEntry { key: codec_io.DescKey.ident("dualBrush"), val: db_obj })
+
+        items.push(a.push_obj("", false, codec_io.DescKey.ident("brushPreset"), move pe))
+        i += 1u64
+    }
+    let list = a.push_list(items.view_of())
+    let root = a.push_obj("", false, codec_io.DescKey.fourcc("null"), [
+        codec_io.DescEntry { key: codec_io.DescKey.fourcc("Brsh"), val: list },
+    ])
+    let out: Vec<u8> = []
+    match codec_io.desc_write_v16(a, root, false, mut out) {
+        .Ok(_) => .Ok(move out)
+        .Err(e) => .Err(perr(.EncodeError, 0u64, e))
+    }
+}
+
+/// Encodes an `AbrSet` as `.abr` v6/v7/v9/v10 with explicit `subversion` (`1` or `2`).
+/// Uses `raw_desc` verbatim when non-empty and `preserve_raw_desc` is `true`;
+/// otherwise synthesizes a clean v16 `desc` with canonical B-M26 keys.
+pub fn write_abr_version(
+    set: AbrSet,
+    version: u16,
+    subversion: u16,
+    preserve_raw_desc: bool,
+    limits: PresetLimits = PresetLimits.for_target(),
+) -> Result<Vec<u8>, PresetError> {
+    if version != 6u16 && version != 7u16 && version != 9u16 && version != 10u16 {
+        return .Err(perr(.UnsupportedVersion, 0u64, "write_abr supports versions 6, 7, 9, or 10"))
+    }
+    if subversion != 1u16 && subversion != 2u16 {
+        return .Err(perr(.UnsupportedVersion, 0u64, "write_abr supports subversion 1 or 2"))
+    }
+    if set.tips.len() > limits.max_items.to_u64()
+        || set.brushes.len() > limits.max_items.to_u64()
+        || set.patterns.len() > limits.max_items.to_u64()
+    {
+        return .Err(perr(.LimitExceeded, 0u64, ".abr item count exceeds limit"))
+    }
+    let w = codec_io.BinWriter.with_limit(.Big, limits.max_preset_bytes)
+    w.write_u16(version)
+    w.write_u16(subversion)
+
+    if !set.tips.is_empty() {
+        let skip_after_id: u64 = if subversion == 1u16 { 10u64 } else { 264u64 }
+        let sw = codec_io.BinWriter.with_limit(.Big, limits.max_preset_bytes)
+        let i: u64 = 0u64
+        while i < set.tips.len() {
+            let t = set.tips[i]
+            if t.depth != 8u16 && t.depth != 16u16 {
+                return .Err(perr(.EncodeError, 0u64, ".abr v6+ tips must be 8- or 16-bit"))
+            }
+            if t.width > limits.max_brush_dim || t.height > limits.max_brush_dim {
+                return .Err(perr(.LimitExceeded, 0u64, ".abr tip exceeds max_brush_dim"))
+            }
+            if t.id.len() > 255u64 {
+                return .Err(perr(.EncodeError, 0u64, ".abr tip ID exceeds 255 bytes"))
+            }
+            let row_bytes = match codec_io.plane_row_bytes(t.width.to_u64(), t.depth) {
+                .Ok(v) => v
+                .Err(e) => return .Err(perr(.EncodeError, 0u64, e))
+            }
+            let .Some(expected) = codec_io.checked_mul_u64(row_bytes, t.height.to_u64()) else {
+                return .Err(perr(.LimitExceeded, 0u64, ".abr tip byte size overflow"))
+            }
+            if t.data.len() != expected {
+                return .Err(perr(.EncodeError, 0u64, ".abr tip data length mismatch"))
+            }
+            let bottom_i64 = t.top.to_i64() + t.height.to_i64()
+            let right_i64 = t.left.to_i64() + t.width.to_i64()
+            if bottom_i64 > 2147483647i64 || right_i64 > 2147483647i64 {
+                return .Err(perr(.EncodeError, 0u64, ".abr tip bounds overflow i32"))
+            }
+            let len_pos = sw.len()
+            sw.write_u32(0u32)
+            let start = sw.len()
+            match sw.write_pascal_str(t.id, 1u64) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(perr(.EncodeError, sw.len(), e))
+            }
+            sw.write_zeros(skip_after_id)
+            sw.write_i32(t.top)
+            sw.write_i32(t.left)
+            sw.write_i32(bottom_i64.to_i32())
+            sw.write_i32(right_i64.to_i32())
+            sw.write_u16(t.depth)
+            let use_rle = t.compression == 1u8 && t.height > 0u32 && row_bytes <= 32_768u64
+            if use_rle {
+                sw.write_u8(1u8)
+                let table_pos = sw.len()
+                sw.write_zeros(t.height.to_u64() * 2u64)
+                let r: u64 = 0u64
+                while r < t.height.to_u64() {
+                    let row_src = t.data.view_range(r * row_bytes, (r + 1u64) * row_bytes)
+                    let enc: Vec<u8> = []
+                    let elen = codec_io.packbits_encode_into(row_src, mut enc)
+                    if elen > codec_io.U16_MAX_U64 {
+                        return .Err(perr(.EncodeError, sw.len(), ".abr RLE row exceeds u16"))
+                    }
+                    match sw.patch_u16(table_pos + r * 2u64, elen.to_u16()) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(perr(.EncodeError, sw.len(), e))
+                    }
+                    sw.write_bytes(enc.view_of())
+                    r += 1u64
+                }
+            } else {
+                sw.write_u8(0u8)
+                sw.write_bytes(t.data.view_of())
+            }
+            let item_len = sw.len() - start
+            if item_len > codec_io.U32_MAX_U64 {
+                return .Err(perr(.LimitExceeded, len_pos, ".abr samp item exceeds u32"))
+            }
+            match sw.patch_u32(len_pos, item_len.to_u32()) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(perr(.EncodeError, len_pos, e))
+            }
+            match sw.pad_from(start, 4u64) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(perr(.EncodeError, sw.len(), e))
+            }
+            i += 1u64
+        }
+        let samp_bytes = match sw.finish() {
+            .Ok(v) => v
+            .Err(e) => return .Err(perr(.LimitExceeded, 0u64, e))
+        }
+        match abr_write_section(mut w, "samp", samp_bytes.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(move e)
+        }
+    }
+
+    if !set.patterns.is_empty() {
+        let pw = codec_io.BinWriter.with_limit(.Big, limits.max_preset_bytes)
+        match write_patt_block(set.patterns.view_of(), mut pw) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(move e)
+        }
+        let pbytes = match pw.finish() {
+            .Ok(v) => v
+            .Err(e) => return .Err(perr(.LimitExceeded, 0u64, e))
+        }
+        match abr_write_section(mut w, "patt", pbytes.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(move e)
+        }
+    }
+
+    if preserve_raw_desc && !set.raw_desc.is_empty() {
+        match abr_write_section(mut w, "desc", set.raw_desc.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(move e)
+        }
+    } else if !set.brushes.is_empty() {
+        let dbytes = match abr_build_desc(set.brushes.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        match abr_write_section(mut w, "desc", dbytes.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(move e)
+        }
+    }
+
+    if version == 10u16 && !set.raw_phry.is_empty() {
+        match abr_write_section(mut w, "phry", set.raw_phry.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(move e)
+        }
+    }
+
+    match w.finish() {
+        .Ok(v) => .Ok(move v)
+        .Err(e) => .Err(perr(.LimitExceeded, 0u64, e))
+    }
+}
+
+/// Encodes an `AbrSet` as `.abr` v6.2 (or v10.2 when `set.version == 10`).
+pub fn write_abr(set: AbrSet, limits: PresetLimits = PresetLimits.for_target()) -> Result<Vec<u8>, PresetError> {
+    let ver = if set.version == 10u16 { 10u16 } else { 6u16 }
+    write_abr_version(set, ver, 2u16, true, limits)
+}
+
+test "codec_presets.abr v1/v2/v6/v7/v9/v10, B-M26 keys & skip 10/264, phry, and bombs" {
+    // --- v1 computed + v2 sampled (1-bit and 8-bit) ---
+    let w1 = codec_io.BinWriter.be()
+    w1.write_u16(1u16); w1.write_u16(1u16)
+    w1.write_u16(1u16); w1.write_u32(14u32)
+    w1.write_u32(0u32); w1.write_u16(25u16)
+    w1.write_u16(30u16); w1.write_u16(80u16); w1.write_i16(-15i16); w1.write_u16(50u16)
+    let .Ok(d1) = parse_abr(w1.into_vec().view_of(), PresetLimits.browser()) else { assert false; return }
+    assert d1.version == 1u16 && d1.brushes.len() == 1u64
+    assert d1.brushes[0u64].diameter == 30.0f32 && d1.brushes[0u64].angle_deg == -15.0f32
+
+    let w2 = codec_io.BinWriter.be()
+    w2.write_u16(2u16); w2.write_u16(1u16)
+    w2.write_u16(2u16)
+    let sz_pos = w2.len(); w2.write_u32(0u32)
+    let st = w2.len()
+    w2.write_u32(0u32); w2.write_u16(10u16)
+    assert w2.write_ustring("Ink", .Always) is .Ok
+    w2.write_u8(1u8)
+    w2.write_zeros(8u64) // short_bounds
+    w2.write_i32(0i32); w2.write_i32(0i32); w2.write_i32(2i32); w2.write_i32(2i32)
+    w2.write_u16(8u16); w2.write_u8(0u8)
+    w2.write_bytes([0u8, 128u8, 200u8, 255u8])
+    assert w2.patch_u32(sz_pos, (w2.len() - st).to_u32()) is .Ok
+    let .Ok(d2) = parse_abr(w2.into_vec().view_of(), PresetLimits.browser()) else { assert false; return }
+    assert d2.version == 2u16 && d2.brushes[0u64].name == "Ink" && d2.tips.len() == 1u64
+    assert d2.tips[0u64].data[3u64] == 255u8
+
+    // --- v6/v7/v9/v10 with subver 1 (skip 10) and subver 2 (skip 264) ---
+    let uuid = "12345678-1234-1234-1234-123456789abc" // 36 chars -> 37 B Pascal string
+    let tip8 = SampledBrushTip {
+        id: uuid.clone(),
+        top: 0i32, left: 0i32, width: 4u32, height: 2u32, depth: 8u16, compression: 1u8,
+        data: [10u8, 10u8, 10u8, 10u8, 200u8, 201u8, 202u8, 203u8],
+    }
+    let tip16 = SampledBrushTip {
+        id: "short-id", // non-36-char ID proves we do NOT hardcode 47/301!
+        top: 0i32, left: 0i32, width: 2u32, height: 1u32, depth: 16u16, compression: 0u8,
+        data: [0x00u8, 0x00u8, 0x80u8, 0x00u8], // 0 and 32768 (full)
+    }
+    let dyn = BrushDynamics {
+        use_tip_dynamics: true,
+        use_dual_brush: true,
+        wet_edges: true,
+        noise: true,
+        repeat: true,
+        dual_brush_id: "short-id",
+        dual_brush_blend: .Overlay,
+        size_jitter: BrushJitter { control: 2i32, jitter_pct: 35.0f32, minimum_pct: 10.0f32 },
+    }
+    let br = AbrBrush {
+        name: "Wet Grain",
+        tip_kind: .Sampled,
+        sampled_id: uuid,
+        diameter: 64.0f32,
+        spacing_pct: 12.0f32,
+        dynamics: move dyn,
+    }
+    let br_comp = AbrBrush {
+        name: "Soft Round",
+        tip_kind: .Computed,
+        diameter: 40.0f32,
+        hardness_pct: 25.0f32,
+        roundness_pct: 75.0f32,
+    }
+    // Build a v10 phry section (group -> item).
+    let pa = codec_io.DescArena.new()
+    let cnm = pa.push_text("Wet Grain", true)
+    let cz = pa.push_text("z-1", true)
+    let child = pa.push_obj("", false, codec_io.DescKey.ident("presetItem"), [
+        codec_io.DescEntry { key: codec_io.DescKey.fourcc("Nm  "), val: cnm },
+        codec_io.DescEntry { key: codec_io.DescKey.fourcc("zuid"), val: cz },
+    ])
+    let clist = pa.push_list([child])
+    let gnm = pa.push_text("Inks", true)
+    let grp = pa.push_obj("", false, codec_io.DescKey.ident("presetGroup"), [
+        codec_io.DescEntry { key: codec_io.DescKey.fourcc("Nm  "), val: gnm },
+        codec_io.DescEntry { key: codec_io.DescKey.ident("children"), val: clist },
+    ])
+    let hlist = pa.push_list([grp])
+    let proot = pa.push_obj("", false, codec_io.DescKey.fourcc("null"), [
+        codec_io.DescEntry { key: codec_io.DescKey.ident("hierarchy"), val: hlist },
+    ])
+    let raw_phry: Vec<u8> = []
+    assert codec_io.desc_write_v16(pa, proot, false, mut raw_phry) is .Ok
+
+    let set = AbrSet {
+        version: 10u16,
+        subversion: 2u16,
+        brushes: [move br, move br_comp],
+        tips: [move tip8, move tip16],
+        raw_phry: move raw_phry,
+    }
+    let vers: [u16; 4] = [6u16, 7u16, 9u16, 10u16]
+    let vi: u64 = 0u64
+    while vi < 4u64 {
+        let sv: u16 = if (vi & 1u64) == 0u64 { 1u16 } else { 2u16 }
+        let .Ok(wire) = write_abr_version(set, vers[vi], sv, false, PresetLimits.browser()) else {
+            assert false; return
+        }
+        // Verify exact byte offset of bounds in first samp item:
+        // 4 (hdr) + 12 (8BIM samp len) + 4 (item_len) + 37 (1+36 id) + (10|264)
+        let bounds_off = 20u64 + 37u64 + (if sv == 1u16 { 10u64 } else { 264u64 })
+        assert std.bytes.load_i32_be(wire.view_of(), bounds_off + 8u64) == 2i32
+        assert std.bytes.load_i32_be(wire.view_of(), bounds_off + 12u64) == 4i32
+
+        let .Ok(dec) = parse_abr(wire.view_of(), PresetLimits.browser()) else { assert false; return }
+        assert dec.version == vers[vi] && dec.subversion == sv
+        assert dec.tips.len() == 2u64
+        assert dec.tips[0u64].data[7u64] == 203u8
+        let .Ok(u8_16) = dec.tips[1u64].to_u8(16u64) else { assert false; return }
+        assert u8_16[0u64] == 0u8 && u8_16[1u64] == 255u8
+        assert dec.brushes.len() == 2u64
+        assert dec.brushes[0u64].dynamics.wet_edges
+        assert dec.brushes[0u64].dynamics.noise
+        assert dec.brushes[0u64].dynamics.repeat
+        assert dec.brushes[0u64].dynamics.use_dual_brush
+        assert dec.brushes[0u64].dynamics.dual_brush_blend is .Overlay
+        assert dec.brushes[0u64].dynamics.size_jitter.control == 2i32
+        if vers[vi] == 10u16 {
+            assert dec.hierarchy.len() == 2u64
+            assert dec.hierarchy[0u64].is_group && dec.hierarchy[0u64].name == "Inks"
+            assert dec.hierarchy[1u64].parent == 0i32 && dec.hierarchy[1u64].name == "Wet Grain"
+        }
+        vi += 1u64
+    }
+
+    // --- Huge tip bomb (5001x5001) rejected before allocation ---
+    let wb = codec_io.BinWriter.be()
+    wb.write_u16(6u16); wb.write_u16(1u16)
+    let sb = codec_io.BinWriter.be()
+    sb.write_u32(1u32 + 1u32 + 10u32 + 16u32 + 3u32)
+    assert sb.write_pascal_str("x", 1u64) is .Ok
+    sb.write_zeros(10u64)
+    sb.write_i32(0i32); sb.write_i32(0i32); sb.write_i32(5001i32); sb.write_i32(5001i32)
+    sb.write_u16(8u16); sb.write_u8(1u8)
+    assert abr_write_section(mut wb, "samp", sb.into_vec().view_of()) is .Ok
+    let .Err(be) = parse_abr(wb.into_vec().view_of(), PresetLimits.browser()) else { assert false; return }
+    assert be.kind is .LimitExceeded
+
+    // --- 5000x1 tip is accepted on browser limits ---
+    let row5k: Vec<u8> = Vec.with_capacity_u8(5000u64)
+    let k: u64 = 0u64
+    while k < 5000u64 { row5k.push_byte(0xAAu8); k += 1u64 }
+    let t5k = SampledBrushTip {
+        id: "wide", top: 0i32, left: 0i32, width: 5000u32, height: 1u32, depth: 8u16, compression: 1u8,
+        data: move row5k,
+    }
+    let .Ok(w5k) = write_abr(AbrSet { tips: [move t5k] }, PresetLimits.browser()) else { assert false; return }
+    let .Ok(d5k) = parse_abr(w5k.view_of(), PresetLimits.browser()) else { assert false; return }
+    assert d5k.tips[0u64].width == 5000u32 && d5k.tips[0u64].data.len() == 5000u64
+
+    // --- B-M26 negative: bogus useWetEdges/useNoise/top-level useDualBrush are ignored ---
+    let ba = codec_io.DescArena.new()
+    let bt = ba.push_bool(true)
+    let bitem = ba.push_obj("", false, codec_io.DescKey.ident("brushPreset"), [
+        codec_io.DescEntry { key: codec_io.DescKey.ident("useWetEdges"), val: bt },
+        codec_io.DescEntry { key: codec_io.DescKey.ident("useNoise"), val: bt },
+        codec_io.DescEntry { key: codec_io.DescKey.ident("useDualBrush"), val: bt },
+    ])
+    let blist = ba.push_list([bitem])
+    let broot = ba.push_obj("", false, codec_io.DescKey.fourcc("null"), [
+        codec_io.DescEntry { key: codec_io.DescKey.fourcc("Brsh"), val: blist },
+    ])
+    let bdesc: Vec<u8> = []
+    assert codec_io.desc_write_v16(ba, broot, false, mut bdesc) is .Ok
+    let wneg = codec_io.BinWriter.be()
+    wneg.write_u16(6u16); wneg.write_u16(2u16)
+    assert abr_write_section(mut wneg, "desc", bdesc.view_of()) is .Ok
+    let .Ok(dneg) = parse_abr(wneg.into_vec().view_of(), PresetLimits.browser()) else { assert false; return }
+    assert !dneg.brushes[0u64].dynamics.wet_edges
+    assert !dneg.brushes[0u64].dynamics.noise
+    assert !dneg.brushes[0u64].dynamics.use_dual_brush
+
+    // --- Truncated RLE and i32.MIN..i32.MAX rect overflow rejected ---
+    let wr = codec_io.BinWriter.be()
+    wr.write_u16(6u16); wr.write_u16(1u16)
+    let sr = codec_io.BinWriter.be()
+    sr.write_u32(1u32 + 1u32 + 10u32 + 16u32 + 3u32 + 2u32)
+    assert sr.write_pascal_str("r", 1u64) is .Ok
+    sr.write_zeros(10u64)
+    sr.write_i32(0i32); sr.write_i32(0i32); sr.write_i32(1i32); sr.write_i32(8i32)
+    sr.write_u16(8u16); sr.write_u8(1u8)
+    sr.write_u16(50u16) // row count claims 50 bytes, 0 present
+    assert abr_write_section(mut wr, "samp", sr.into_vec().view_of()) is .Ok
+    let .Err(re) = parse_abr(wr.into_vec().view_of(), PresetLimits.browser()) else { assert false; return }
+    assert re.kind is .Truncated
+
+    let wo = codec_io.BinWriter.be()
+    wo.write_u16(6u16); wo.write_u16(1u16)
+    let so = codec_io.BinWriter.be()
+    so.write_u32(1u32 + 1u32 + 10u32 + 16u32 + 3u32)
+    assert so.write_pascal_str("o", 1u64) is .Ok
+    so.write_zeros(10u64)
+    so.write_i32(-2147483648i32); so.write_i32(0i32); so.write_i32(2147483647i32); so.write_i32(1i32)
+    so.write_u16(8u16); so.write_u8(0u8)
+    assert abr_write_section(mut wo, "samp", so.into_vec().view_of()) is .Ok
+    let .Err(oe) = parse_abr(wo.into_vec().view_of(), PresetLimits.browser()) else { assert false; return }
+    assert oe.kind is .LimitExceeded
+}

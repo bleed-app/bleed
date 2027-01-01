@@ -1,0 +1,4348 @@
+/// Shared descriptor/color/gradient/pattern/fill/warp helpers plus all 18
+/// 8BPS adjustment tagged blocks (`levl`, `curv`, `hue `, `hue2`, `brit`,
+/// `CgEd`, `expA`, `vibA`, `blnc`, `blwh`, `nvrt`, `post`, `thrs`, `grdm`,
+/// `selc`, `mixr`, `phfl`, `clrL`), modern `clrd`/`grnA`, fill layers
+/// (`SoCo`, `GdFl`, `PtFl`), `brst`, `extd`/`extn` (preserving 32/64-bit
+/// length width), per-layer `artb`/`artd`/`abdd`, separate global `artd`, and
+/// bounded text-only `Anno` notes.
+///
+/// Strictly iterative (zero recursion), `ByteOrder`-parameterized, and guarded
+/// with checked `u64` arithmetic against untrusted inputs.
+namespace codec_psd
+
+// ---------------------------------------------------------------------------
+// Bounds & constants
+// ---------------------------------------------------------------------------
+
+pub const PSD_MAX_LEVEL_RECORDS: u64 = 256u64
+pub const PSD_BASE_LEVEL_RECORDS: u64 = 29u64
+pub const PSD_MAX_CURVE_CHANNELS: u64 = 64u64
+pub const PSD_MAX_CURVE_POINTS: u64 = 256u64
+pub const PSD_MAX_GRAD_STOPS: u64 = 4_096u64
+pub const PSD_MAX_GUIDE_INDICES: u64 = 16_384u64
+pub const PSD_MAX_ANNOTATIONS: u64 = 1_024u64
+pub const PSD_MAX_ANNO_TEXT_BYTES: u64 = 65_536u64
+pub const PSD_MAX_ANNO_TOTAL_BYTES: u64 = 1_048_576u64
+pub const PSD_MAX_EXT_INLINE_BYTES: u64 = 4_096u64
+pub const PSD_MAX_HUE_TAIL_BYTES: u64 = 64u64
+pub const PSD_MAX_DESC_DEPTH_HARD: u32 = 120u32
+pub const PSD_MAX_BOOK_KEY_BYTES: u64 = 1_024u64
+pub const PSD_MAX_GLOBAL_ARTD_BYTES: u64 = 1_048_576u64
+
+pub const UNIT_NONE: [u8; 4] = ['#', 'N', 'n', 'e']
+pub const UNIT_ANGLE: [u8; 4] = ['#', 'A', 'n', 'g']
+pub const UNIT_PERCENT: [u8; 4] = ['#', 'P', 'r', 'c']
+pub const UNIT_PIXELS: [u8; 4] = ['#', 'P', 'x', 'l']
+pub const UNIT_POINTS: [u8; 4] = ['#', 'P', 'n', 't']
+pub const UNIT_DENSITY: [u8; 4] = ['#', 'R', 's', 'l']
+pub const UNIT_DISTANCE: [u8; 4] = ['#', 'R', 'l', 't']
+
+// ---------------------------------------------------------------------------
+// Shared descriptor & numeric helpers (package-wide inside `codec_psd`)
+// ---------------------------------------------------------------------------
+
+/// Builds `DescCaps` from `CodecLimits` with depth clamped to `<= 120`.
+@inline
+pub fn psd_desc_caps(limits: codec_io.CodecLimits) -> codec_io.DescCaps {
+    let c = limits.to_desc_caps()
+    if c.max_depth > PSD_MAX_DESC_DEPTH_HARD {
+        c.max_depth = PSD_MAX_DESC_DEPTH_HARD
+    }
+    if c.max_depth == 0u32 { c.max_depth = 1u32 }
+    c
+}
+
+/// Builds `TeCaps` from `CodecLimits` with depth clamped to `<= 120`.
+@inline
+pub fn psd_te_caps(limits: codec_io.CodecLimits) -> codec_io.TeCaps {
+    let c = limits.to_te_caps()
+    if c.max_depth > PSD_MAX_DESC_DEPTH_HARD {
+        c.max_depth = PSD_MAX_DESC_DEPTH_HARD
+    }
+    if c.max_depth == 0u32 { c.max_depth = 1u32 }
+    c
+}
+
+/// Builds `VmalCaps` from `CodecLimits` bounded to `max_preset_bytes`.
+@inline
+pub fn psd_vmal_caps(limits: codec_io.CodecLimits) -> codec_io.VmalCaps {
+    let c = limits.to_vmal_caps()
+    if c.max_channels > codec_io.VMAL_MAX_CHANNELS {
+        c.max_channels = codec_io.VMAL_MAX_CHANNELS
+    }
+    c
+}
+
+@inline
+pub fn psd_fin_f64(v: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { fallback }
+}
+
+@inline
+pub fn psd_fin_f32(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+@inline
+pub fn psd_f64_to_f32_safe(v: f64, fallback: f32) -> f32 {
+    if !std.f64.is_finite(v) { return fallback }
+    if v > 3.4028234663852886e38 { return 3.4028234e38f32 }
+    if v < -3.4028234663852886e38 { return -3.4028234e38f32 }
+    v.to_f32()
+}
+
+@inline
+pub fn psd_clamp_i32_from_f64(v: f64, lo: i32, hi: i32) -> i32 {
+    if !std.f64.is_finite(v) { return lo }
+    let r = std.f64.round(v)
+    if r <= lo.to_f64() { return lo }
+    if r >= hi.to_f64() { return hi }
+    r.to_i32()
+}
+
+@inline
+pub fn psd_clamp_u16_from_f64(v: f64, lo: u16, hi: u16) -> u16 {
+    if !std.f64.is_finite(v) { return lo }
+    let r = std.f64.round(v)
+    if r <= lo.to_f64() { return lo }
+    if r >= hi.to_f64() { return hi }
+    r.to_u32().to_u16()
+}
+
+@inline
+pub fn psd_clamp_u8_from_f64(v: f64) -> u8 {
+    if !std.f64.is_finite(v) { return 0u8 }
+    let r = std.f64.round(v)
+    if r <= 0.0 { return 0u8 }
+    if r >= 255.0 { return 255u8 }
+    r.to_u32().to_u8()
+}
+
+@inline
+pub fn psd_copy_bytes(src: [u8]) -> Vec<u8> {
+    if src.is_empty() { return [] }
+    let out = Vec.zeroed_u8(src.len())
+    out.copy_from_slice(0u64, src, 0u64, src.len())
+    out
+}
+
+@inline
+pub fn psd_is_all_zero(buf: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    let hi = if end < buf.len() { end } else { buf.len() }
+    while i < hi {
+        if buf[i] != 0u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+pub fn psd_de4(key: str, val: codec_io.DescId) -> codec_io.DescEntry {
+    codec_io.DescEntry { key: codec_io.DescKey.fourcc(key), val }
+}
+
+@inline
+pub fn psd_dei(key: str, val: codec_io.DescId) -> codec_io.DescEntry {
+    codec_io.DescEntry { key: codec_io.DescKey.ident(key), val }
+}
+
+/// Reads a version-16 descriptor at `data[at..]` in `order`.
+pub fn psd_desc_read_v16(
+    data: [u8],
+    at: u64,
+    order: codec_io.ByteOrder,
+    caps: codec_io.DescCaps,
+    code: str,
+) -> Result<(codec_io.DescArena, codec_io.DescId, u64), PsdError> {
+    match codec_io.desc_read_v16_ordered(data, at, order, caps, false) {
+        .Ok(v) => .Ok(v)
+        .Err(m) => .Err(PsdError.malformed(code, m))
+    }
+}
+
+/// Serializes a version-16 descriptor (`u32 = 16` + body) in `order`.
+pub fn psd_desc_write_v16(
+    arena: codec_io.DescArena,
+    root: codec_io.DescId,
+    order: codec_io.ByteOrder,
+    code: str,
+) -> Result<Vec<u8>, PsdError> {
+    let out: Vec<u8> = []
+    match codec_io.desc_write_v16_ordered(arena, root, order, false, mut out) {
+        .Ok(()) => .Ok(move out)
+        .Err(m) => .Err(PsdError.malformed(code, m))
+    }
+}
+
+/// Returns the `class_id` text of an `Obj` or `ObjArray` node, or `""`.
+pub fn psd_desc_class(a: codec_io.DescArena, id: codec_io.DescId) -> str {
+    let idx = id.idx.to_u64()
+    if idx >= a.vals.len() { return "" }
+    match a.vals[idx] {
+        .Obj { class_id, .. } => class_id.text.clone()
+        .ObjArray { class_id, .. } => class_id.text.clone()
+        _ => ""
+    }
+}
+
+/// Reads a finite numeric value (`Double`, `UnitFloat`, `Long`, or `Comp`).
+pub fn psd_desc_num(a: codec_io.DescArena, obj: codec_io.DescId, key: str, fallback: f64) -> f64 {
+    let .Some(id) = a.get(obj, key) else { return fallback }
+    psd_desc_val_num(a, id, fallback)
+}
+
+/// Reads a finite numeric value directly from a `DescId`.
+pub fn psd_desc_val_num(a: codec_io.DescArena, id: codec_io.DescId, fallback: f64) -> f64 {
+    let idx = id.idx.to_u64()
+    if idx >= a.vals.len() { return fallback }
+    match a.vals[idx] {
+        .Double(bits) => psd_fin_f64(std.f64.from_bits(bits), fallback)
+        .UnitFloat { bits, .. } => psd_fin_f64(std.f64.from_bits(bits), fallback)
+        .Long(v) => v.to_f64()
+        .Comp(v) => v.to_f64()
+        _ => fallback
+    }
+}
+
+/// Reads an optional `(unit, value)` pair from a `UnitFloat` (or `Double` with `#Nne`).
+pub fn psd_desc_unit_float(a: codec_io.DescArena, obj: codec_io.DescId, key: str) -> Option<([u8; 4], f64)> {
+    let .Some(id) = a.get(obj, key) else { return .None }
+    let idx = id.idx.to_u64()
+    if idx >= a.vals.len() { return .None }
+    match a.vals[idx] {
+        .UnitFloat { unit, bits } => {
+            let v = std.f64.from_bits(bits)
+            if std.f64.is_finite(v) { .Some((unit, v)) } else { .None }
+        }
+        .Double(bits) => {
+            let v = std.f64.from_bits(bits)
+            if std.f64.is_finite(v) { .Some((UNIT_NONE, v)) } else { .None }
+        }
+        .Long(v) => .Some((UNIT_NONE, v.to_f64()))
+        _ => .None
+    }
+}
+
+/// Returns the bounds-checked `(first, len)` slice into `a.list_items` for a `VlLs` key.
+pub fn psd_desc_list_range(a: codec_io.DescArena, obj: codec_io.DescId, key: str) -> (u64, u64) {
+    let .Some(id) = a.get(obj, key) else { return (0u64, 0u64) }
+    let idx = id.idx.to_u64()
+    if idx >= a.vals.len() { return (0u64, 0u64) }
+    match a.vals[idx] {
+        .List { first, len } => {
+            let f = first.to_u64()
+            let l = len.to_u64()
+            if f > a.list_items.len() || l > a.list_items.len() - f {
+                return (0u64, 0u64)
+            }
+            (f, l)
+        }
+        _ => (0u64, 0u64)
+    }
+}
+
+/// Extracts a bounded copy of a `Raw` (`tdta`/`alis`/`Pth `) descriptor entry.
+pub fn psd_desc_raw_bytes(
+    a: codec_io.DescArena,
+    obj: codec_io.DescId,
+    key: str,
+    max_bytes: u64,
+    code: str,
+) -> Result<Option<Vec<u8>>, PsdError> {
+    let .Some(id) = a.get(obj, key) else { return .Ok(.None) }
+    let .Some((_tag, off, len)) = a.raw_span(id) else { return .Ok(.None) }
+    if len > max_bytes {
+        return .Err(PsdError.limit(code, "descriptor raw payload exceeds limit"))
+    }
+    .Ok(.Some(psd_copy_bytes(a.blob_pool.view_range(off, off + len))))
+}
+
+/// Returns `true` if `s` is a known generative-fill/expand wire marker.
+pub fn is_generative_marker(s: str) -> bool {
+    match s {
+        "syntheticFill" | "syntheticFillMode" | "syntheticFillPrompt"
+        | "generativeFill" | "generativeExpand" | "generativeUpscale"
+        | "generativeLayer" | "generativeObject" | "generativeRemove"
+        | "generativeBackground" | "genFill" | "genExpand"
+        | "clgn" | "GenI" | "aiFill" => true
+        _ => false
+    }
+}
+
+/// Iteratively scans a `DescArena` for generative-fill/expand keys, class IDs,
+/// or enum values (never matches arbitrary user prose in `TEXT` values).
+pub fn desc_has_generative_marker(a: codec_io.DescArena) -> bool {
+    let i: u64 = 0u64
+    while i < a.entries.len() {
+        if is_generative_marker(a.entries[i].key.text) { return true }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < a.vals.len() {
+        match a.vals[j] {
+            .Obj { class_id, .. } => if is_generative_marker(class_id.text) { return true }
+            .ObjArray { class_id, .. } => if is_generative_marker(class_id.text) { return true }
+            .Class { class_id, .. } => if is_generative_marker(class_id.text) { return true }
+            .Enum { type_id, val_id } => {
+                if is_generative_marker(type_id.text) || is_generative_marker(val_id.text) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+        j += 1u64
+    }
+    false
+}
+
+/// Maps a descriptor `BlnM` enum value to `doc.BlendMode` (all 28 modes).
+pub fn blend_mode_from_desc(v: str) -> Option<doc.BlendMode> {
+    match v {
+        "Nrml" | "normal" | "norm" => .Some(.Normal)
+        "Dslv" | "dissolve" | "diss" => .Some(.Dissolve)
+        "Drkn" | "darken" | "dark" => .Some(.Darken)
+        "Mltp" | "multiply" | "mul " => .Some(.Multiply)
+        "CBrn" | "colorBurn" | "idiv" => .Some(.ColorBurn)
+        "linearBurn" | "lbrn" => .Some(.LinearBurn)
+        "darkerColor" | "dkCl" => .Some(.DarkerColor)
+        "Lghn" | "lighten" | "lite" => .Some(.Lighten)
+        "Scrn" | "screen" | "scrn" => .Some(.Screen)
+        "CDdg" | "colorDodge" | "div " => .Some(.ColorDodge)
+        "linearDodge" | "lddg" => .Some(.LinearDodge)
+        "lighterColor" | "lgCl" => .Some(.LighterColor)
+        "Ovrl" | "overlay" | "over" => .Some(.Overlay)
+        "SftL" | "softLight" | "sLit" => .Some(.SoftLight)
+        "HrdL" | "hardLight" | "hLit" => .Some(.HardLight)
+        "vividLight" | "vLit" => .Some(.VividLight)
+        "linearLight" | "lLit" => .Some(.LinearLight)
+        "pinLight" | "pLit" => .Some(.PinLight)
+        "hardMix" | "hMix" => .Some(.HardMix)
+        "Dfrn" | "difference" | "diff" => .Some(.Difference)
+        "Xclu" | "exclusion" | "smud" => .Some(.Exclusion)
+        "blendSubtraction" | "subtract" | "fsub" => .Some(.Subtract)
+        "blendDivide" | "divide" | "fdiv" => .Some(.Divide)
+        "H   " | "hue" | "hue " => .Some(.Hue)
+        "Strt" | "saturation" | "sat " => .Some(.Saturation)
+        "Clr " | "color" | "colr" => .Some(.Color)
+        "Lmns" | "luminosity" | "lum " => .Some(.Luminosity)
+        "passThrough" | "pass" => .Some(.PassThrough)
+        _ => .None
+    }
+}
+
+/// Maps `doc.BlendMode` to its canonical descriptor `BlnM` `DescKey`.
+pub fn blend_mode_to_desc_key(m: doc.BlendMode) -> codec_io.DescKey {
+    match m {
+        .Normal => codec_io.DescKey.fourcc("Nrml")
+        .Dissolve => codec_io.DescKey.fourcc("Dslv")
+        .Darken => codec_io.DescKey.fourcc("Drkn")
+        .Multiply => codec_io.DescKey.fourcc("Mltp")
+        .ColorBurn => codec_io.DescKey.fourcc("CBrn")
+        .LinearBurn => codec_io.DescKey.ident("linearBurn")
+        .DarkerColor => codec_io.DescKey.ident("darkerColor")
+        .Lighten => codec_io.DescKey.fourcc("Lghn")
+        .Screen => codec_io.DescKey.fourcc("Scrn")
+        .ColorDodge => codec_io.DescKey.fourcc("CDdg")
+        .LinearDodge => codec_io.DescKey.ident("linearDodge")
+        .LighterColor => codec_io.DescKey.ident("lighterColor")
+        .Overlay => codec_io.DescKey.fourcc("Ovrl")
+        .SoftLight => codec_io.DescKey.fourcc("SftL")
+        .HardLight => codec_io.DescKey.fourcc("HrdL")
+        .VividLight => codec_io.DescKey.ident("vividLight")
+        .LinearLight => codec_io.DescKey.ident("linearLight")
+        .PinLight => codec_io.DescKey.ident("pinLight")
+        .HardMix => codec_io.DescKey.ident("hardMix")
+        .Difference => codec_io.DescKey.fourcc("Dfrn")
+        .Exclusion => codec_io.DescKey.fourcc("Xclu")
+        .Subtract => codec_io.DescKey.ident("blendSubtraction")
+        .Divide => codec_io.DescKey.ident("blendDivide")
+        .Hue => codec_io.DescKey.fourcc("H   ")
+        .Saturation => codec_io.DescKey.fourcc("Strt")
+        .Color => codec_io.DescKey.fourcc("Clr ")
+        .Luminosity => codec_io.DescKey.fourcc("Lmns")
+        .PassThrough => codec_io.DescKey.ident("passThrough")
+    }
+}
+
+/// Pushes a `BlnM` enum value into `a`.
+@inline
+pub fn psd_push_blend_enum(mut a: codec_io.DescArena, m: doc.BlendMode) -> codec_io.DescId {
+    a.push_enum(codec_io.DescKey.fourcc("BlnM"), blend_mode_to_desc_key(m))
+}
+
+// ---------------------------------------------------------------------------
+// Shared color conversions & descriptor color (`RGBC`/`CMYC`/`HSBC`/`LbCl`/`Grsc`/`BkCl`)
+// ---------------------------------------------------------------------------
+
+/// Converts D50-white-relative CIE XYZ (`1, 1, 1` = D50 white) to encoded sRGB
+/// via Bradford D50 -> D65 chromatic adaptation.
+pub fn xyz_d50_rel_to_srgb(xr: f64, yr: f64, zr: f64) -> (f64, f64, f64) {
+    let x50 = psd_fin_f64(xr, 0.0) * 0.96422
+    let y50 = psd_fin_f64(yr, 0.0)
+    let z50 = psd_fin_f64(zr, 0.0) * 0.82521
+    let x65 = 0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50
+    let y65 = -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50
+    let z65 = 0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50
+    let lr = 3.2404542 * x65 - 1.5371385 * y65 - 0.4985314 * z65
+    let lg = -0.9692660 * x65 + 1.8760108 * y65 + 0.0415560 * z65
+    let lb = 0.0556434 * x65 - 0.2040259 * y65 + 1.0572252 * z65
+    (
+        geom.clamp_f64(geom.linear_to_srgb(lr), 0.0, 1.0),
+        geom.clamp_f64(geom.linear_to_srgb(lg), 0.0, 1.0),
+        geom.clamp_f64(geom.linear_to_srgb(lb), 0.0, 1.0),
+    )
+}
+
+/// Converts encoded sRGB `[0, 1]` to D50-white-relative CIE XYZ (`1, 1, 1` = D50 white)
+/// via Bradford D65 -> D50 chromatic adaptation (for `phfl` v3 export).
+pub fn srgb_to_xyz_d50_rel(sr: f64, sg: f64, sb: f64) -> (f64, f64, f64) {
+    let lr = geom.srgb_to_linear(geom.clamp_f64(psd_fin_f64(sr, 0.0), 0.0, 1.0))
+    let lg = geom.srgb_to_linear(geom.clamp_f64(psd_fin_f64(sg, 0.0), 0.0, 1.0))
+    let lb = geom.srgb_to_linear(geom.clamp_f64(psd_fin_f64(sb, 0.0), 0.0, 1.0))
+    let x65 = 0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb
+    let y65 = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb
+    let z65 = 0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb
+    let x50 = 1.0478112 * x65 + 0.0228866 * y65 - 0.0501270 * z65
+    let y50 = 0.0295424 * x65 + 0.9904844 * y65 - 0.0170491 * z65
+    let z50 = -0.0092345 * x65 + 0.0150436 * y65 + 0.7521316 * z65
+    (x50 / 0.96422, y50, z50 / 0.82521)
+}
+
+/// Converts CIE L*a*b* D50 (`L` `0..100`, `a`/`b` `-128..128`) to encoded sRGB `[0, 1]`.
+pub fn lab_to_srgb_f64(l_in: f64, a_in: f64, b_in: f64) -> (f64, f64, f64) {
+    let l = geom.clamp_f64(psd_fin_f64(l_in, 0.0), 0.0, 100.0)
+    let a = geom.clamp_f64(psd_fin_f64(a_in, 0.0), -128.0, 128.0)
+    let b = geom.clamp_f64(psd_fin_f64(b_in, 0.0), -128.0, 128.0)
+    let fy = (l + 16.0) / 116.0
+    let fx = a / 500.0 + fy
+    let fz = fy - b / 200.0
+    let delta = 6.0 / 29.0
+    let kappa = 24389.0 / 27.0
+    let xr = if fx > delta { fx * fx * fx } else { (116.0 * fx - 16.0) / kappa }
+    let yr = if l > 8.0 { fy * fy * fy } else { l / kappa }
+    let zr = if fz > delta { fz * fz * fz } else { (116.0 * fz - 16.0) / kappa }
+    xyz_d50_rel_to_srgb(xr, yr, zr)
+}
+
+/// Converts a `codec_io.Color10` into an approximate sRGB preview `geom.Color`.
+pub fn color10_to_srgb(col: codec_io.Color10) -> geom.Color {
+    match col {
+        .Rgb { r, g, b, .. } => geom.Color.new(
+            (r.to_f64() / 65535.0).to_f32(),
+            (g.to_f64() / 65535.0).to_f32(),
+            (b.to_f64() / 65535.0).to_f32(),
+            1.0f32,
+        )
+        .Hsb { h, s, b, .. } => geom.Color.from_hsv(geom.Hsv {
+            h: h.to_f64() * (360.0 / 65535.0),
+            s: s.to_f64() / 65535.0,
+            v: b.to_f64() / 65535.0,
+            a: 1.0,
+        })
+        .Cmyk { c, m, y, k } => {
+            // Inverted on wire: 0 = 100% ink, 65535 = 0% ink.
+            let ci = c.to_f64() / 65535.0
+            let mi = m.to_f64() / 65535.0
+            let yi = y.to_f64() / 65535.0
+            let ki = k.to_f64() / 65535.0
+            geom.Color.new((ci * ki).to_f32(), (mi * ki).to_f32(), (yi * ki).to_f32(), 1.0f32)
+        }
+        .Lab { l, a, b, .. } => {
+            let (sr, sg, sb) = lab_to_srgb_f64(l.to_f64() / 100.0, a.to_f64() / 100.0, b.to_f64() / 100.0)
+            geom.Color.new(sr.to_f32(), sg.to_f32(), sb.to_f32(), 1.0f32)
+        }
+        .Gray { g, .. } => {
+            let v = geom.clamp_f64(g.to_f64() / 10000.0, 0.0, 1.0).to_f32()
+            geom.Color.new(v, v, v, 1.0f32)
+        }
+        .SpotBook { .. } | .Unknown { .. } => geom.Color.new(0.5f32, 0.5f32, 0.5f32, 1.0f32)
+    }
+}
+
+/// Converts a `codec_io.Color10` into a wide-space `doc.ColorValue` when representable.
+pub fn color10_to_color_value(col: codec_io.Color10) -> Option<doc.ColorValue> {
+    match col {
+        .Rgb { r, g, b, .. } => .Some(.Rgb {
+            r: (r.to_f64() / 65535.0).to_f32(),
+            g: (g.to_f64() / 65535.0).to_f32(),
+            b: (b.to_f64() / 65535.0).to_f32(),
+            a: 1.0f32,
+        })
+        .Cmyk { c, m, y, k } => .Some(.Cmyk {
+            c: (1.0 - c.to_f64() / 65535.0).to_f32(),
+            m: (1.0 - m.to_f64() / 65535.0).to_f32(),
+            y: (1.0 - y.to_f64() / 65535.0).to_f32(),
+            k: (1.0 - k.to_f64() / 65535.0).to_f32(),
+            a: 1.0f32,
+        })
+        .Lab { l, a, b, .. } => .Some(.Lab {
+            l: (l.to_f64() / 100.0).to_f32(),
+            a_ch: (a.to_f64() / 100.0).to_f32(),
+            b_ch: (b.to_f64() / 100.0).to_f32(),
+            alpha: 1.0f32,
+        })
+        .Gray { g, .. } => .Some(.Gray {
+            k: geom.clamp_f64(g.to_f64() / 10000.0, 0.0, 1.0).to_f32(),
+            a: 1.0f32,
+        })
+        .Hsb { .. } => {
+            let s = color10_to_srgb(col)
+            .Some(.Rgb { r: s.r, g: s.g, b: s.b, a: 1.0f32 })
+        }
+        .SpotBook { .. } | .Unknown { .. } => .None
+    }
+}
+
+/// Lossless descriptor color covering `RGBC`, `RGBC` float, `CMYC`, `HSBC`,
+/// `LbCl`, `Grsc`, and `BkCl`.
+@derive(Eq, Show)
+pub enum PsdDescColor {
+    /// `Rd  `, `Grn `, `Bl  ` in `0..255`.
+    Rgb { r: f64, g: f64, b: f64 }
+    /// `redFloat`, `greenFloat`, `blueFloat` in `0..1` (unclamped HDR allowed).
+    RgbFloat { r: f64, g: f64, b: f64 }
+    /// `Cyn `, `Mgnt`, `Ylw `, `Blck` in `0..100` ink percent.
+    Cmyk { c: f64, m: f64, y: f64, k: f64 }
+    /// `H   ` (`0..360` deg), `Strt` (`0..100`), `Brgh` (`0..100`).
+    Hsb { h: f64, s: f64, b: f64 }
+    /// `Lmnc` (`0..100`), `A   ` (`-128..127`), `B   ` (`-128..127`).
+    Lab { l: f64, a: f64, b: f64 }
+    /// `Gry ` in `0..100` ink percent (`0` = white, `100` = black).
+    Gray { gray_ink: f64 }
+    /// `BkCl` spot-book reference (no bundled proprietary ink tables).
+    Book { book: str, name: str, book_id: i32, book_key: Vec<u8> }
+}
+
+pub fn PsdDescColor.clone_color(c: PsdDescColor) -> PsdDescColor {
+    match c {
+        .Rgb { r, g, b } => .Rgb { r, g, b }
+        .RgbFloat { r, g, b } => .RgbFloat { r, g, b }
+        .Cmyk { c: cc, m, y, k } => .Cmyk { c: cc, m, y, k }
+        .Hsb { h, s, b } => .Hsb { h, s, b }
+        .Lab { l, a, b } => .Lab { l, a, b }
+        .Gray { gray_ink } => .Gray { gray_ink }
+        .Book { book, name, book_id, book_key } => .Book {
+            book: book.clone(),
+            name: name.clone(),
+            book_id,
+            book_key: psd_copy_bytes(book_key.view_of()),
+        }
+    }
+}
+
+pub fn PsdDescColor.black() -> PsdDescColor { .Rgb { r: 0.0, g: 0.0, b: 0.0 } }
+pub fn PsdDescColor.white() -> PsdDescColor { .Rgb { r: 255.0, g: 255.0, b: 255.0 } }
+
+pub fn PsdDescColor.from_srgb(c: geom.Color) -> PsdDescColor {
+    .Rgb {
+        r: geom.clamp_f64(psd_fin_f64(c.r.to_f64(), 0.0) * 255.0, 0.0, 255.0),
+        g: geom.clamp_f64(psd_fin_f64(c.g.to_f64(), 0.0) * 255.0, 0.0, 255.0),
+        b: geom.clamp_f64(psd_fin_f64(c.b.to_f64(), 0.0) * 255.0, 0.0, 255.0),
+    }
+}
+
+pub fn PsdDescColor.from_color10(col: codec_io.Color10) -> PsdDescColor {
+    match col {
+        .Rgb { r, g, b, .. } => .Rgb {
+            r: r.to_f64() * (255.0 / 65535.0),
+            g: g.to_f64() * (255.0 / 65535.0),
+            b: b.to_f64() * (255.0 / 65535.0),
+        }
+        .Hsb { h, s, b, .. } => .Hsb {
+            h: h.to_f64() * (360.0 / 65535.0),
+            s: s.to_f64() * (100.0 / 65535.0),
+            b: b.to_f64() * (100.0 / 65535.0),
+        }
+        .Cmyk { c, m, y, k } => .Cmyk {
+            c: (1.0 - c.to_f64() / 65535.0) * 100.0,
+            m: (1.0 - m.to_f64() / 65535.0) * 100.0,
+            y: (1.0 - y.to_f64() / 65535.0) * 100.0,
+            k: (1.0 - k.to_f64() / 65535.0) * 100.0,
+        }
+        .Lab { l, a, b, .. } => .Lab {
+            l: l.to_f64() / 100.0,
+            a: a.to_f64() / 100.0,
+            b: b.to_f64() / 100.0,
+        }
+        .Gray { g, .. } => .Gray {
+            gray_ink: geom.clamp_f64((1.0 - g.to_f64() / 10000.0) * 100.0, 0.0, 100.0),
+        }
+        .SpotBook { .. } | .Unknown { .. } => .Rgb { r: 128.0, g: 128.0, b: 128.0 }
+    }
+}
+
+pub fn PsdDescColor.to_color10(col: PsdDescColor) -> codec_io.Color10 {
+    match col {
+        .Rgb { r, g, b } => codec_io.Color10.rgb(
+            psd_clamp_u16_from_f64(r * (65535.0 / 255.0), 0u16, 65535u16),
+            psd_clamp_u16_from_f64(g * (65535.0 / 255.0), 0u16, 65535u16),
+            psd_clamp_u16_from_f64(b * (65535.0 / 255.0), 0u16, 65535u16),
+        )
+        .RgbFloat { r, g, b } => codec_io.Color10.rgb(
+            psd_clamp_u16_from_f64(r * 65535.0, 0u16, 65535u16),
+            psd_clamp_u16_from_f64(g * 65535.0, 0u16, 65535u16),
+            psd_clamp_u16_from_f64(b * 65535.0, 0u16, 65535u16),
+        )
+        .Hsb { h, s, b } => codec_io.Color10.hsb(
+            psd_clamp_u16_from_f64(h * (65535.0 / 360.0), 0u16, 65535u16),
+            psd_clamp_u16_from_f64(s * (65535.0 / 100.0), 0u16, 65535u16),
+            psd_clamp_u16_from_f64(b * (65535.0 / 100.0), 0u16, 65535u16),
+        )
+        .Cmyk { c, m, y, k } => codec_io.Color10.cmyk_raw(
+            psd_clamp_u16_from_f64((1.0 - c / 100.0) * 65535.0, 0u16, 65535u16),
+            psd_clamp_u16_from_f64((1.0 - m / 100.0) * 65535.0, 0u16, 65535u16),
+            psd_clamp_u16_from_f64((1.0 - y / 100.0) * 65535.0, 0u16, 65535u16),
+            psd_clamp_u16_from_f64((1.0 - k / 100.0) * 65535.0, 0u16, 65535u16),
+        )
+        .Lab { l, a, b } => codec_io.Color10.lab(
+            psd_clamp_u16_from_f64(l * 100.0, 0u16, 10000u16),
+            psd_clamp_i32_from_f64(a * 100.0, -12800i32, 12700i32).to_i16(),
+            psd_clamp_i32_from_f64(b * 100.0, -12800i32, 12700i32).to_i16(),
+        )
+        .Gray { gray_ink } => codec_io.Color10.gray(
+            psd_clamp_u16_from_f64((1.0 - gray_ink / 100.0) * 10000.0, 0u16, 10000u16),
+        )
+        .Book { .. } => codec_io.Color10.rgb(32768u16, 32768u16, 32768u16)
+    }
+}
+
+pub fn PsdDescColor.to_srgb(col: PsdDescColor) -> geom.Color {
+    match col {
+        .Rgb { r, g, b } => geom.Color.new(
+            geom.clamp_f64(psd_fin_f64(r, 0.0) / 255.0, 0.0, 1.0).to_f32(),
+            geom.clamp_f64(psd_fin_f64(g, 0.0) / 255.0, 0.0, 1.0).to_f32(),
+            geom.clamp_f64(psd_fin_f64(b, 0.0) / 255.0, 0.0, 1.0).to_f32(),
+            1.0f32,
+        )
+        .RgbFloat { r, g, b } => geom.Color.new(
+            geom.clamp_f64(psd_fin_f64(r, 0.0), 0.0, 1.0).to_f32(),
+            geom.clamp_f64(psd_fin_f64(g, 0.0), 0.0, 1.0).to_f32(),
+            geom.clamp_f64(psd_fin_f64(b, 0.0), 0.0, 1.0).to_f32(),
+            1.0f32,
+        )
+        .Cmyk { c, m, y, k } => {
+            let cf = geom.clamp_f64(psd_fin_f64(c, 0.0) / 100.0, 0.0, 1.0)
+            let mf = geom.clamp_f64(psd_fin_f64(m, 0.0) / 100.0, 0.0, 1.0)
+            let yf = geom.clamp_f64(psd_fin_f64(y, 0.0) / 100.0, 0.0, 1.0)
+            let ik = 1.0 - geom.clamp_f64(psd_fin_f64(k, 0.0) / 100.0, 0.0, 1.0)
+            geom.Color.new(((1.0 - cf) * ik).to_f32(), ((1.0 - mf) * ik).to_f32(), ((1.0 - yf) * ik).to_f32(), 1.0f32)
+        }
+        .Hsb { h, s, b } => geom.Color.from_hsv(geom.Hsv {
+            h: psd_fin_f64(h, 0.0),
+            s: geom.clamp_f64(psd_fin_f64(s, 0.0) / 100.0, 0.0, 1.0),
+            v: geom.clamp_f64(psd_fin_f64(b, 0.0) / 100.0, 0.0, 1.0),
+            a: 1.0,
+        })
+        .Lab { l, a, b } => {
+            let (sr, sg, sb) = lab_to_srgb_f64(l, a, b)
+            geom.Color.new(sr.to_f32(), sg.to_f32(), sb.to_f32(), 1.0f32)
+        }
+        .Gray { gray_ink } => {
+            let v = geom.clamp_f64(1.0 - psd_fin_f64(gray_ink, 0.0) / 100.0, 0.0, 1.0).to_f32()
+            geom.Color.new(v, v, v, 1.0f32)
+        }
+        .Book { .. } => geom.Color.new(0.5f32, 0.5f32, 0.5f32, 1.0f32)
+    }
+}
+
+pub fn PsdDescColor.to_color_value(col: PsdDescColor) -> Option<doc.ColorValue> {
+    match col {
+        .Rgb { r, g, b } => .Some(.Rgb {
+            r: psd_f64_to_f32_safe(r / 255.0, 0.0f32),
+            g: psd_f64_to_f32_safe(g / 255.0, 0.0f32),
+            b: psd_f64_to_f32_safe(b / 255.0, 0.0f32),
+            a: 1.0f32,
+        })
+        .RgbFloat { r, g, b } => .Some(.Rgb {
+            r: psd_f64_to_f32_safe(r, 0.0f32),
+            g: psd_f64_to_f32_safe(g, 0.0f32),
+            b: psd_f64_to_f32_safe(b, 0.0f32),
+            a: 1.0f32,
+        })
+        .Cmyk { c, m, y, k } => .Some(.Cmyk {
+            c: geom.clamp_f64(psd_fin_f64(c, 0.0) / 100.0, 0.0, 1.0).to_f32(),
+            m: geom.clamp_f64(psd_fin_f64(m, 0.0) / 100.0, 0.0, 1.0).to_f32(),
+            y: geom.clamp_f64(psd_fin_f64(y, 0.0) / 100.0, 0.0, 1.0).to_f32(),
+            k: geom.clamp_f64(psd_fin_f64(k, 0.0) / 100.0, 0.0, 1.0).to_f32(),
+            a: 1.0f32,
+        })
+        .Lab { l, a, b } => .Some(.Lab {
+            l: geom.clamp_f64(psd_fin_f64(l, 0.0), 0.0, 100.0).to_f32(),
+            a_ch: geom.clamp_f64(psd_fin_f64(a, 0.0), -128.0, 127.0).to_f32(),
+            b_ch: geom.clamp_f64(psd_fin_f64(b, 0.0), -128.0, 127.0).to_f32(),
+            alpha: 1.0f32,
+        })
+        .Gray { gray_ink } => .Some(.Gray {
+            k: geom.clamp_f64(1.0 - psd_fin_f64(gray_ink, 0.0) / 100.0, 0.0, 1.0).to_f32(),
+            a: 1.0f32,
+        })
+        .Hsb { .. } => {
+            let s = col.to_srgb()
+            .Some(.Rgb { r: s.r, g: s.g, b: s.b, a: 1.0f32 })
+        }
+        .Book { .. } => .None
+    }
+}
+
+/// Parses a descriptor color object (`RGBC`, `CMYC`, `HSBC`, `LbCl`, `Grsc`, `BkCl`).
+pub fn parse_desc_color(a: codec_io.DescArena, id: codec_io.DescId) -> Option<PsdDescColor> {
+    let cls = psd_desc_class(a, id)
+    if cls == "RGBC" || cls == "RGBFloatColor" {
+        let is_flt = cls == "RGBFloatColor"
+            || a.get(id, "redFloat") is .Some(_)
+            || a.get(id, "greenFloat") is .Some(_)
+            || a.get(id, "blueFloat") is .Some(_)
+        if is_flt {
+            return .Some(.RgbFloat {
+                r: psd_desc_num(a, id, "redFloat", 0.0),
+                g: psd_desc_num(a, id, "greenFloat", 0.0),
+                b: psd_desc_num(a, id, "blueFloat", 0.0),
+            })
+        }
+        return .Some(.Rgb {
+            r: psd_desc_num(a, id, "Rd  ", 0.0),
+            g: psd_desc_num(a, id, "Grn ", 0.0),
+            b: psd_desc_num(a, id, "Bl  ", 0.0),
+        })
+    }
+    if cls == "CMYC" {
+        return .Some(.Cmyk {
+            c: psd_desc_num(a, id, "Cyn ", 0.0),
+            m: psd_desc_num(a, id, "Mgnt", 0.0),
+            y: psd_desc_num(a, id, "Ylw ", 0.0),
+            k: psd_desc_num(a, id, "Blck", 0.0),
+        })
+    }
+    if cls == "HSBC" {
+        return .Some(.Hsb {
+            h: psd_desc_num(a, id, "H   ", 0.0),
+            s: psd_desc_num(a, id, "Strt", 0.0),
+            b: psd_desc_num(a, id, "Brgh", 0.0),
+        })
+    }
+    if cls == "LbCl" {
+        return .Some(.Lab {
+            l: psd_desc_num(a, id, "Lmnc", 0.0),
+            a: psd_desc_num(a, id, "A   ", 0.0),
+            b: psd_desc_num(a, id, "B   ", 0.0),
+        })
+    }
+    if cls == "Grsc" {
+        if a.get(id, "grayFloat") is .Some(_) {
+            let gf = geom.clamp_f64(psd_desc_num(a, id, "grayFloat", 0.0), 0.0, 1.0)
+            return .Some(.Gray { gray_ink: (1.0 - gf) * 100.0 })
+        }
+        return .Some(.Gray { gray_ink: psd_desc_num(a, id, "Gry ", 0.0) })
+    }
+    if cls == "BkCl" {
+        let book = codec_io.sanitize_display_name(a.get_text(id, "Bk  ") ?? "")
+        let name = codec_io.sanitize_display_name(a.get_text(id, "Nm  ") ?? "")
+        let book_id = a.get_i32(id, "bookID") ?? 0i32
+        let bk: Vec<u8> = match psd_desc_raw_bytes(a, id, "bookKey", PSD_MAX_BOOK_KEY_BYTES, "psd.book_key_limit") {
+            .Ok(.Some(v)) => v
+            _ => []
+        }
+        return .Some(.Book { book, name, book_id, book_key: move bk })
+    }
+    .None
+}
+
+/// Convenience lookup for a child color object at `key`.
+@inline
+pub fn parse_desc_color_key(a: codec_io.DescArena, obj: codec_io.DescId, key: str) -> Option<PsdDescColor> {
+    let .Some(cid) = a.get(obj, key) else { return .None }
+    parse_desc_color(a, cid)
+}
+
+/// Encodes a `PsdDescColor` into `a` as an `Objc` node.
+pub fn write_desc_color(mut a: codec_io.DescArena, col: PsdDescColor) -> codec_io.DescId {
+    match col {
+        .Rgb { r, g, b } => {
+            let vr = a.push_double(psd_fin_f64(r, 0.0))
+            let vg = a.push_double(psd_fin_f64(g, 0.0))
+            let vb = a.push_double(psd_fin_f64(b, 0.0))
+            a.push_obj("", false, codec_io.DescKey.fourcc("RGBC"), [
+                psd_de4("Rd  ", vr), psd_de4("Grn ", vg), psd_de4("Bl  ", vb),
+            ])
+        }
+        .RgbFloat { r, g, b } => {
+            let vr = a.push_double(psd_fin_f64(r, 0.0))
+            let vg = a.push_double(psd_fin_f64(g, 0.0))
+            let vb = a.push_double(psd_fin_f64(b, 0.0))
+            a.push_obj("", false, codec_io.DescKey.fourcc("RGBC"), [
+                psd_dei("redFloat", vr), psd_dei("greenFloat", vg), psd_dei("blueFloat", vb),
+            ])
+        }
+        .Cmyk { c, m, y, k } => {
+            let vc = a.push_double(psd_fin_f64(c, 0.0))
+            let vm = a.push_double(psd_fin_f64(m, 0.0))
+            let vy = a.push_double(psd_fin_f64(y, 0.0))
+            let vk = a.push_double(psd_fin_f64(k, 0.0))
+            a.push_obj("", false, codec_io.DescKey.fourcc("CMYC"), [
+                psd_de4("Cyn ", vc), psd_de4("Mgnt", vm), psd_de4("Ylw ", vy), psd_de4("Blck", vk),
+            ])
+        }
+        .Hsb { h, s, b } => {
+            let vh = a.push_unit_float(UNIT_ANGLE, psd_fin_f64(h, 0.0))
+            let vs = a.push_double(psd_fin_f64(s, 0.0))
+            let vb = a.push_double(psd_fin_f64(b, 0.0))
+            a.push_obj("", false, codec_io.DescKey.fourcc("HSBC"), [
+                psd_de4("H   ", vh), psd_de4("Strt", vs), psd_de4("Brgh", vb),
+            ])
+        }
+        .Lab { l, a: la, b: lb } => {
+            let vl = a.push_double(psd_fin_f64(l, 0.0))
+            let va = a.push_double(psd_fin_f64(la, 0.0))
+            let vb = a.push_double(psd_fin_f64(lb, 0.0))
+            a.push_obj("", false, codec_io.DescKey.fourcc("LbCl"), [
+                psd_de4("Lmnc", vl), psd_de4("A   ", va), psd_de4("B   ", vb),
+            ])
+        }
+        .Gray { gray_ink } => {
+            let vg = a.push_double(psd_fin_f64(gray_ink, 0.0))
+            a.push_obj("", false, codec_io.DescKey.fourcc("Grsc"), [psd_de4("Gry ", vg)])
+        }
+        .Book { book, name, book_id, book_key } => {
+            let vb = a.push_text(book, true)
+            let vn = a.push_text(name, true)
+            let vi = a.push_long(book_id)
+            let es: Vec<codec_io.DescEntry> = [psd_de4("Bk  ", vb), psd_de4("Nm  ", vn), psd_dei("bookID", vi)]
+            if !book_key.is_empty() {
+                let vk = a.push_raw(['t', 'd', 't', 'a'], book_key.view_of())
+                es.push(psd_dei("bookKey", vk))
+            }
+            a.push_obj("", false, codec_io.DescKey.fourcc("BkCl"), move es)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared descriptor point, rect, gradient, pattern-ref, fill & warp
+// ---------------------------------------------------------------------------
+
+/// Floating-point descriptor rectangle (`Rctn` / `bounds` / `classFloatRect`).
+@derive(Copy, Eq, Show)
+pub struct PsdRectF {
+    pub top: f64 = 0.0
+    pub left: f64 = 0.0
+    pub bottom: f64 = 0.0
+    pub right: f64 = 0.0
+    pub unit: [u8; 4] = ['#', 'N', 'n', 'e']
+}
+
+pub fn parse_desc_rect(a: codec_io.DescArena, id: codec_io.DescId) -> PsdRectF {
+    let unit = match psd_desc_unit_float(a, id, "Top ") {
+        .Some((u, _)) => u
+        .None => UNIT_NONE
+    }
+    PsdRectF {
+        top: psd_desc_num(a, id, "Top ", 0.0),
+        left: psd_desc_num(a, id, "Left", 0.0),
+        bottom: psd_desc_num(a, id, "Btom", 0.0),
+        right: psd_desc_num(a, id, "Rght", 0.0),
+        unit,
+    }
+}
+
+pub fn write_desc_rect(
+    mut a: codec_io.DescArena,
+    r: PsdRectF,
+    move class_id: codec_io.DescKey,
+    use_unit: bool,
+) -> codec_io.DescId {
+    let vt = if use_unit { a.push_unit_float(r.unit, psd_fin_f64(r.top, 0.0)) } else { a.push_double(psd_fin_f64(r.top, 0.0)) }
+    let vl = if use_unit { a.push_unit_float(r.unit, psd_fin_f64(r.left, 0.0)) } else { a.push_double(psd_fin_f64(r.left, 0.0)) }
+    let vb = if use_unit { a.push_unit_float(r.unit, psd_fin_f64(r.bottom, 0.0)) } else { a.push_double(psd_fin_f64(r.bottom, 0.0)) }
+    let vr = if use_unit { a.push_unit_float(r.unit, psd_fin_f64(r.right, 0.0)) } else { a.push_double(psd_fin_f64(r.right, 0.0)) }
+    a.push_obj("", false, move class_id, [
+        psd_de4("Top ", vt), psd_de4("Left", vl), psd_de4("Btom", vb), psd_de4("Rght", vr),
+    ])
+}
+
+pub fn parse_desc_point(a: codec_io.DescArena, id: codec_io.DescId) -> geom.Pt {
+    geom.Pt {
+        x: psd_desc_num(a, id, "Hrzn", 0.0),
+        y: psd_desc_num(a, id, "Vrtc", 0.0),
+    }
+}
+
+pub fn write_desc_point(mut a: codec_io.DescArena, p: geom.Pt, unit: Option<[u8; 4]>) -> codec_io.DescId {
+    let (vx, vy) = match unit {
+        .Some(u) => (a.push_unit_float(u, psd_fin_f64(p.x, 0.0)), a.push_unit_float(u, psd_fin_f64(p.y, 0.0)))
+        .None => (a.push_double(psd_fin_f64(p.x, 0.0)), a.push_double(psd_fin_f64(p.y, 0.0)))
+    }
+    a.push_obj("", false, codec_io.DescKey.fourcc("Pnt "), [psd_de4("Hrzn", vx), psd_de4("Vrtc", vy)])
+}
+
+/// Gradient interpolation method (`gradientsInterpolationMethod` on `GdFl`,
+/// `gs99` on `GrFl`, and 4CC on `grdm` v3; B-M25).
+@derive(Copy, Eq, Show)
+pub enum PsdGradInterp {
+    Classic
+    Linear
+    Perceptual
+    Smooth
+    Stripes
+}
+
+pub fn PsdGradInterp.from_tag(s: str) -> Option<PsdGradInterp> {
+    match s {
+        "Gcls" | "classic" => .Some(.Classic)
+        "Lnr " | "linear" => .Some(.Linear)
+        "Perc" | "perceptual" => .Some(.Perceptual)
+        "Smoo" | "smooth" => .Some(.Smooth)
+        "Stri" | "stripes" => .Some(.Stripes)
+        _ => .None
+    }
+}
+
+pub fn PsdGradInterp.from_fourcc(tag: [u8; 4]) -> Option<PsdGradInterp> {
+    if codec_io.fourcc_eq(tag, "Gcls") { return .Some(.Classic) }
+    if codec_io.fourcc_eq(tag, "Lnr ") { return .Some(.Linear) }
+    if codec_io.fourcc_eq(tag, "Perc") { return .Some(.Perceptual) }
+    if codec_io.fourcc_eq(tag, "Smoo") { return .Some(.Smooth) }
+    if codec_io.fourcc_eq(tag, "Stri") { return .Some(.Stripes) }
+    .None
+}
+
+pub fn PsdGradInterp.to_fourcc(m: PsdGradInterp) -> [u8; 4] {
+    match m {
+        .Classic => ['G', 'c', 'l', 's']
+        .Linear => ['L', 'n', 'r', ' ']
+        .Perceptual => ['P', 'e', 'r', 'c']
+        .Smooth => ['S', 'm', 'o', 'o']
+        .Stripes => ['S', 't', 'r', 'i']
+    }
+}
+
+pub fn PsdGradInterp.to_str(m: PsdGradInterp) -> str {
+    match m {
+        .Classic => "Gcls"
+        .Linear => "Lnr "
+        .Perceptual => "Perc"
+        .Smooth => "Smoo"
+        .Stripes => "Stri"
+    }
+}
+
+pub fn PsdGradInterp.to_doc_interp(m: PsdGradInterp) -> doc.GradInterp {
+    match m {
+        .Linear => .LinearSrgb
+        .Perceptual => .Perceptual
+        _ => .Srgb
+    }
+}
+
+/// Reads `gradientsInterpolationMethod` (or `gs99` on `GrFl`) from a descriptor.
+pub fn parse_desc_grad_interp(a: codec_io.DescArena, obj: codec_io.DescId) -> Option<PsdGradInterp> {
+    if a.get_enum_val(obj, "gradientsInterpolationMethod") is .Some(v) {
+        if PsdGradInterp.from_tag(v) is .Some(m) { return .Some(m) }
+    }
+    if a.get_enum_val(obj, "gs99") is .Some(v2) {
+        if PsdGradInterp.from_tag(v2) is .Some(m2) { return .Some(m2) }
+    }
+    .None
+}
+
+/// Gradient geometry style (`GrdT`).
+@derive(Copy, Eq, Show)
+pub enum PsdGradType {
+    Linear
+    Radial
+    Angle
+    Reflected
+    Diamond
+}
+
+pub fn PsdGradType.from_tag(s: str) -> PsdGradType {
+    match s {
+        "Rdl " => .Radial
+        "Angl" => .Angle
+        "Rflc" => .Reflected
+        "Dmnd" => .Diamond
+        _ => .Linear
+    }
+}
+
+pub fn PsdGradType.to_str(t: PsdGradType) -> str {
+    match t {
+        .Linear => "Lnr "
+        .Radial => "Rdl "
+        .Angle => "Angl"
+        .Reflected => "Rflc"
+        .Diamond => "Dmnd"
+    }
+}
+
+pub fn PsdGradType.to_paint_kind(t: PsdGradType) -> doc.PaintKind {
+    match t {
+        .Linear | .Reflected => .Linear
+        .Radial => .Radial
+        .Angle => .Angular
+        .Diamond => .Diamond
+    }
+}
+
+/// One gradient color stop (`Clrt`, location `0..4096`, midpoint `0..100`).
+@derive(Eq, Show)
+pub struct PsdGradColorStop {
+    pub location: u32 = 0u32
+    pub midpoint: u32 = 50u32
+    /// `0` = user stop (`UsrS`), `1` = foreground (`FrgC`), `2` = background (`BckC`).
+    pub stop_type: u16 = 0u16
+    pub color: PsdDescColor = PsdDescColor.black()
+}
+
+/// One gradient opacity stop (`TrnS`, location `0..4096`, midpoint `0..100`, opacity `0..100`).
+@derive(Copy, Eq, Show)
+pub struct PsdGradOpacityStop {
+    pub location: u32 = 0u32
+    pub midpoint: u32 = 50u32
+    pub opacity_pct: f64 = 100.0
+}
+
+/// Solid (`CstS`) or noise (`ClNs`) gradient definition (`Grdn` / `grdm`).
+@derive(Eq, Show)
+pub struct PsdGradient {
+    pub name: str = ""
+    pub is_noise: bool = false
+    /// Interpolation/smoothness (`0..4096`, default `4096` = 100%).
+    pub smoothness: f64 = 4096.0
+    pub color_stops: Vec<PsdGradColorStop> = []
+    pub opacity_stops: Vec<PsdGradOpacityStop> = []
+    // Noise gradient fields (`ClNs`).
+    pub show_transparency: bool = false
+    pub use_vector_color: bool = false
+    pub color_space: str = "RGBC"
+    pub color_model: u16 = 0u16
+    pub seed: u32 = 0u32
+    pub roughness: u32 = 2048u32
+    pub min_vals: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    pub max_vals: [u16; 4] = [100u16, 100u16, 100u16, 100u16]
+}
+
+pub fn PsdGradient.clone_grad(g: PsdGradient) -> PsdGradient {
+    let cs: Vec<PsdGradColorStop> = Vec.with_capacity(g.color_stops.len())
+    let i: u64 = 0u64
+    while i < g.color_stops.len() {
+        let s = g.color_stops[i]
+        cs.push(PsdGradColorStop {
+            location: s.location,
+            midpoint: s.midpoint,
+            stop_type: s.stop_type,
+            color: s.color.clone_color(),
+        })
+        i += 1u64
+    }
+    let ts: Vec<PsdGradOpacityStop> = Vec.with_capacity(g.opacity_stops.len())
+    let j: u64 = 0u64
+    while j < g.opacity_stops.len() {
+        ts.push(g.opacity_stops[j])
+        j += 1u64
+    }
+    PsdGradient {
+        name: g.name.clone(),
+        is_noise: g.is_noise,
+        smoothness: g.smoothness,
+        color_stops: move cs,
+        opacity_stops: move ts,
+        show_transparency: g.show_transparency,
+        use_vector_color: g.use_vector_color,
+        color_space: g.color_space.clone(),
+        color_model: g.color_model,
+        seed: g.seed,
+        roughness: g.roughness,
+        min_vals: g.min_vals,
+        max_vals: g.max_vals,
+    }
+}
+
+priv fn adj_sample_opacity(ts: [PsdGradOpacityStop], loc: f64) -> f32 {
+    if ts.is_empty() { return 1.0f32 }
+    if loc <= ts[0u64].location.to_f64() {
+        return geom.clamp_f64(ts[0u64].opacity_pct / 100.0, 0.0, 1.0).to_f32()
+    }
+    let i: u64 = 1u64
+    while i < ts.len() {
+        let l1 = ts[i].location.to_f64()
+        if loc <= l1 {
+            let l0 = ts[i - 1u64].location.to_f64()
+            let t = if l1 > l0 { (loc - l0) / (l1 - l0) } else { 1.0 }
+            let o = geom.lerp_f64(ts[i - 1u64].opacity_pct, ts[i].opacity_pct, t)
+            return geom.clamp_f64(o / 100.0, 0.0, 1.0).to_f32()
+        }
+        i += 1u64
+    }
+    geom.clamp_f64(ts[ts.len() - 1u64].opacity_pct / 100.0, 0.0, 1.0).to_f32()
+}
+
+/// Converts a `PsdGradient` into compact `doc.GradStop` entries (capped at `max_stops`).
+pub fn PsdGradient.to_doc_stops(g: PsdGradient, max_stops: u64 = 256u64) -> Vec<doc.GradStop> {
+    let cap = if max_stops == 0u64 { 1u64 } else if max_stops > PSD_MAX_GRAD_STOPS { PSD_MAX_GRAD_STOPS } else { max_stops }
+    let out: Vec<doc.GradStop> = []
+    if g.color_stops.is_empty() { return out }
+    let n = if g.color_stops.len() < cap { g.color_stops.len() } else { cap }
+    let i: u64 = 0u64
+    while i < n {
+        let cs = g.color_stops[i]
+        let pos = geom.clamp_f64(cs.location.to_f64() / 4096.0, 0.0, 1.0).to_f32()
+        let alpha = adj_sample_opacity(g.opacity_stops.view_of(), cs.location.to_f64())
+        let col = cs.color.to_srgb().with_alpha(alpha)
+        out.push(doc.GradStop.new(pos, col))
+        i += 1u64
+    }
+    out
+}
+
+/// Parses a `Grdn` descriptor object into `PsdGradient`.
+pub fn parse_desc_gradient(a: codec_io.DescArena, id: codec_io.DescId) -> PsdGradient {
+    let g = PsdGradient {
+        name: codec_io.sanitize_display_name(a.get_text(id, "Nm  ") ?? ""),
+        smoothness: geom.clamp_f64(psd_desc_num(a, id, "Intr", 4096.0), 0.0, 4096.0),
+    }
+    let form = a.get_enum_val(id, "GrdF") ?? "CstS"
+    if form == "ClNs" {
+        g.is_noise = true
+        g.show_transparency = a.get_bool(id, "ShTr") ?? false
+        g.use_vector_color = a.get_bool(id, "VctC") ?? false
+        g.color_space = a.get_enum_val(id, "ClrS") ?? "RGBC"
+        g.seed = (a.get_i32(id, "RndS") ?? 0i32).to_u32()
+        let sm = psd_desc_num(a, id, "Smth", 2048.0)
+        g.roughness = psd_clamp_i32_from_f64(sm, 0i32, 4096i32).to_u32()
+        let (mn_f, mn_l) = psd_desc_list_range(a, id, "Mnm ")
+        let mi: u64 = 0u64
+        while mi < mn_l && mi < 4u64 {
+            g.min_vals[mi] = psd_clamp_u16_from_f64(psd_desc_val_num(a, a.list_items[mn_f + mi], 0.0), 0u16, 65535u16)
+            mi += 1u64
+        }
+        let (mx_f, mx_l) = psd_desc_list_range(a, id, "Mxm ")
+        let xi: u64 = 0u64
+        while xi < mx_l && xi < 4u64 {
+            g.max_vals[xi] = psd_clamp_u16_from_f64(psd_desc_val_num(a, a.list_items[mx_f + xi], 100.0), 0u16, 65535u16)
+            xi += 1u64
+        }
+        return g
+    }
+    let (cf, cl) = psd_desc_list_range(a, id, "Clrs")
+    let cn = if cl < PSD_MAX_GRAD_STOPS { cl } else { PSD_MAX_GRAD_STOPS }
+    let ci: u64 = 0u64
+    while ci < cn {
+        let sid = a.list_items[cf + ci]
+        let loc = psd_clamp_i32_from_f64(psd_desc_num(a, sid, "Lctn", 0.0), 0i32, 4096i32).to_u32()
+        let mid = psd_clamp_i32_from_f64(psd_desc_num(a, sid, "Mdpn", 50.0), 0i32, 100i32).to_u32()
+        let tp = a.get_enum_val(sid, "Type") ?? "UsrS"
+        let stop_type: u16 = if tp == "FrgC" { 1u16 } else if tp == "BckC" { 2u16 } else { 0u16 }
+        let col = match parse_desc_color_key(a, sid, "Clr ") {
+            .Some(c) => c
+            .None => if stop_type == 2u16 { PsdDescColor.white() } else { PsdDescColor.black() }
+        }
+        g.color_stops.push(PsdGradColorStop { location: loc, midpoint: mid, stop_type, color: move col })
+        ci += 1u64
+    }
+    let (tf, tl) = psd_desc_list_range(a, id, "Trns")
+    let tn = if tl < PSD_MAX_GRAD_STOPS { tl } else { PSD_MAX_GRAD_STOPS }
+    let ti: u64 = 0u64
+    while ti < tn {
+        let sid = a.list_items[tf + ti]
+        let loc = psd_clamp_i32_from_f64(psd_desc_num(a, sid, "Lctn", 0.0), 0i32, 4096i32).to_u32()
+        let mid = psd_clamp_i32_from_f64(psd_desc_num(a, sid, "Mdpn", 50.0), 0i32, 100i32).to_u32()
+        let op = geom.clamp_f64(psd_desc_num(a, sid, "Opct", 100.0), 0.0, 100.0)
+        g.opacity_stops.push(PsdGradOpacityStop { location: loc, midpoint: mid, opacity_pct: op })
+        ti += 1u64
+    }
+    g
+}
+
+/// Encodes a `PsdGradient` into `a` as a `Grdn` `Objc` node.
+pub fn write_desc_gradient(mut a: codec_io.DescArena, g: PsdGradient) -> codec_io.DescId {
+    let es: Vec<codec_io.DescEntry> = []
+    let vn = a.push_text(g.name, true)
+    es.push(psd_de4("Nm  ", vn))
+    if g.is_noise {
+        let vf = a.push_enum(codec_io.DescKey.fourcc("GrdF"), codec_io.DescKey.fourcc("ClNs"))
+        let vst = a.push_bool(g.show_transparency)
+        let vvc = a.push_bool(g.use_vector_color)
+        let cs_key = if g.color_space.len() == 4u64 {
+            codec_io.DescKey.fourcc(g.color_space)
+        } else {
+            codec_io.DescKey.fourcc("RGBC")
+        }
+        let vcs = a.push_enum(codec_io.DescKey.fourcc("ClrS"), move cs_key)
+        let vrs = a.push_long(g.seed.to_i32())
+        let vsm = a.push_long(g.roughness.to_i32())
+        let mn_ids: [codec_io.DescId; 4] = [
+            a.push_long(g.min_vals[0].to_i32()),
+            a.push_long(g.min_vals[1].to_i32()),
+            a.push_long(g.min_vals[2].to_i32()),
+            a.push_long(g.min_vals[3].to_i32()),
+        ]
+        let mx_ids: [codec_io.DescId; 4] = [
+            a.push_long(g.max_vals[0].to_i32()),
+            a.push_long(g.max_vals[1].to_i32()),
+            a.push_long(g.max_vals[2].to_i32()),
+            a.push_long(g.max_vals[3].to_i32()),
+        ]
+        let vmn = a.push_list(mn_ids)
+        let vmx = a.push_list(mx_ids)
+        es.push(psd_de4("GrdF", vf))
+        es.push(psd_de4("ShTr", vst))
+        es.push(psd_de4("VctC", vvc))
+        es.push(psd_de4("ClrS", vcs))
+        es.push(psd_de4("RndS", vrs))
+        es.push(psd_de4("Smth", vsm))
+        es.push(psd_de4("Mnm ", vmn))
+        es.push(psd_de4("Mxm ", vmx))
+        return a.push_obj("", false, codec_io.DescKey.fourcc("Grdn"), move es)
+    }
+    let vf = a.push_enum(codec_io.DescKey.fourcc("GrdF"), codec_io.DescKey.fourcc("CstS"))
+    let vi = a.push_double(geom.clamp_f64(psd_fin_f64(g.smoothness, 4096.0), 0.0, 4096.0))
+    es.push(psd_de4("GrdF", vf))
+    es.push(psd_de4("Intr", vi))
+
+    let c_ids: Vec<codec_io.DescId> = []
+    let cn = if g.color_stops.len() < PSD_MAX_GRAD_STOPS { g.color_stops.len() } else { PSD_MAX_GRAD_STOPS }
+    let ci: u64 = 0u64
+    while ci < cn {
+        let s = g.color_stops[ci]
+        let se: Vec<codec_io.DescEntry> = []
+        let tp_str = if s.stop_type == 1u16 { "FrgC" } else if s.stop_type == 2u16 { "BckC" } else { "UsrS" }
+        if s.stop_type == 0u16 {
+            let vc = write_desc_color(mut a, s.color)
+            se.push(psd_de4("Clr ", vc))
+        }
+        let vt = a.push_enum(codec_io.DescKey.fourcc("Clry"), codec_io.DescKey.fourcc(tp_str))
+        let vl = a.push_long((if s.location > 4096u32 { 4096u32 } else { s.location }).to_i32())
+        let vm = a.push_long((if s.midpoint > 100u32 { 100u32 } else { s.midpoint }).to_i32())
+        se.push(psd_de4("Type", vt))
+        se.push(psd_de4("Lctn", vl))
+        se.push(psd_de4("Mdpn", vm))
+        c_ids.push(a.push_obj("", false, codec_io.DescKey.fourcc("Clrt"), move se))
+        ci += 1u64
+    }
+    let vcl = a.push_list(c_ids.view_of())
+    es.push(psd_de4("Clrs", vcl))
+
+    let t_ids: Vec<codec_io.DescId> = []
+    let tn = if g.opacity_stops.len() < PSD_MAX_GRAD_STOPS { g.opacity_stops.len() } else { PSD_MAX_GRAD_STOPS }
+    let ti: u64 = 0u64
+    while ti < tn {
+        let s = g.opacity_stops[ti]
+        let vo = a.push_unit_float(UNIT_PERCENT, geom.clamp_f64(psd_fin_f64(s.opacity_pct, 100.0), 0.0, 100.0))
+        let vl = a.push_long((if s.location > 4096u32 { 4096u32 } else { s.location }).to_i32())
+        let vm = a.push_long((if s.midpoint > 100u32 { 100u32 } else { s.midpoint }).to_i32())
+        t_ids.push(a.push_obj("", false, codec_io.DescKey.fourcc("TrnS"), [
+            psd_de4("Opct", vo), psd_de4("Lctn", vl), psd_de4("Mdpn", vm),
+        ]))
+        ti += 1u64
+    }
+    let vtl = a.push_list(t_ids.view_of())
+    es.push(psd_de4("Trns", vtl))
+    a.push_obj("", false, codec_io.DescKey.fourcc("Grdn"), move es)
+}
+
+/// Pattern reference (`Ptrn`: `Nm  ` + `Idnt` UUID matching `Patt`/`Pat2`/`Pat3`).
+@derive(Eq, Show)
+pub struct PsdPatternRef {
+    pub name: str = ""
+    pub id: str = ""
+}
+
+pub fn PsdPatternRef.clone_ref(p: PsdPatternRef) -> PsdPatternRef {
+    PsdPatternRef { name: p.name.clone(), id: p.id.clone() }
+}
+
+pub fn parse_desc_pattern_ref(a: codec_io.DescArena, id: codec_io.DescId) -> PsdPatternRef {
+    PsdPatternRef {
+        name: codec_io.sanitize_display_name(a.get_text(id, "Nm  ") ?? ""),
+        id: codec_io.sanitize_display_name(a.get_text(id, "Idnt") ?? ""),
+    }
+}
+
+pub fn write_desc_pattern_ref(mut a: codec_io.DescArena, p: PsdPatternRef) -> codec_io.DescId {
+    let vn = a.push_text(p.name, true)
+    let vi = a.push_text(p.id, true)
+    a.push_obj("", false, codec_io.DescKey.fourcc("Ptrn"), [psd_de4("Nm  ", vn), psd_de4("Idnt", vi)])
+}
+
+/// `SoCo` solid-color fill layer.
+@derive(Eq, Show)
+pub struct PsdSolidFill {
+    pub color: PsdDescColor = PsdDescColor.black()
+}
+
+/// `GdFl` gradient fill layer (also used by `vscg` and `vstk`).
+@derive(Eq, Show)
+pub struct PsdGradientFill {
+    pub gradient: PsdGradient = PsdGradient {}
+    pub grad_type: PsdGradType = .Linear
+    pub angle_deg: f64 = 90.0
+    pub scale_pct: f64 = 100.0
+    pub offset: geom.Pt = geom.Pt { x: 0.0, y: 0.0 }
+    pub reverse: bool = false
+    pub dither: bool = false
+    pub align: bool = true
+    pub interp_method: Option<PsdGradInterp> = .None
+}
+
+/// `PtFl` pattern fill layer (also used by `vscg` and `vstk`).
+@derive(Eq, Show)
+pub struct PsdPatternFill {
+    pub pattern: PsdPatternRef = PsdPatternRef {}
+    pub scale_pct: f64 = 100.0
+    pub angle_deg: f64 = 0.0
+    pub phase: geom.Pt = geom.Pt { x: 0.0, y: 0.0 }
+    pub align: bool = true
+    pub linked: bool = true
+}
+
+/// Shared fill content for `SoCo`/`GdFl`/`PtFl`, `vscg`, and `vstk`.
+@derive(Eq, Show)
+pub enum PsdFillContent {
+    Solid(PsdSolidFill)
+    Gradient(PsdGradientFill)
+    Pattern(PsdPatternFill)
+}
+
+pub fn PsdFillContent.key(f: PsdFillContent) -> [u8; 4] {
+    match f {
+        .Solid(_) => ['S', 'o', 'C', 'o']
+        .Gradient(_) => ['G', 'd', 'F', 'l']
+        .Pattern(_) => ['P', 't', 'F', 'l']
+    }
+}
+
+pub fn PsdFillContent.clone_fill(f: PsdFillContent) -> PsdFillContent {
+    match f {
+        .Solid(s) => .Solid(PsdSolidFill { color: s.color.clone_color() })
+        .Gradient(g) => .Gradient(PsdGradientFill {
+            gradient: g.gradient.clone_grad(),
+            grad_type: g.grad_type,
+            angle_deg: g.angle_deg,
+            scale_pct: g.scale_pct,
+            offset: g.offset,
+            reverse: g.reverse,
+            dither: g.dither,
+            align: g.align,
+            interp_method: g.interp_method,
+        })
+        .Pattern(p) => .Pattern(PsdPatternFill {
+            pattern: p.pattern.clone_ref(),
+            scale_pct: p.scale_pct,
+            angle_deg: p.angle_deg,
+            phase: p.phase,
+            align: p.align,
+            linked: p.linked,
+        })
+    }
+}
+
+pub fn PsdFillContent.to_doc_paint(f: PsdFillContent) -> doc.Paint {
+    match f {
+        .Solid(s) => {
+            let p = doc.Paint.solid(s.color.to_srgb())
+            if s.color.to_color_value() is .Some(cv) {
+                if !(s.color is .Rgb { .. }) {
+                    p.ext = .Some(std.Box.new(doc.PaintExt { color_val: .Some(cv) }))
+                }
+            }
+            p
+        }
+        .Gradient(g) => {
+            let (p0, p1) = geom.linear_grad_angle_to_uv(g.angle_deg, 1.0, 1.0)
+            let p = doc.Paint {
+                kind: g.grad_type.to_paint_kind(),
+                stops: g.gradient.to_doc_stops(256u64),
+                p0,
+                p1,
+            }
+            let pe = doc.PaintExt {
+                grad_interp: match g.interp_method { .Some(m) => m.to_doc_interp(), .None => .Srgb },
+                grad_dither: g.dither,
+                grad_reverse: g.reverse,
+                spread: if g.grad_type is .Reflected { .Reflect } else { .Pad },
+            }
+            if !pe.is_default() {
+                p.ext = .Some(std.Box.new(move pe))
+            }
+            p
+        }
+        .Pattern(pf) => {
+            let p = doc.Paint {
+                kind: .Image,
+                scale_mode: .Tile,
+                tile_scale: psd_f64_to_f32_safe(pf.scale_pct / 100.0, 1.0f32),
+                img_rot_deg: psd_f64_to_f32_safe(pf.angle_deg, 0.0f32),
+            }
+            let pp = doc.PatternPaint {
+                scale: psd_f64_to_f32_safe(pf.scale_pct / 100.0, 1.0f32),
+                angle_deg: psd_f64_to_f32_safe(pf.angle_deg, 0.0f32),
+                linked_to_layer: pf.linked,
+                transform_with_node: pf.align,
+            }
+            p.ext = .Some(std.Box.new(doc.PaintExt { pattern: .Some(pp) }))
+            p
+        }
+    }
+}
+
+pub fn is_fill_key(key: [u8; 4]) -> bool {
+    codec_io.fourcc_eq(key, "SoCo")
+        || codec_io.fourcc_eq(key, "GdFl")
+        || codec_io.fourcc_eq(key, "PtFl")
+}
+
+pub fn parse_desc_gradient_fill(a: codec_io.DescArena, obj: codec_io.DescId) -> PsdGradientFill {
+    let grad = match a.get(obj, "Grad") {
+        .Some(gid) => parse_desc_gradient(a, gid)
+        .None => PsdGradient {}
+    }
+    let ofst = match a.get(obj, "Ofst") {
+        .Some(oid) => parse_desc_point(a, oid)
+        .None => geom.Pt.zero()
+    }
+    PsdGradientFill {
+        gradient: move grad,
+        grad_type: PsdGradType.from_tag(a.get_enum_val(obj, "Type") ?? "Lnr "),
+        angle_deg: psd_desc_num(a, obj, "Angl", 90.0),
+        scale_pct: psd_desc_num(a, obj, "Scl ", 100.0),
+        offset: ofst,
+        reverse: a.get_bool(obj, "Rvrs") ?? false,
+        dither: a.get_bool(obj, "Dthr") ?? false,
+        align: a.get_bool(obj, "Algn") ?? true,
+        interp_method: parse_desc_grad_interp(a, obj),
+    }
+}
+
+pub fn append_desc_gradient_fill_entries(
+    mut a: codec_io.DescArena,
+    g: PsdGradientFill,
+    use_gs99: bool,
+    mut es: Vec<codec_io.DescEntry>,
+) {
+    let vd = a.push_bool(g.dither)
+    let vr = a.push_bool(g.reverse)
+    let va = a.push_bool(g.align)
+    let vang = a.push_unit_float(UNIT_ANGLE, psd_fin_f64(g.angle_deg, 90.0))
+    let vt = a.push_enum(codec_io.DescKey.fourcc("GrdT"), codec_io.DescKey.fourcc(g.grad_type.to_str()))
+    let vs = a.push_unit_float(UNIT_PERCENT, psd_fin_f64(g.scale_pct, 100.0))
+    let vo = write_desc_point(mut a, g.offset, .Some(UNIT_PERCENT))
+    let vg = write_desc_gradient(mut a, g.gradient)
+    es.push(psd_de4("Dthr", vd))
+    es.push(psd_de4("Rvrs", vr))
+    es.push(psd_de4("Algn", va))
+    es.push(psd_de4("Angl", vang))
+    es.push(psd_de4("Type", vt))
+    es.push(psd_de4("Scl ", vs))
+    es.push(psd_de4("Ofst", vo))
+    if g.interp_method is .Some(im) {
+        let vim = a.push_enum(
+            codec_io.DescKey.ident("gradientInterpolationMethodType"),
+            codec_io.DescKey.fourcc(im.to_str()),
+        )
+        if use_gs99 {
+            es.push(psd_de4("gs99", vim))
+        } else {
+            es.push(psd_dei("gradientsInterpolationMethod", vim))
+        }
+    }
+    es.push(psd_de4("Grad", vg))
+}
+
+pub fn parse_desc_pattern_fill(a: codec_io.DescArena, obj: codec_io.DescId) -> PsdPatternFill {
+    let pat = match a.get(obj, "Ptrn") {
+        .Some(pid) => parse_desc_pattern_ref(a, pid)
+        .None => PsdPatternRef {}
+    }
+    let phase = match a.get(obj, "phase") {
+        .Some(ph) => parse_desc_point(a, ph)
+        .None => geom.Pt.zero()
+    }
+    PsdPatternFill {
+        pattern: move pat,
+        scale_pct: psd_desc_num(a, obj, "Scl ", 100.0),
+        angle_deg: psd_desc_num(a, obj, "Angl", 0.0),
+        phase,
+        align: a.get_bool(obj, "Algn") ?? true,
+        linked: a.get_bool(obj, "Lnkd") ?? true,
+    }
+}
+
+pub fn append_desc_pattern_fill_entries(
+    mut a: codec_io.DescArena,
+    p: PsdPatternFill,
+    mut es: Vec<codec_io.DescEntry>,
+) {
+    let vs = a.push_unit_float(UNIT_PERCENT, psd_fin_f64(p.scale_pct, 100.0))
+    let vang = a.push_unit_float(UNIT_ANGLE, psd_fin_f64(p.angle_deg, 0.0))
+    let vph = write_desc_point(mut a, p.phase, .None)
+    let val = a.push_bool(p.align)
+    let vln = a.push_bool(p.linked)
+    let vp = write_desc_pattern_ref(mut a, p.pattern)
+    es.push(psd_de4("Scl ", vs))
+    es.push(psd_de4("Angl", vang))
+    es.push(psd_dei("phase", vph))
+    es.push(psd_de4("Algn", val))
+    es.push(psd_de4("Lnkd", vln))
+    es.push(psd_de4("Ptrn", vp))
+}
+
+/// Parses a `solidColorLayer` / `gradientLayer` / `patternLayer` descriptor object.
+pub fn parse_desc_fill_obj(a: codec_io.DescArena, obj: codec_io.DescId, hint_key: [u8; 4]) -> Result<PsdFillContent, PsdError> {
+    let cls = psd_desc_class(a, obj)
+    if codec_io.fourcc_eq(hint_key, "SoCo") || cls == "solidColorLayer" {
+        let col = parse_desc_color_key(a, obj, "Clr ") ?? PsdDescColor.black()
+        return .Ok(.Solid(PsdSolidFill { color: move col }))
+    }
+    if codec_io.fourcc_eq(hint_key, "GdFl") || cls == "gradientLayer" {
+        return .Ok(.Gradient(parse_desc_gradient_fill(a, obj)))
+    }
+    if codec_io.fourcc_eq(hint_key, "PtFl") || cls == "patternLayer" {
+        return .Ok(.Pattern(parse_desc_pattern_fill(a, obj)))
+    }
+    .Err(PsdError.unsupported("psd.bad_fill_kind", "unknown fill descriptor class"))
+}
+
+/// Encodes a `PsdFillContent` into `a` with `solidColorLayer`/`gradientLayer`/`patternLayer`
+/// (when `stroke_content_class` is `true`) or `null` (for standalone `SoCo`/`GdFl`/`PtFl`).
+pub fn write_desc_fill_obj(
+    mut a: codec_io.DescArena,
+    f: PsdFillContent,
+    stroke_content_class: bool,
+) -> codec_io.DescId {
+    match f {
+        .Solid(s) => {
+            let vc = write_desc_color(mut a, s.color)
+            let cls = if stroke_content_class {
+                codec_io.DescKey.ident("solidColorLayer")
+            } else {
+                codec_io.DescKey.fourcc("null")
+            }
+            a.push_obj("", false, move cls, [psd_de4("Clr ", vc)])
+        }
+        .Gradient(g) => {
+            let es: Vec<codec_io.DescEntry> = []
+            append_desc_gradient_fill_entries(mut a, g, false, mut es)
+            let cls = if stroke_content_class {
+                codec_io.DescKey.ident("gradientLayer")
+            } else {
+                codec_io.DescKey.fourcc("null")
+            }
+            a.push_obj("", false, move cls, move es)
+        }
+        .Pattern(p) => {
+            let es: Vec<codec_io.DescEntry> = []
+            append_desc_pattern_fill_entries(mut a, p, mut es)
+            let cls = if stroke_content_class {
+                codec_io.DescKey.ident("patternLayer")
+            } else {
+                codec_io.DescKey.fourcc("null")
+            }
+            a.push_obj("", false, move cls, move es)
+        }
+    }
+}
+
+/// Parses a `SoCo`, `GdFl`, or `PtFl` tagged-block payload (`u32=16` + descriptor).
+pub fn parse_fill_block(
+    key: [u8; 4],
+    data: [u8],
+    order: codec_io.ByteOrder,
+    caps: codec_io.DescCaps,
+) -> Result<PsdFillContent, PsdError> {
+    if !is_fill_key(key) {
+        return .Err(PsdError.unsupported("psd.bad_fill_key", "expected SoCo, GdFl, or PtFl"))
+    }
+    let (a, root, _end) = psd_desc_read_v16(data, 0u64, order, caps, "psd.bad_fill_desc")?
+    parse_desc_fill_obj(a, root, key)
+}
+
+/// Encodes a `SoCo`, `GdFl`, or `PtFl` tagged-block payload (`u32=16` + descriptor).
+pub fn encode_fill_block(f: PsdFillContent, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    let a = codec_io.DescArena.new()
+    let root = write_desc_fill_obj(mut a, f, false)
+    psd_desc_write_v16(a, root, order, "psd.encode_fill")
+}
+
+/// Shared warp descriptor (`warp` / `quiltWarp`) used by `TySh` and `SoLd`/`SoLE`/`PlLd`.
+@derive(Eq, Show)
+pub struct PsdWarp {
+    pub style: doc.WarpKind = .None
+    pub value: f64 = 0.0
+    pub perspective: f64 = 0.0
+    pub perspective_other: f64 = 0.0
+    pub rotate_vertical: bool = false
+    pub bounds: Option<PsdRectF> = .None
+    pub u_order: i32 = 4i32
+    pub v_order: i32 = 4i32
+    pub deform_rows: i32 = 0i32
+    pub deform_cols: i32 = 0i32
+    pub mesh_points: Vec<geom.Pt> = []
+    pub is_quilt: bool = false
+}
+
+pub fn warp_kind_from_desc(s: str) -> doc.WarpKind {
+    match s {
+        "warpArc" => .Arc
+        "warpArcLower" => .ArcLower
+        "warpArcUpper" => .ArcUpper
+        "warpArch" => .Arch
+        "warpBulge" => .Bulge
+        "warpShellLower" => .ShellLower
+        "warpShellUpper" => .ShellUpper
+        "warpFlag" => .Flag
+        "warpWave" => .Wave
+        "warpFish" => .Fish
+        "warpRise" => .Rise
+        "warpFisheye" => .Fisheye
+        "warpInflate" => .Inflate
+        "warpSqueeze" => .Squeeze
+        "warpTwist" => .Twist
+        "warpCustom" => .CustomMesh
+        "warpCylinder" => .Cylinder
+        _ => .None
+    }
+}
+
+pub fn warp_kind_to_desc(k: doc.WarpKind) -> str {
+    match k {
+        .None => "warpNone"
+        .Arc => "warpArc"
+        .ArcLower => "warpArcLower"
+        .ArcUpper => "warpArcUpper"
+        .Arch => "warpArch"
+        .Bulge => "warpBulge"
+        .ShellLower => "warpShellLower"
+        .ShellUpper => "warpShellUpper"
+        .Flag => "warpFlag"
+        .Wave => "warpWave"
+        .Fish => "warpFish"
+        .Rise => "warpRise"
+        .Fisheye => "warpFisheye"
+        .Inflate => "warpInflate"
+        .Squeeze => "warpSqueeze"
+        .Twist => "warpTwist"
+        .CustomMesh => "warpCustom"
+        .Cylinder => "warpCylinder"
+    }
+}
+
+pub fn parse_desc_warp(a: codec_io.DescArena, id: codec_io.DescId, is_quilt: bool) -> PsdWarp {
+    let w = PsdWarp {
+        style: warp_kind_from_desc(a.get_enum_val(id, "warpStyle") ?? "warpNone"),
+        value: psd_desc_num(a, id, "warpValue", 0.0),
+        perspective: psd_desc_num(a, id, "warpPerspective", 0.0),
+        perspective_other: psd_desc_num(a, id, "warpPerspectiveOther", 0.0),
+        rotate_vertical: (a.get_enum_val(id, "warpRotate") ?? "Hrzn") == "Vrtc",
+        u_order: a.get_i32(id, "uOrder") ?? 4i32,
+        v_order: a.get_i32(id, "vOrder") ?? 4i32,
+        deform_rows: a.get_i32(id, "deformNumRows") ?? 0i32,
+        deform_cols: a.get_i32(id, "deformNumCols") ?? 0i32,
+        is_quilt,
+    }
+    if a.get(id, "bounds") is .Some(bid) {
+        w.bounds = .Some(parse_desc_rect(a, bid))
+    }
+    if a.get(id, "customEnvelopeWarp") is .Some(cid) {
+        if a.get(cid, "meshPoints") is .Some(mid) {
+            let midx = mid.idx.to_u64()
+            if midx < a.vals.len() {
+                match a.vals[midx] {
+                    .ObjArray { .. } => {
+                        let hx = a.get(mid, "Hrzn")
+                        let vy = a.get(mid, "Vrtc")
+                        if hx is .Some(hid) && vy is .Some(vid)
+                            && hid.idx.to_u64() < a.vals.len() && vid.idx.to_u64() < a.vals.len()
+                        {
+                            let (hf, hl) = match a.vals[hid.idx.to_u64()] {
+                                .UnitFloats { first, len, .. } => (first.to_u64(), len.to_u64())
+                                _ => (0u64, 0u64)
+                            }
+                            let (vf, vl) = match a.vals[vid.idx.to_u64()] {
+                                .UnitFloats { first, len, .. } => (first.to_u64(), len.to_u64())
+                                _ => (0u64, 0u64)
+                            }
+                            let n0 = if hl < vl { hl } else { vl }
+                            let n = if n0 < doc.MAX_WARP_MESH_PTS { n0 } else { doc.MAX_WARP_MESH_PTS }
+                            if hf <= a.f64_pool.len() && n <= a.f64_pool.len() - hf
+                                && vf <= a.f64_pool.len() && n <= a.f64_pool.len() - vf
+                            {
+                                let i: u64 = 0u64
+                                while i < n {
+                                    let px = psd_fin_f64(std.f64.from_bits(a.f64_pool[hf + i]), 0.0)
+                                    let py = psd_fin_f64(std.f64.from_bits(a.f64_pool[vf + i]), 0.0)
+                                    w.mesh_points.push(geom.Pt { x: px, y: py })
+                                    i += 1u64
+                                }
+                            }
+                        }
+                    }
+                    .List { .. } => {
+                        let (lf, ll) = psd_desc_list_range(a, cid, "meshPoints")
+                        let n = if ll < doc.MAX_WARP_MESH_PTS { ll } else { doc.MAX_WARP_MESH_PTS }
+                        let i: u64 = 0u64
+                        while i < n {
+                            w.mesh_points.push(parse_desc_point(a, a.list_items[lf + i]))
+                            i += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    w
+}
+
+pub fn write_desc_warp(mut a: codec_io.DescArena, w: PsdWarp) -> codec_io.DescId {
+    let vs = a.push_enum(codec_io.DescKey.ident("warpStyle"), codec_io.DescKey.ident(warp_kind_to_desc(w.style)))
+    let vv = a.push_double(psd_fin_f64(w.value, 0.0))
+    let vp = a.push_double(psd_fin_f64(w.perspective, 0.0))
+    let vpo = a.push_double(psd_fin_f64(w.perspective_other, 0.0))
+    let rot = if w.rotate_vertical { "Vrtc" } else { "Hrzn" }
+    let vr = a.push_enum(codec_io.DescKey.fourcc("Ornt"), codec_io.DescKey.fourcc(rot))
+    let es: Vec<codec_io.DescEntry> = [
+        psd_dei("warpStyle", vs),
+        psd_dei("warpValue", vv),
+        psd_dei("warpPerspective", vp),
+        psd_dei("warpPerspectiveOther", vpo),
+        psd_dei("warpRotate", vr),
+    ]
+    if w.bounds is .Some(b) {
+        let use_u = b.unit != UNIT_NONE
+        let vb = write_desc_rect(mut a, b, codec_io.DescKey.fourcc("Rctn"), use_u)
+        es.push(psd_dei("bounds", vb))
+    }
+    if w.u_order != 4i32 || !w.mesh_points.is_empty() {
+        let vu = a.push_long(w.u_order)
+        let vvo = a.push_long(w.v_order)
+        es.push(psd_dei("uOrder", vu))
+        es.push(psd_dei("vOrder", vvo))
+    }
+    if w.is_quilt && (w.deform_rows > 0i32 || w.deform_cols > 0i32) {
+        let vdr = a.push_long(w.deform_rows)
+        let vdc = a.push_long(w.deform_cols)
+        es.push(psd_dei("deformNumRows", vdr))
+        es.push(psd_dei("deformNumCols", vdc))
+    }
+    if !w.mesh_points.is_empty() {
+        let n = if w.mesh_points.len() < doc.MAX_WARP_MESH_PTS { w.mesh_points.len() } else { doc.MAX_WARP_MESH_PTS }
+        let xs: Vec<f64> = Vec.with_capacity(n)
+        let ys: Vec<f64> = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            xs.push(psd_fin_f64(w.mesh_points[i].x, 0.0))
+            ys.push(psd_fin_f64(w.mesh_points[i].y, 0.0))
+            i += 1u64
+        }
+        let vx = a.push_unit_floats(UNIT_NONE, xs.view_of())
+        let vy = a.push_unit_floats(UNIT_NONE, ys.view_of())
+        let mp = a.push_obj_array(
+            n.to_u32(), "", false, codec_io.DescKey.ident("rationalPoint"),
+            [psd_de4("Hrzn", vx), psd_de4("Vrtc", vy)],
+        )
+        let cew = a.push_obj("", false, codec_io.DescKey.ident("customEnvelopeWarpStyle"), [
+            psd_dei("meshPoints", mp),
+        ])
+        es.push(psd_dei("customEnvelopeWarp", cew))
+    }
+    let cls = if w.is_quilt { "quiltWarp" } else { "warp" }
+    a.push_obj("", false, codec_io.DescKey.ident(cls), move es)
+}
+
+pub fn PsdWarp.to_doc_warp_mesh(w: PsdWarp) -> doc.WarpMesh {
+    let pts: Vec<geom.Pt> = Vec.with_capacity(w.mesh_points.len())
+    let i: u64 = 0u64
+    while i < w.mesh_points.len() { pts.push(w.mesh_points[i]); i += 1u64 }
+    let rows = if w.deform_rows > 0i32 && w.deform_rows <= 65535i32 {
+        w.deform_rows.to_u16()
+    } else if !pts.is_empty() && w.v_order > 0i32 && w.v_order <= 65535i32 {
+        w.v_order.to_u16()
+    } else {
+        0u16
+    }
+    let cols = if w.deform_cols > 0i32 && w.deform_cols <= 65535i32 {
+        w.deform_cols.to_u16()
+    } else if !pts.is_empty() && w.u_order > 0i32 && w.u_order <= 65535i32 {
+        w.u_order.to_u16()
+    } else {
+        0u16
+    }
+    doc.WarpMesh {
+        kind: w.style,
+        bend: psd_f64_to_f32_safe(w.value, 0.0f32),
+        h_distort: psd_f64_to_f32_safe(w.perspective, 0.0f32),
+        v_distort: psd_f64_to_f32_safe(w.perspective_other, 0.0f32),
+        vertical: w.rotate_vertical,
+        rows,
+        cols,
+        pts: move pts,
+    }
+}
+
+pub fn PsdWarp.from_doc_warp_mesh(m: doc.WarpMesh) -> PsdWarp {
+    let n = if m.pts.len() < doc.MAX_WARP_MESH_PTS { m.pts.len() } else { doc.MAX_WARP_MESH_PTS }
+    let pts: Vec<geom.Pt> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { pts.push(m.pts[i]); i += 1u64 }
+    PsdWarp {
+        style: m.kind,
+        value: m.bend.to_f64(),
+        perspective: m.h_distort.to_f64(),
+        perspective_other: m.v_distort.to_f64(),
+        rotate_vertical: m.vertical,
+        u_order: if m.cols > 0u16 { m.cols.to_i32() } else { 4i32 },
+        v_order: if m.rows > 0u16 { m.rows.to_i32() } else { 4i32 },
+        mesh_points: move pts,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// All 18 adjustment tagged blocks + `clrd` + `grnA` (B-M25)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct PsdLevelRec {
+    pub in_lo: u16 = 0u16
+    pub in_hi: u16 = 255u16
+    pub out_lo: u16 = 0u16
+    pub out_hi: u16 = 255u16
+    /// `10..=999` representing `0.10..=9.99` (`100` = `1.00`).
+    pub gamma: u16 = 100u16
+}
+
+@derive(Eq, Show)
+pub struct PsdLevels {
+    pub version: u16 = 2u16
+    pub records: Vec<PsdLevelRec> = []
+    pub has_extra_trailer: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct PsdCurvePt {
+    pub input: u16 = 0u16
+    pub output: u16 = 0u16
+}
+
+@derive(Eq, Show)
+pub struct PsdCurveChannel {
+    pub channel: u16 = 0u16
+    pub points: Vec<PsdCurvePt> = []
+    /// 256-byte lookup table when `PsdCurves.is_map` is `true`.
+    pub map: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct PsdCurves {
+    pub is_map: bool = false
+    pub version: u16 = 4u16
+    pub curves: Vec<PsdCurveChannel> = []
+    pub extra_curves: Vec<PsdCurveChannel> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct PsdHslRange {
+    pub bounds: [i16; 4] = [0i16, 0i16, 0i16, 0i16]
+    pub hsl: [i16; 3] = [0i16, 0i16, 0i16]
+}
+
+@derive(Eq, Show)
+pub struct PsdHueSat {
+    pub from_legacy_v4: bool = false
+    pub colorize: bool = false
+    pub colorize_hsl: [i16; 3] = [0i16, 25i16, 0i16]
+    pub master_hsl: [i16; 3] = [0i16, 0i16, 0i16]
+    pub ranges: [PsdHslRange; 6] = [PsdHslRange {}; 6]
+    /// Optional trailing bytes (e.g. 36 B `6 × u16[3]`).
+    pub extra_tail: Vec<u8> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct PsdBrightnessContrast {
+    pub brightness: i16 = 0i16
+    pub contrast: i16 = 0i16
+    pub mean: u16 = 127u16
+    pub lab_only: bool = false
+}
+
+/// Modern Brightness/Contrast (`CgEd`) descriptor. Uses `means` per B-M25.
+@derive(Copy, Eq, Show)
+pub struct PsdContentGenExtra {
+    pub version: i32 = 1i32
+    pub brightness: i32 = 0i32
+    pub contrast: i32 = 0i32
+    pub means: i32 = 127i32
+    pub lab: bool = false
+    pub use_legacy: bool = false
+    pub auto_flag: bool = false
+    pub has_means: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct PsdExposure {
+    pub exposure: f32 = 0.0f32
+    pub offset: f32 = 0.0f32
+    pub gamma: f32 = 1.0f32
+}
+
+/// `vibA` descriptor including modern `temperature`, `tint`, and `useLegacy` (B-M25).
+@derive(Copy, Eq, Show)
+pub struct PsdVibrance {
+    pub vibrance: i32 = 0i32
+    pub saturation: i32 = 0i32
+    pub temperature: Option<i32> = .None
+    pub tint: Option<i32> = .None
+    pub use_legacy: Option<bool> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct PsdColorBalance {
+    pub shadows: [i16; 3] = [0i16, 0i16, 0i16]
+    pub midtones: [i16; 3] = [0i16, 0i16, 0i16]
+    pub highlights: [i16; 3] = [0i16, 0i16, 0i16]
+    pub preserve_lum: bool = true
+}
+
+@derive(Eq, Show)
+pub struct PsdBlackWhite {
+    pub red: i32 = 40i32
+    pub yellow: i32 = 60i32
+    pub green: i32 = 40i32
+    pub cyan: i32 = 60i32
+    pub blue: i32 = 20i32
+    pub magenta: i32 = 80i32
+    pub use_tint: bool = false
+    pub tint_color: PsdDescColor = PsdDescColor.Rgb { r: 225.0, g: 211.0, b: 179.0 }
+    pub preset_kind: i32 = 1i32
+    pub preset_file_name: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct PsdPosterize {
+    pub levels: u16 = 4u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct PsdThreshold {
+    pub level: u16 = 128u16
+}
+
+@derive(Eq, Show)
+pub struct PsdGradientMap {
+    pub version: u16 = 1u16
+    pub reverse: bool = false
+    pub dither: bool = false
+    pub method: Option<PsdGradInterp> = .None
+    pub gradient: PsdGradient = PsdGradient {}
+    pub expansion_count: u16 = 2u16
+    pub dummy: u16 = 0u16
+}
+
+@derive(Eq, Show)
+pub struct PsdSelectiveColor {
+    /// `0` = relative, `1` = absolute.
+    pub method: u16 = 0u16
+    /// Slot 0 reserved; slots `1..=9` = R, Y, G, C, B, M, W, N, K.
+    pub ranges: [[i16; 4]; 10] = [[0i16; 4]; 10]
+}
+
+@derive(Eq)
+pub struct PsdChannelMixer {
+    pub monochrome: bool = false
+    /// 1..=4 rows of `(r, g, b, k, constant)` in `-200..=200` percent.
+    pub rows: Vec<[i16; 5]> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct PsdPhotoFilter {
+    /// `2` = `Color10`, `3` = D50-white-normalized 15-bit fixed-point XYZ (`32768` = 1.0).
+    pub version: u16 = 3u16
+    pub xyz: [i32; 3] = [32768i32, 32768i32, 32768i32]
+    pub color: codec_io.Color10 = codec_io.Color10.rgb(60652u16, 35466u16, 0u16)
+    pub density: u32 = 25u32
+    pub preserve_lum: bool = true
+}
+
+@derive(Eq, Show)
+pub struct PsdColorLookup {
+    pub version: u16 = 1u16
+    /// `"3DLUT"`, `"abstractProfile"`, or `"deviceLinkProfile"`.
+    pub lookup_type: str = "3DLUT"
+    pub name: str = ""
+    pub profile_data: Vec<u8> = []
+    /// `"LUTFormatCUBE"`, `"LUTFormat3DL"`, or `"LUTFormatLOOK"`.
+    pub lut_format: str = ""
+    /// Sanitized leaf name (validated via `path_safe`; never opened).
+    pub lut_file_name: str = ""
+    pub lut_data: Vec<u8> = []
+    pub data_order: str = ""
+    pub table_order: str = ""
+    pub dither: bool = false
+    pub lut_blob_hash: str = ""
+}
+
+/// Modern Clarity & Dehaze adjustment block (`clrd`, B-M25).
+@derive(Copy, Eq, Show)
+pub struct PsdClarityDehaze {
+    pub version: i32 = 1i32
+    pub clarity: f64 = 0.0
+    pub dehaze: f64 = 0.0
+}
+
+/// Modern Grain adjustment block (`grnA`, B-M25).
+@derive(Copy, Eq, Show)
+pub struct PsdGrainAdjust {
+    pub version: i32 = 1i32
+    pub amount: f64 = 0.0
+    pub size: f64 = 25.0
+    pub roughness: f64 = 50.0
+    pub seed: i32 = 0i32
+}
+
+/// Tagged union of all 18 classic 8BPS adjustments plus `clrd` and `grnA`.
+@derive(Eq)
+pub enum PsdAdjustment {
+    Levels(PsdLevels)
+    Curves(PsdCurves)
+    HueSat(PsdHueSat)
+    BrightnessContrast(PsdBrightnessContrast)
+    ContentGenExtra(PsdContentGenExtra)
+    Exposure(PsdExposure)
+    Vibrance(PsdVibrance)
+    ColorBalance(PsdColorBalance)
+    BlackWhite(PsdBlackWhite)
+    Invert
+    Posterize(PsdPosterize)
+    Threshold(PsdThreshold)
+    GradientMap(PsdGradientMap)
+    SelectiveColor(PsdSelectiveColor)
+    ChannelMixer(PsdChannelMixer)
+    PhotoFilter(PsdPhotoFilter)
+    ColorLookup(PsdColorLookup)
+    ClarityDehaze(PsdClarityDehaze)
+    Grain(PsdGrainAdjust)
+}
+
+/// Returns `true` for all 18 adjustment keys (`levl`..`clrL`, incl. `hue ` and `CgEd`)
+/// plus `clrd` and `grnA`.
+pub fn is_adjustment_key(key: [u8; 4]) -> bool {
+    codec_io.fourcc_eq(key, "levl")
+        || codec_io.fourcc_eq(key, "curv")
+        || codec_io.fourcc_eq(key, "hue ")
+        || codec_io.fourcc_eq(key, "hue2")
+        || codec_io.fourcc_eq(key, "brit")
+        || codec_io.fourcc_eq(key, "CgEd")
+        || codec_io.fourcc_eq(key, "expA")
+        || codec_io.fourcc_eq(key, "vibA")
+        || codec_io.fourcc_eq(key, "blnc")
+        || codec_io.fourcc_eq(key, "blwh")
+        || codec_io.fourcc_eq(key, "nvrt")
+        || codec_io.fourcc_eq(key, "post")
+        || codec_io.fourcc_eq(key, "thrs")
+        || codec_io.fourcc_eq(key, "grdm")
+        || codec_io.fourcc_eq(key, "selc")
+        || codec_io.fourcc_eq(key, "mixr")
+        || codec_io.fourcc_eq(key, "phfl")
+        || codec_io.fourcc_eq(key, "clrL")
+        || codec_io.fourcc_eq(key, "clrd")
+        || codec_io.fourcc_eq(key, "grnA")
+}
+
+/// Canonical export 4CC key (`hue ` always exports as `hue2`).
+pub fn PsdAdjustment.key(a: PsdAdjustment) -> [u8; 4] {
+    match a {
+        .Levels(_) => ['l', 'e', 'v', 'l']
+        .Curves(_) => ['c', 'u', 'r', 'v']
+        .HueSat(_) => ['h', 'u', 'e', '2']
+        .BrightnessContrast(_) => ['b', 'r', 'i', 't']
+        .ContentGenExtra(_) => ['C', 'g', 'E', 'd']
+        .Exposure(_) => ['e', 'x', 'p', 'A']
+        .Vibrance(_) => ['v', 'i', 'b', 'A']
+        .ColorBalance(_) => ['b', 'l', 'n', 'c']
+        .BlackWhite(_) => ['b', 'l', 'w', 'h']
+        .Invert => ['n', 'v', 'r', 't']
+        .Posterize(_) => ['p', 'o', 's', 't']
+        .Threshold(_) => ['t', 'h', 'r', 's']
+        .GradientMap(_) => ['g', 'r', 'd', 'm']
+        .SelectiveColor(_) => ['s', 'e', 'l', 'c']
+        .ChannelMixer(_) => ['m', 'i', 'x', 'r']
+        .PhotoFilter(_) => ['p', 'h', 'f', 'l']
+        .ColorLookup(_) => ['c', 'l', 'r', 'L']
+        .ClarityDehaze(_) => ['c', 'l', 'r', 'd']
+        .Grain(_) => ['g', 'r', 'n', 'A']
+    }
+}
+
+// --- Individual adjustment parsers & encoders ---
+
+priv fn adj_read_level_rec(mut c: codec_io.BinCursor) -> Result<PsdLevelRec, PsdError> {
+    let .Ok(in_lo) = c.read_u16() else { return .Err(PsdError.truncated("levl record truncated")) }
+    let .Ok(in_hi) = c.read_u16() else { return .Err(PsdError.truncated("levl record truncated")) }
+    let .Ok(out_lo) = c.read_u16() else { return .Err(PsdError.truncated("levl record truncated")) }
+    let .Ok(out_hi) = c.read_u16() else { return .Err(PsdError.truncated("levl record truncated")) }
+    let .Ok(gamma) = c.read_u16() else { return .Err(PsdError.truncated("levl record truncated")) }
+    .Ok(PsdLevelRec { in_lo, in_hi, out_lo, out_hi, gamma })
+}
+
+priv fn adj_write_level_rec(mut w: codec_io.BinWriter, r: PsdLevelRec) {
+    w.write_u16(r.in_lo)
+    w.write_u16(r.in_hi)
+    w.write_u16(r.out_lo)
+    w.write_u16(r.out_hi)
+    w.write_u16(r.gamma)
+}
+
+pub fn parse_levl(data: [u8], order: codec_io.ByteOrder) -> Result<PsdLevels, PsdError> {
+    let c = codec_io.BinCursor.new(data, order)
+    let .Ok(ver) = c.read_u16() else { return .Err(PsdError.truncated("levl header truncated")) }
+    if ver != 2u16 {
+        return .Err(PsdError.unsupported("psd.bad_levl_ver", "unsupported levl version"))
+    }
+    let avail = c.remaining() / 10u64
+    if avail == 0u64 {
+        return .Err(PsdError.truncated("levl missing records"))
+    }
+    let base_n = if avail < PSD_BASE_LEVEL_RECORDS { avail } else { PSD_BASE_LEVEL_RECORDS }
+    let recs: Vec<PsdLevelRec> = Vec.with_capacity(base_n)
+    let i: u64 = 0u64
+    while i < base_n {
+        recs.push(adj_read_level_rec(mut c)?)
+        i += 1u64
+    }
+    let has_extra = false
+    if base_n == PSD_BASE_LEVEL_RECORDS && c.remaining() >= 8u64 {
+        let save = c.pos()
+        let .Ok(sig) = c.read_fourcc() else { return .Err(PsdError.truncated("levl trailer")) }
+        if codec_io.fourcc_eq(sig, "Lvls") {
+            let .Ok(tver) = c.read_u16() else { return .Err(PsdError.truncated("levl trailer ver")) }
+            let .Ok(total_u16) = c.read_u16() else { return .Err(PsdError.truncated("levl trailer count")) }
+            if tver != 3u16 {
+                return .Err(PsdError.unsupported("psd.bad_levl_trailer", "unsupported Lvls trailer version"))
+            }
+            let total = total_u16.to_u64()
+            if total > PSD_MAX_LEVEL_RECORDS {
+                return .Err(PsdError.limit("psd.levl_limit", "levl record count exceeds limit"))
+            }
+            if total > PSD_BASE_LEVEL_RECORDS {
+                let extra = total - PSD_BASE_LEVEL_RECORDS
+                if extra > c.remaining() / 10u64 {
+                    return .Err(PsdError.truncated("levl trailer records truncated"))
+                }
+                let ei: u64 = 0u64
+                while ei < extra {
+                    recs.push(adj_read_level_rec(mut c)?)
+                    ei += 1u64
+                }
+            }
+            has_extra = true
+        } else {
+            let _ = c.seek(save)
+        }
+    }
+    .Ok(PsdLevels { version: ver, records: move recs, has_extra_trailer: has_extra })
+}
+
+pub fn encode_levl(lv: PsdLevels, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    if lv.records.len() > PSD_MAX_LEVEL_RECORDS {
+        return .Err(PsdError.limit("psd.levl_limit", "levl record count exceeds limit"))
+    }
+    let w = codec_io.BinWriter.new(order)
+    w.write_u16(2u16)
+    let i: u64 = 0u64
+    while i < PSD_BASE_LEVEL_RECORDS {
+        let r = if i < lv.records.len() {
+            lv.records[i]
+        } else if i >= 27u64 {
+            PsdLevelRec { in_lo: 0u16, in_hi: 0u16, out_lo: 0u16, out_hi: 0u16, gamma: 0u16 }
+        } else {
+            PsdLevelRec {}
+        }
+        adj_write_level_rec(mut w, r)
+        i += 1u64
+    }
+    if lv.records.len() > PSD_BASE_LEVEL_RECORDS || lv.has_extra_trailer {
+        let total = if lv.records.len() > PSD_BASE_LEVEL_RECORDS { lv.records.len() } else { PSD_BASE_LEVEL_RECORDS }
+        w.write_fourcc(['L', 'v', 'l', 's'])
+        w.write_u16(3u16)
+        w.write_u16(total.to_u16())
+        let ei = PSD_BASE_LEVEL_RECORDS
+        while ei < total {
+            adj_write_level_rec(mut w, lv.records[ei])
+            ei += 1u64
+        }
+    }
+    .Ok(w.into_vec())
+}
+
+priv fn adj_read_one_curve(mut c: codec_io.BinCursor, ch: u16, is_map: bool) -> Result<PsdCurveChannel, PsdError> {
+    if is_map {
+        let .Ok(m) = c.read_vec(256u64, 256u64) else {
+            return .Err(PsdError.truncated("curv 256-byte LUT truncated"))
+        }
+        return .Ok(PsdCurveChannel { channel: ch, map: move m })
+    }
+    let .Ok(cnt_u16) = c.read_u16() else {
+        return .Err(PsdError.truncated("curv point count truncated"))
+    }
+    let cnt = cnt_u16.to_u64()
+    if cnt > PSD_MAX_CURVE_POINTS {
+        return .Err(PsdError.limit("psd.curv_pts_limit", "curv point count exceeds limit"))
+    }
+    if cnt > c.remaining() / 4u64 {
+        return .Err(PsdError.truncated("curv points truncated"))
+    }
+    let pts: Vec<PsdCurvePt> = Vec.with_capacity(cnt)
+    let i: u64 = 0u64
+    while i < cnt {
+        // Wire order is (output, input).
+        let .Ok(out_v) = c.read_u16() else { return .Err(PsdError.truncated("curv output")) }
+        let .Ok(in_v) = c.read_u16() else { return .Err(PsdError.truncated("curv input")) }
+        pts.push(PsdCurvePt { input: in_v, output: out_v })
+        i += 1u64
+    }
+    .Ok(PsdCurveChannel { channel: ch, points: move pts })
+}
+
+priv fn adj_write_one_curve(mut w: codec_io.BinWriter, cc: PsdCurveChannel, is_map: bool) -> Result<(), PsdError> {
+    if is_map {
+        if cc.map.len() != 256u64 {
+            return .Err(PsdError.malformed("psd.bad_curv_map", "curv map must be exactly 256 bytes"))
+        }
+        w.write_bytes(cc.map.view_of())
+        return .Ok(())
+    }
+    if cc.points.len() > PSD_MAX_CURVE_POINTS {
+        return .Err(PsdError.limit("psd.curv_pts_limit", "curv point count exceeds limit"))
+    }
+    w.write_u16(cc.points.len().to_u16())
+    let i: u64 = 0u64
+    while i < cc.points.len() {
+        w.write_u16(cc.points[i].output)
+        w.write_u16(cc.points[i].input)
+        i += 1u64
+    }
+    .Ok(())
+}
+
+pub fn parse_curv(data: [u8], order: codec_io.ByteOrder) -> Result<PsdCurves, PsdError> {
+    let c = codec_io.BinCursor.new(data, order)
+    let .Ok(map_b) = c.read_u8() else { return .Err(PsdError.truncated("curv header truncated")) }
+    let .Ok(ver) = c.read_u16() else { return .Err(PsdError.truncated("curv version truncated")) }
+    let .Ok(mask_or_cnt) = c.read_u32() else { return .Err(PsdError.truncated("curv mask/count truncated")) }
+    if map_b > 1u8 {
+        return .Err(PsdError.malformed("psd.bad_curv_flag", "curv is_map must be 0 or 1"))
+    }
+    if ver != 1u16 && ver != 4u16 {
+        return .Err(PsdError.unsupported("psd.bad_curv_ver", "unsupported curv version"))
+    }
+    let is_map = map_b == 1u8
+    let curves: Vec<PsdCurveChannel> = []
+    if ver == 1u16 {
+        let bit: u32 = 0u32
+        while bit < 32u32 {
+            if (mask_or_cnt & (1u32 << bit)) != 0u32 {
+                curves.push(adj_read_one_curve(mut c, bit.to_u16(), is_map)?)
+            }
+            bit += 1u32
+        }
+    } else {
+        // v4: in 8BPS `curv`, `mask_or_cnt` is a channel bitmask when <= 0xFFFF_FFFF;
+        // check `count` vs bitmask: in v4 spec `mask_or_cnt` is a bitmask of 32 channels
+        // in some writers and a curve count in others (04:363 specifies count).
+        let cnt = mask_or_cnt.to_u64()
+        let min_per = if is_map { 256u64 } else { 2u64 }
+        if cnt <= PSD_MAX_CURVE_CHANNELS && cnt <= c.remaining() / min_per {
+            let save = c.pos()
+            let ok = true
+            let tmp: Vec<PsdCurveChannel> = []
+            let i: u64 = 0u64
+            while i < cnt {
+                match adj_read_one_curve(mut c, i.to_u16(), is_map) {
+                    .Ok(cc) => tmp.push(move cc)
+                    .Err(_) => { ok = false; break }
+                }
+                i += 1u64
+            }
+            if ok {
+                curves = move tmp
+            } else {
+                // Fall back to 32-bit channel bitmask used by some v4 writers.
+                let _ = c.seek(save)
+                let bit: u32 = 0u32
+                while bit < 32u32 {
+                    if (mask_or_cnt & (1u32 << bit)) != 0u32 {
+                        curves.push(adj_read_one_curve(mut c, bit.to_u16(), is_map)?)
+                    }
+                    bit += 1u32
+                }
+            }
+        } else {
+            let bit: u32 = 0u32
+            while bit < 32u32 {
+                if (mask_or_cnt & (1u32 << bit)) != 0u32 {
+                    curves.push(adj_read_one_curve(mut c, bit.to_u16(), is_map)?)
+                }
+                bit += 1u32
+            }
+        }
+    }
+    let extra: Vec<PsdCurveChannel> = []
+    if c.remaining() >= 10u64 {
+        let save = c.pos()
+        let .Ok(sig) = c.read_fourcc() else { return .Err(PsdError.truncated("curv trailer")) }
+        if codec_io.fourcc_eq(sig, "Crv ") {
+            let .Ok(tver) = c.read_u16() else { return .Err(PsdError.truncated("Crv  ver")) }
+            let .Ok(tcnt_u32) = c.read_u32() else { return .Err(PsdError.truncated("Crv  count")) }
+            if tver != 4u16 && tver != 3u16 {
+                return .Err(PsdError.unsupported("psd.bad_curv_trailer", "unsupported Crv  trailer version"))
+            }
+            let tcnt = tcnt_u32.to_u64()
+            let min_per = if is_map { 258u64 } else { 4u64 }
+            if tcnt > PSD_MAX_CURVE_CHANNELS {
+                return .Err(PsdError.limit("psd.curv_limit", "Crv  trailer count exceeds limit"))
+            }
+            if tcnt > c.remaining() / min_per {
+                return .Err(PsdError.truncated("Crv  trailer truncated"))
+            }
+            let ti: u64 = 0u64
+            while ti < tcnt {
+                let .Ok(ch) = c.read_u16() else { return .Err(PsdError.truncated("Crv  channel")) }
+                extra.push(adj_read_one_curve(mut c, ch, is_map)?)
+                ti += 1u64
+            }
+        } else {
+            let _ = c.seek(save)
+        }
+    }
+    .Ok(PsdCurves { is_map, version: ver, curves: move curves, extra_curves: move extra })
+}
+
+pub fn encode_curv(cv: PsdCurves, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    if cv.curves.len() > PSD_MAX_CURVE_CHANNELS || cv.extra_curves.len() > PSD_MAX_CURVE_CHANNELS {
+        return .Err(PsdError.limit("psd.curv_limit", "curv channel count exceeds limit"))
+    }
+    let w = codec_io.BinWriter.new(order)
+    w.write_u8(if cv.is_map { 1u8 } else { 0u8 })
+    // Emit v1 bitmask for channels 0..31 so sparse channel indices round-trip unambiguously.
+    let mask: u32 = 0u32
+    let i: u64 = 0u64
+    while i < cv.curves.len() {
+        let ch = cv.curves[i].channel
+        if ch < 32u16 { mask = mask | (1u32 << ch.to_u32()) }
+        i += 1u64
+    }
+    w.write_u16(1u16)
+    w.write_u32(mask)
+    let bit: u16 = 0u16
+    while bit < 32u16 {
+        if (mask & (1u32 << bit.to_u32())) != 0u32 {
+            let j: u64 = 0u64
+            while j < cv.curves.len() {
+                if cv.curves[j].channel == bit {
+                    adj_write_one_curve(mut w, cv.curves[j], cv.is_map)?
+                    break
+                }
+                j += 1u64
+            }
+        }
+        bit += 1u16
+    }
+    // Always emit the `Crv ` v4 trailer (count 0 when empty) for 8BPS reader compatibility.
+    w.write_fourcc(['C', 'r', 'v', ' '])
+    w.write_u16(4u16)
+    w.write_u32(cv.extra_curves.len().to_u32())
+    let ei: u64 = 0u64
+    while ei < cv.extra_curves.len() {
+        w.write_u16(cv.extra_curves[ei].channel)
+        adj_write_one_curve(mut w, cv.extra_curves[ei], cv.is_map)?
+        ei += 1u64
+    }
+    .Ok(w.into_vec())
+}
+
+@inline
+priv fn adj_scale_hue_v4(h: i16) -> i16 {
+    psd_clamp_i32_from_f64(h.to_f64() * 1.8, -180i32, 180i32).to_i16()
+}
+
+pub fn parse_hue(data: [u8], is_v4: bool, order: codec_io.ByteOrder) -> Result<PsdHueSat, PsdError> {
+    let c = codec_io.BinCursor.new(data, order)
+    if c.remaining() < 100u64 {
+        return .Err(PsdError.truncated("hue/hue2 block shorter than 100 bytes"))
+    }
+    let .Ok(ver) = c.read_u16() else { return .Err(PsdError.truncated("hue ver")) }
+    if ver != 2u16 {
+        return .Err(PsdError.unsupported("psd.bad_hue_ver", "unsupported hue/hue2 version"))
+    }
+    let .Ok(col_b) = c.read_u8() else { return .Err(PsdError.truncated("hue colorize")) }
+    let .Ok(_pad) = c.read_u8() else { return .Err(PsdError.truncated("hue pad")) }
+    let col_hsl: [i16; 3] = [0i16; 3]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let .Ok(v) = c.read_i16() else { return .Err(PsdError.truncated("hue col_hsl")) }
+        col_hsl[k] = v
+        k += 1u64
+    }
+    let master_hsl: [i16; 3] = [0i16; 3]
+    k = 0u64
+    while k < 3u64 {
+        let .Ok(v) = c.read_i16() else { return .Err(PsdError.truncated("hue master_hsl")) }
+        master_hsl[k] = v
+        k += 1u64
+    }
+    if is_v4 {
+        col_hsl[0] = adj_scale_hue_v4(col_hsl[0])
+        master_hsl[0] = adj_scale_hue_v4(master_hsl[0])
+    }
+    let ranges: [PsdHslRange; 6] = [PsdHslRange {}; 6]
+    let ri: u64 = 0u64
+    while ri < 6u64 {
+        let b: [i16; 4] = [0i16; 4]
+        let bi: u64 = 0u64
+        while bi < 4u64 {
+            let .Ok(v) = c.read_i16() else { return .Err(PsdError.truncated("hue range")) }
+            b[bi] = v
+            bi += 1u64
+        }
+        let h: [i16; 3] = [0i16; 3]
+        let hi: u64 = 0u64
+        while hi < 3u64 {
+            let .Ok(v) = c.read_i16() else { return .Err(PsdError.truncated("hue range hsl")) }
+            h[hi] = v
+            hi += 1u64
+        }
+        if is_v4 { h[0] = adj_scale_hue_v4(h[0]) }
+        ranges[ri] = PsdHslRange { bounds: b, hsl: h }
+        ri += 1u64
+    }
+    let tail: Vec<u8> = []
+    let rem = c.remaining()
+    if rem > 0u64 && rem <= PSD_MAX_HUE_TAIL_BYTES && !psd_is_all_zero(data, c.pos(), data.len()) {
+        if c.read_vec(rem, PSD_MAX_HUE_TAIL_BYTES) is .Ok(tv) {
+            tail = move tv
+        }
+    }
+    .Ok(PsdHueSat {
+        from_legacy_v4: is_v4,
+        colorize: col_b != 0u8,
+        colorize_hsl: col_hsl,
+        master_hsl,
+        ranges,
+        extra_tail: move tail,
+    })
+}
+
+pub fn encode_hue2(hs: PsdHueSat, order: codec_io.ByteOrder) -> Vec<u8> {
+    let w = codec_io.BinWriter.with_capacity(order, 100u64 + hs.extra_tail.len())
+    w.write_u16(2u16)
+    w.write_u8(if hs.colorize { 1u8 } else { 0u8 })
+    w.write_u8(0u8)
+    let k: u64 = 0u64
+    while k < 3u64 { w.write_i16(hs.colorize_hsl[k]); k += 1u64 }
+    k = 0u64
+    while k < 3u64 { w.write_i16(hs.master_hsl[k]); k += 1u64 }
+    let ri: u64 = 0u64
+    while ri < 6u64 {
+        let bi: u64 = 0u64
+        while bi < 4u64 { w.write_i16(hs.ranges[ri].bounds[bi]); bi += 1u64 }
+        let hi: u64 = 0u64
+        while hi < 3u64 { w.write_i16(hs.ranges[ri].hsl[hi]); hi += 1u64 }
+        ri += 1u64
+    }
+    if !hs.extra_tail.is_empty() && hs.extra_tail.len() <= PSD_MAX_HUE_TAIL_BYTES {
+        w.write_bytes(hs.extra_tail.view_of())
+    }
+    w.into_vec()
+}
+
+pub fn parse_brit(data: [u8], order: codec_io.ByteOrder) -> Result<PsdBrightnessContrast, PsdError> {
+    if data.len() < 6u64 {
+        return .Err(PsdError.truncated("brit block shorter than 6 bytes"))
+    }
+    .Ok(PsdBrightnessContrast {
+        brightness: order.load_i16(data, 0u64),
+        contrast: order.load_i16(data, 2u64),
+        mean: order.load_u16(data, 4u64),
+        lab_only: if data.len() >= 7u64 { data[6u64] != 0u8 } else { false },
+    })
+}
+
+pub fn encode_brit(bc: PsdBrightnessContrast, order: codec_io.ByteOrder) -> Vec<u8> {
+    let w = codec_io.BinWriter.with_capacity(order, 8u64)
+    w.write_i16(bc.brightness)
+    w.write_i16(bc.contrast)
+    w.write_u16(bc.mean)
+    w.write_u8(if bc.lab_only { 1u8 } else { 0u8 })
+    w.write_u8(0u8)
+    w.into_vec()
+}
+
+priv fn adj_cged_from_desc(a: codec_io.DescArena, root: codec_io.DescId) -> PsdContentGenExtra {
+    // B-M25: wire key is `means` (not `Mean`).
+    let m_opt = a.get_i32(root, "means")
+    let (means, has_means) = match m_opt {
+        .Some(v) => (v, true)
+        .None => (127i32, false)
+    }
+    PsdContentGenExtra {
+        version: a.get_i32(root, "Vrsn") ?? 1i32,
+        brightness: a.get_i32(root, "Brgh") ?? 0i32,
+        contrast: a.get_i32(root, "Cntr") ?? 0i32,
+        means,
+        lab: a.get_bool(root, "Lab ") ?? false,
+        use_legacy: a.get_bool(root, "useLegacy") ?? false,
+        auto_flag: a.get_bool(root, "Auto") ?? false,
+        has_means,
+    }
+}
+
+pub fn parse_cged(data: [u8], order: codec_io.ByteOrder, caps: codec_io.DescCaps) -> Result<PsdContentGenExtra, PsdError> {
+    let (a, root, _end) = psd_desc_read_v16(data, 0u64, order, caps, "psd.bad_cged")?
+    .Ok(adj_cged_from_desc(a, root))
+}
+
+/// Parses `CgEd` as modern Brightness/Contrast only when at least one B/C key
+/// is present. Returns `.Ok(.None)` for valid preset-metadata `CgEd` blocks
+/// (e.g. `presetKind`/`presetFileName` attached to `levl`/`curv`/`expA`/`hue2`/`mixr`)
+/// so callers preserve them via `ForeignBlock` passthrough instead of clobbering them.
+pub fn parse_cged_opt(data: [u8], order: codec_io.ByteOrder, caps: codec_io.DescCaps) -> Result<Option<PsdContentGenExtra>, PsdError> {
+    let (a, root, _end) = psd_desc_read_v16(data, 0u64, order, caps, "psd.bad_cged")?
+    let is_bc = a.get(root, "Brgh") is .Some(_)
+        || a.get(root, "Cntr") is .Some(_)
+        || a.get(root, "means") is .Some(_)
+        || a.get(root, "useLegacy") is .Some(_)
+        || a.get(root, "Lab ") is .Some(_)
+        || a.get(root, "Auto") is .Some(_)
+    if !is_bc { return .Ok(.None) }
+    .Ok(.Some(adj_cged_from_desc(a, root)))
+}
+
+pub fn encode_cged(cg: PsdContentGenExtra, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    let a = codec_io.DescArena.new()
+    let vv = a.push_long(cg.version)
+    let vb = a.push_long(cg.brightness)
+    let vc = a.push_long(cg.contrast)
+    let vl = a.push_bool(cg.lab)
+    let vul = a.push_bool(cg.use_legacy)
+    let vau = a.push_bool(cg.auto_flag)
+    let es: Vec<codec_io.DescEntry> = [
+        psd_de4("Vrsn", vv),
+        psd_de4("Brgh", vb),
+        psd_de4("Cntr", vc),
+    ]
+    if cg.has_means {
+        let vm = a.push_long(cg.means)
+        es.push(psd_dei("means", vm))
+    }
+    es.push(psd_de4("Lab ", vl))
+    es.push(psd_dei("useLegacy", vul))
+    es.push(psd_de4("Auto", vau))
+    let root = a.push_obj("", false, codec_io.DescKey.fourcc("null"), move es)
+    psd_desc_write_v16(a, root, order, "psd.encode_cged")
+}
+
+pub fn parse_expa(data: [u8], order: codec_io.ByteOrder) -> Result<PsdExposure, PsdError> {
+    if data.len() < 14u64 {
+        return .Err(PsdError.truncated("expA block shorter than 14 bytes"))
+    }
+    let ver = order.load_u16(data, 0u64)
+    if ver != 1u16 {
+        return .Err(PsdError.unsupported("psd.bad_expa_ver", "unsupported expA version"))
+    }
+    let exposure = order.load_f32(data, 2u64)
+    let offset = order.load_f32(data, 6u64)
+    let gamma = order.load_f32(data, 10u64)
+    if !std.f32.is_finite(exposure) || !std.f32.is_finite(offset) || !std.f32.is_finite(gamma) {
+        return .Err(PsdError.non_finite("expA contains non-finite float"))
+    }
+    .Ok(PsdExposure { exposure, offset, gamma })
+}
+
+pub fn encode_expa(ex: PsdExposure, order: codec_io.ByteOrder) -> Vec<u8> {
+    let w = codec_io.BinWriter.with_capacity(order, 16u64)
+    w.write_u16(1u16)
+    w.write_f32(psd_fin_f32(ex.exposure, 0.0f32))
+    w.write_f32(psd_fin_f32(ex.offset, 0.0f32))
+    w.write_f32(psd_fin_f32(ex.gamma, 1.0f32))
+    w.write_u16(0u16)
+    w.into_vec()
+}
+
+pub fn parse_viba(data: [u8], order: codec_io.ByteOrder, caps: codec_io.DescCaps) -> Result<PsdVibrance, PsdError> {
+    let (a, root, _end) = psd_desc_read_v16(data, 0u64, order, caps, "psd.bad_viba")?
+    .Ok(PsdVibrance {
+        vibrance: a.get_i32(root, "vibrance") ?? 0i32,
+        saturation: a.get_i32(root, "Strt") ?? 0i32,
+        temperature: a.get_i32(root, "temperature"),
+        tint: a.get_i32(root, "tint"),
+        use_legacy: a.get_bool(root, "useLegacy"),
+    })
+}
+
+pub fn encode_viba(vb: PsdVibrance, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    let a = codec_io.DescArena.new()
+    let vv = a.push_long(vb.vibrance)
+    let vs = a.push_long(vb.saturation)
+    let es: Vec<codec_io.DescEntry> = [psd_dei("vibrance", vv), psd_de4("Strt", vs)]
+    if vb.temperature is .Some(t) {
+        let vt = a.push_long(t)
+        es.push(psd_dei("temperature", vt))
+    }
+    if vb.tint is .Some(tn) {
+        let vtn = a.push_long(tn)
+        es.push(psd_dei("tint", vtn))
+    }
+    if vb.use_legacy is .Some(ul) {
+        let vul = a.push_bool(ul)
+        es.push(psd_dei("useLegacy", vul))
+    }
+    let root = a.push_obj("", false, codec_io.DescKey.fourcc("null"), move es)
+    psd_desc_write_v16(a, root, order, "psd.encode_viba")
+}
+
+pub fn parse_blnc(data: [u8], order: codec_io.ByteOrder) -> Result<PsdColorBalance, PsdError> {
+    if data.len() < 19u64 {
+        return .Err(PsdError.truncated("blnc block shorter than 19 bytes"))
+    }
+    .Ok(PsdColorBalance {
+        shadows: [order.load_i16(data, 0u64), order.load_i16(data, 2u64), order.load_i16(data, 4u64)],
+        midtones: [order.load_i16(data, 6u64), order.load_i16(data, 8u64), order.load_i16(data, 10u64)],
+        highlights: [order.load_i16(data, 12u64), order.load_i16(data, 14u64), order.load_i16(data, 16u64)],
+        preserve_lum: data[18u64] != 0u8,
+    })
+}
+
+pub fn encode_blnc(cb: PsdColorBalance, order: codec_io.ByteOrder) -> Vec<u8> {
+    let w = codec_io.BinWriter.with_capacity(order, 20u64)
+    let i: u64 = 0u64
+    while i < 3u64 { w.write_i16(cb.shadows[i]); i += 1u64 }
+    i = 0u64
+    while i < 3u64 { w.write_i16(cb.midtones[i]); i += 1u64 }
+    i = 0u64
+    while i < 3u64 { w.write_i16(cb.highlights[i]); i += 1u64 }
+    w.write_u8(if cb.preserve_lum { 1u8 } else { 0u8 })
+    w.write_u8(0u8)
+    w.into_vec()
+}
+
+pub fn parse_blwh(data: [u8], order: codec_io.ByteOrder, caps: codec_io.DescCaps) -> Result<PsdBlackWhite, PsdError> {
+    let (a, root, _end) = psd_desc_read_v16(data, 0u64, order, caps, "psd.bad_blwh")?
+    let tc = parse_desc_color_key(a, root, "tintColor") ?? PsdDescColor.Rgb { r: 225.0, g: 211.0, b: 179.0 }
+    let pfn_raw = a.get_text(root, "blackAndWhitePresetFileName") ?? ""
+    let pfn = if pfn_raw.is_empty() { "" } else { path_safe.sanitize_leaf_lossy(pfn_raw, "") }
+    .Ok(PsdBlackWhite {
+        red: a.get_i32(root, "Rd  ") ?? 40i32,
+        yellow: a.get_i32(root, "Yllw") ?? 60i32,
+        green: a.get_i32(root, "Grn ") ?? 40i32,
+        cyan: a.get_i32(root, "Cyn ") ?? 60i32,
+        blue: a.get_i32(root, "Bl  ") ?? 20i32,
+        magenta: a.get_i32(root, "Mgnt") ?? 80i32,
+        use_tint: a.get_bool(root, "useTint") ?? false,
+        tint_color: move tc,
+        preset_kind: a.get_i32(root, "bwPresetKind") ?? 1i32,
+        preset_file_name: pfn,
+    })
+}
+
+pub fn encode_blwh(bw: PsdBlackWhite, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    let a = codec_io.DescArena.new()
+    let vr = a.push_long(bw.red)
+    let vy = a.push_long(bw.yellow)
+    let vg = a.push_long(bw.green)
+    let vc = a.push_long(bw.cyan)
+    let vb = a.push_long(bw.blue)
+    let vm = a.push_long(bw.magenta)
+    let vut = a.push_bool(bw.use_tint)
+    let vtc = write_desc_color(mut a, bw.tint_color)
+    let vpk = a.push_long(bw.preset_kind)
+    let vpfn = a.push_text(bw.preset_file_name, true)
+    let root = a.push_obj("", false, codec_io.DescKey.fourcc("null"), [
+        psd_dei("bwPresetKind", vpk),
+        psd_dei("blackAndWhitePresetFileName", vpfn),
+        psd_de4("Rd  ", vr),
+        psd_de4("Yllw", vy),
+        psd_de4("Grn ", vg),
+        psd_de4("Cyn ", vc),
+        psd_de4("Bl  ", vb),
+        psd_de4("Mgnt", vm),
+        psd_dei("useTint", vut),
+        psd_dei("tintColor", vtc),
+    ])
+    psd_desc_write_v16(a, root, order, "psd.encode_blwh")
+}
+
+pub fn parse_post(data: [u8], order: codec_io.ByteOrder) -> Result<PsdPosterize, PsdError> {
+    if data.len() < 2u64 { return .Err(PsdError.truncated("post block shorter than 2 bytes")) }
+    let lv = order.load_u16(data, 0u64)
+    .Ok(PsdPosterize { levels: if lv < 2u16 { 2u16 } else if lv > 255u16 { 255u16 } else { lv } })
+}
+
+pub fn encode_post(p: PsdPosterize, order: codec_io.ByteOrder) -> Vec<u8> {
+    let w = codec_io.BinWriter.with_capacity(order, 4u64)
+    let lv = if p.levels < 2u16 { 2u16 } else if p.levels > 255u16 { 255u16 } else { p.levels }
+    w.write_u16(lv)
+    w.write_u16(0u16)
+    w.into_vec()
+}
+
+pub fn parse_thrs(data: [u8], order: codec_io.ByteOrder) -> Result<PsdThreshold, PsdError> {
+    if data.len() < 2u64 { return .Err(PsdError.truncated("thrs block shorter than 2 bytes")) }
+    let lv = order.load_u16(data, 0u64)
+    .Ok(PsdThreshold { level: if lv < 1u16 { 1u16 } else if lv > 255u16 { 255u16 } else { lv } })
+}
+
+pub fn encode_thrs(t: PsdThreshold, order: codec_io.ByteOrder) -> Vec<u8> {
+    let w = codec_io.BinWriter.with_capacity(order, 4u64)
+    let lv = if t.level < 1u16 { 1u16 } else if t.level > 255u16 { 255u16 } else { t.level }
+    w.write_u16(lv)
+    w.write_u16(0u16)
+    w.into_vec()
+}
+
+pub fn parse_grdm(data: [u8], order: codec_io.ByteOrder) -> Result<PsdGradientMap, PsdError> {
+    let c = codec_io.BinCursor.new(data, order)
+    let .Ok(ver) = c.read_u16() else { return .Err(PsdError.truncated("grdm header truncated")) }
+    if ver != 1u16 && ver != 3u16 {
+        return .Err(PsdError.unsupported("psd.bad_grdm_ver", "unsupported grdm version"))
+    }
+    let .Ok(rev_b) = c.read_u8() else { return .Err(PsdError.truncated("grdm reverse")) }
+    let .Ok(dit_b) = c.read_u8() else { return .Err(PsdError.truncated("grdm dither")) }
+    let method: Option<PsdGradInterp> = .None
+    if ver == 3u16 {
+        let .Ok(mtag) = c.read_fourcc() else { return .Err(PsdError.truncated("grdm v3 method")) }
+        method = PsdGradInterp.from_fourcc(mtag)
+    }
+    let .Ok(uname) = c.read_ustring_in(order, PSD_MAX_LAYER_NAME_UNITS, false) else {
+        return .Err(PsdError.truncated("grdm name truncated"))
+    }
+    let .Ok(cc_u16) = c.read_u16() else { return .Err(PsdError.truncated("grdm color stop count")) }
+    let cc = cc_u16.to_u64()
+    if cc > PSD_MAX_GRAD_STOPS {
+        return .Err(PsdError.limit("psd.grdm_limit", "grdm color stop count exceeds limit"))
+    }
+    if cc > c.remaining() / 20u64 {
+        return .Err(PsdError.truncated("grdm color stops truncated"))
+    }
+    let g = PsdGradient { name: uname.display_name() }
+    let i: u64 = 0u64
+    while i < cc {
+        let .Ok(loc) = c.read_u32() else { return .Err(PsdError.truncated("grdm cstop loc")) }
+        let .Ok(mid) = c.read_u32() else { return .Err(PsdError.truncated("grdm cstop mid")) }
+        let .Ok(col10) = codec_io.Color10.read(mut c) else { return .Err(PsdError.truncated("grdm cstop color")) }
+        let .Ok(stype) = c.read_u16() else { return .Err(PsdError.truncated("grdm cstop type")) }
+        g.color_stops.push(PsdGradColorStop {
+            location: if loc > 4096u32 { 4096u32 } else { loc },
+            midpoint: if mid > 100u32 { 100u32 } else { mid },
+            stop_type: stype,
+            color: PsdDescColor.from_color10(col10),
+        })
+        i += 1u64
+    }
+    let .Ok(tc_u16) = c.read_u16() else { return .Err(PsdError.truncated("grdm opacity stop count")) }
+    let tc = tc_u16.to_u64()
+    if tc > PSD_MAX_GRAD_STOPS {
+        return .Err(PsdError.limit("psd.grdm_limit", "grdm opacity stop count exceeds limit"))
+    }
+    if tc > c.remaining() / 10u64 {
+        return .Err(PsdError.truncated("grdm opacity stops truncated"))
+    }
+    i = 0u64
+    while i < tc {
+        let .Ok(loc) = c.read_u32() else { return .Err(PsdError.truncated("grdm tstop loc")) }
+        let .Ok(mid) = c.read_u32() else { return .Err(PsdError.truncated("grdm tstop mid")) }
+        let .Ok(op) = c.read_u16() else { return .Err(PsdError.truncated("grdm tstop opacity")) }
+        let op_clamped = if op > 255u16 { 255u16 } else { op }
+        g.opacity_stops.push(PsdGradOpacityStop {
+            location: if loc > 4096u32 { 4096u32 } else { loc },
+            midpoint: if mid > 100u32 { 100u32 } else { mid },
+            opacity_pct: op_clamped.to_f64() * (100.0 / 255.0),
+        })
+        i += 1u64
+    }
+    let exp_count: u16 = 2u16
+    let dummy: u16 = 0u16
+    if c.remaining() >= 6u64 {
+        let .Ok(ec) = c.read_u16() else { return .Err(PsdError.truncated("grdm exp_count")) }
+        let .Ok(interp) = c.read_u16() else { return .Err(PsdError.truncated("grdm interp")) }
+        let .Ok(elen) = c.read_u16() else { return .Err(PsdError.truncated("grdm len")) }
+        exp_count = ec
+        g.smoothness = (if interp > 4096u16 { 4096u16 } else { interp }).to_f64()
+        if elen >= 32u16 && c.remaining() >= 32u64 {
+            let .Ok(mode) = c.read_u16() else { return .Err(PsdError.truncated("grdm mode")) }
+            let .Ok(seed) = c.read_u32() else { return .Err(PsdError.truncated("grdm seed")) }
+            let .Ok(st) = c.read_u16() else { return .Err(PsdError.truncated("grdm show_trans")) }
+            let .Ok(vc) = c.read_u16() else { return .Err(PsdError.truncated("grdm use_vec")) }
+            let .Ok(rough) = c.read_u32() else { return .Err(PsdError.truncated("grdm rough")) }
+            let .Ok(cm) = c.read_u16() else { return .Err(PsdError.truncated("grdm color_model")) }
+            g.is_noise = mode == 1u16
+            g.seed = seed
+            g.show_transparency = st != 0u16
+            g.use_vector_color = vc != 0u16
+            g.roughness = rough
+            g.color_model = cm
+            let mi: u64 = 0u64
+            while mi < 4u64 {
+                let .Ok(v) = c.read_u16() else { return .Err(PsdError.truncated("grdm min")) }
+                g.min_vals[mi] = v
+                mi += 1u64
+            }
+            mi = 0u64
+            while mi < 4u64 {
+                let .Ok(v) = c.read_u16() else { return .Err(PsdError.truncated("grdm max")) }
+                g.max_vals[mi] = v
+                mi += 1u64
+            }
+            if c.remaining() >= 2u64 {
+                if c.read_u16() is .Ok(dv) { dummy = dv }
+            }
+        }
+    }
+    .Ok(PsdGradientMap {
+        version: ver,
+        reverse: rev_b != 0u8,
+        dither: dit_b != 0u8,
+        method,
+        gradient: move g,
+        expansion_count: exp_count,
+        dummy,
+    })
+}
+
+pub fn encode_grdm(gm: PsdGradientMap, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    if gm.gradient.color_stops.len() > PSD_MAX_GRAD_STOPS
+        || gm.gradient.opacity_stops.len() > PSD_MAX_GRAD_STOPS
+    {
+        return .Err(PsdError.limit("psd.grdm_limit", "grdm stop count exceeds limit"))
+    }
+    let w = codec_io.BinWriter.new(order)
+    let ver: u16 = if gm.version == 3u16 || gm.method is .Some(_) { 3u16 } else { 1u16 }
+    w.write_u16(ver)
+    w.write_u8(if gm.reverse { 1u8 } else { 0u8 })
+    w.write_u8(if gm.dither { 1u8 } else { 0u8 })
+    if ver == 3u16 {
+        let m = gm.method ?? .Classic
+        w.write_fourcc(m.to_fourcc())
+    }
+    match w.write_ustring(gm.gradient.name, .Always) {
+        .Ok(()) => {}
+        .Err(m) => return .Err(PsdError.malformed("psd.encode_grdm", m))
+    }
+    w.write_u16(gm.gradient.color_stops.len().to_u16())
+    let i: u64 = 0u64
+    while i < gm.gradient.color_stops.len() {
+        let s = gm.gradient.color_stops[i]
+        w.write_u32(if s.location > 4096u32 { 4096u32 } else { s.location })
+        w.write_u32(if s.midpoint > 100u32 { 100u32 } else { s.midpoint })
+        s.color.to_color10().write(mut w)
+        w.write_u16(s.stop_type)
+        i += 1u64
+    }
+    w.write_u16(gm.gradient.opacity_stops.len().to_u16())
+    i = 0u64
+    while i < gm.gradient.opacity_stops.len() {
+        let s = gm.gradient.opacity_stops[i]
+        w.write_u32(if s.location > 4096u32 { 4096u32 } else { s.location })
+        w.write_u32(if s.midpoint > 100u32 { 100u32 } else { s.midpoint })
+        w.write_u16(psd_clamp_u16_from_f64(s.opacity_pct * (255.0 / 100.0), 0u16, 255u16))
+        i += 1u64
+    }
+    w.write_u16(gm.expansion_count)
+    w.write_u16(psd_clamp_u16_from_f64(gm.gradient.smoothness, 0u16, 4096u16))
+    w.write_u16(32u16)
+    w.write_u16(if gm.gradient.is_noise { 1u16 } else { 0u16 })
+    w.write_u32(gm.gradient.seed)
+    w.write_u16(if gm.gradient.show_transparency { 1u16 } else { 0u16 })
+    w.write_u16(if gm.gradient.use_vector_color { 1u16 } else { 0u16 })
+    w.write_u32(gm.gradient.roughness)
+    w.write_u16(gm.gradient.color_model)
+    i = 0u64
+    while i < 4u64 { w.write_u16(gm.gradient.min_vals[i]); i += 1u64 }
+    i = 0u64
+    while i < 4u64 { w.write_u16(gm.gradient.max_vals[i]); i += 1u64 }
+    w.write_u16(gm.dummy)
+    .Ok(w.into_vec())
+}
+
+pub fn parse_selc(data: [u8], order: codec_io.ByteOrder) -> Result<PsdSelectiveColor, PsdError> {
+    if data.len() < 84u64 {
+        return .Err(PsdError.truncated("selc block shorter than 84 bytes"))
+    }
+    let ver = order.load_u16(data, 0u64)
+    if ver != 1u16 {
+        return .Err(PsdError.unsupported("psd.bad_selc_ver", "unsupported selc version"))
+    }
+    let method = order.load_u16(data, 2u64)
+    let ranges: [[i16; 4]; 10] = [[0i16; 4]; 10]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let base = 4u64 + i * 8u64
+        ranges[i] = [
+            order.load_i16(data, base),
+            order.load_i16(data, base + 2u64),
+            order.load_i16(data, base + 4u64),
+            order.load_i16(data, base + 6u64),
+        ]
+        i += 1u64
+    }
+    .Ok(PsdSelectiveColor { method, ranges })
+}
+
+pub fn encode_selc(sc: PsdSelectiveColor, order: codec_io.ByteOrder) -> Vec<u8> {
+    let w = codec_io.BinWriter.with_capacity(order, 84u64)
+    w.write_u16(1u16)
+    w.write_u16(sc.method)
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let j: u64 = 0u64
+        while j < 4u64 { w.write_i16(sc.ranges[i][j]); j += 1u64 }
+        i += 1u64
+    }
+    w.into_vec()
+}
+
+pub fn parse_mixr(data: [u8], order: codec_io.ByteOrder) -> Result<PsdChannelMixer, PsdError> {
+    if data.len() < 14u64 {
+        return .Err(PsdError.truncated("mixr block shorter than 14 bytes"))
+    }
+    let ver = order.load_u16(data, 0u64)
+    if ver != 1u16 {
+        return .Err(PsdError.unsupported("psd.bad_mixr_ver", "unsupported mixr version"))
+    }
+    let mono = order.load_u16(data, 2u64) != 0u16
+    let avail = (data.len() - 4u64) / 10u64
+    let n = if avail > 4u64 { 4u64 } else { avail }
+    let rows: Vec<[i16; 5]> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let base = 4u64 + i * 10u64
+        rows.push([
+            order.load_i16(data, base),
+            order.load_i16(data, base + 2u64),
+            order.load_i16(data, base + 4u64),
+            order.load_i16(data, base + 6u64),
+            order.load_i16(data, base + 8u64),
+        ])
+        i += 1u64
+    }
+    .Ok(PsdChannelMixer { monochrome: mono, rows: move rows })
+}
+
+pub fn encode_mixr(cm: PsdChannelMixer, order: codec_io.ByteOrder) -> Vec<u8> {
+    let w = codec_io.BinWriter.with_capacity(order, 44u64)
+    w.write_u16(1u16)
+    w.write_u16(if cm.monochrome { 1u16 } else { 0u16 })
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let row: [i16; 5] = if i < cm.rows.len() {
+            cm.rows[i]
+        } else {
+            let d: [i16; 5] = [0i16; 5]
+            if !cm.monochrome { d[i] = 100i16 }
+            d
+        }
+        let j: u64 = 0u64
+        while j < 5u64 { w.write_i16(row[j]); j += 1u64 }
+        i += 1u64
+    }
+    w.into_vec()
+}
+
+pub fn parse_phfl(data: [u8], order: codec_io.ByteOrder) -> Result<PsdPhotoFilter, PsdError> {
+    if data.len() < 2u64 { return .Err(PsdError.truncated("phfl header truncated")) }
+    let ver = order.load_u16(data, 0u64)
+    if ver == 3u16 {
+        if data.len() < 19u64 { return .Err(PsdError.truncated("phfl v3 shorter than 19 bytes")) }
+        return .Ok(PsdPhotoFilter {
+            version: 3u16,
+            xyz: [order.load_i32(data, 2u64), order.load_i32(data, 6u64), order.load_i32(data, 10u64)],
+            density: order.load_u32(data, 14u64),
+            preserve_lum: data[18u64] != 0u8,
+        })
+    }
+    if ver == 2u16 {
+        if data.len() < 17u64 { return .Err(PsdError.truncated("phfl v2 shorter than 17 bytes")) }
+        let .Ok(col) = codec_io.Color10.from_bytes(data, 2u64, order) else {
+            return .Err(PsdError.truncated("phfl v2 color truncated"))
+        }
+        return .Ok(PsdPhotoFilter {
+            version: 2u16,
+            color: col,
+            density: order.load_u32(data, 12u64),
+            preserve_lum: data[16u64] != 0u8,
+        })
+    }
+    .Err(PsdError.unsupported("psd.bad_phfl_ver", "unsupported phfl version"))
+}
+
+pub fn encode_phfl(pf: PsdPhotoFilter, order: codec_io.ByteOrder) -> Vec<u8> {
+    let w = codec_io.BinWriter.with_capacity(order, 20u64)
+    if pf.version == 2u16 {
+        w.write_u16(2u16)
+        pf.color.write(mut w)
+        w.write_u32(if pf.density > 100u32 { 100u32 } else { pf.density })
+        w.write_u8(if pf.preserve_lum { 1u8 } else { 0u8 })
+        w.write_u8(0u8)
+    } else {
+        w.write_u16(3u16)
+        w.write_i32(pf.xyz[0])
+        w.write_i32(pf.xyz[1])
+        w.write_i32(pf.xyz[2])
+        w.write_u32(if pf.density > 100u32 { 100u32 } else { pf.density })
+        w.write_u8(if pf.preserve_lum { 1u8 } else { 0u8 })
+        w.write_u8(0u8)
+    }
+    w.into_vec()
+}
+
+priv fn adj_ends_with_ci(s: str, suf: str) -> bool {
+    if s.len() < suf.len() { return false }
+    let base = s.len() - suf.len()
+    let i: u64 = 0u64
+    while i < suf.len() {
+        let b = std.text.byte(s, base + i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lo != std.text.byte(suf, i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn adj_infer_lut_format(file_name: str) -> str {
+    if adj_ends_with_ci(file_name, ".cube") { return "LUTFormatCUBE" }
+    if adj_ends_with_ci(file_name, ".3dl") { return "LUTFormat3DL" }
+    if adj_ends_with_ci(file_name, ".look") { return "LUTFormatLOOK" }
+    ""
+}
+
+pub fn parse_clrl(
+    data: [u8],
+    order: codec_io.ByteOrder,
+    limits: codec_io.CodecLimits,
+) -> Result<PsdColorLookup, PsdError> {
+    if data.len() < 6u64 { return .Err(PsdError.truncated("clrL header truncated")) }
+    let ver = order.load_u16(data, 0u64)
+    if ver != 1u16 {
+        return .Err(PsdError.unsupported("psd.bad_clrl_ver", "unsupported clrL version"))
+    }
+    let caps = psd_desc_caps(limits)
+    let (a, root, _end) = psd_desc_read_v16(data, 2u64, order, caps, "psd.bad_clrl")?
+    let prof = psd_desc_raw_bytes(a, root, "profile", limits.max_icc_bytes, "psd.clrl_icc_limit")? ?? []
+    let lut = match psd_desc_raw_bytes(a, root, "LUT3DFileData", limits.max_preset_bytes, "psd.clrl_lut_limit")? {
+        .Some(v) => move v,
+        .None => match psd_desc_raw_bytes(a, root, "lut3DFileData", limits.max_preset_bytes, "psd.clrl_lut_limit")? {
+            .Some(v) => move v,
+            .None => match a.get_text(root, "LUT3DFileData") {
+                .Some(ts) => {
+                    if ts.len() > limits.max_preset_bytes {
+                        return .Err(PsdError.limit("psd.clrl_lut_limit", "descriptor LUT text exceeds limit"))
+                    }
+                    let tb = std.bytes.Bytes.with_capacity(ts.len())
+                    tb.push_bytes(ts)
+                    std.bytes.Bytes.into_vec(move tb)
+                }
+                .None => [],
+            },
+        },
+    }
+    let raw_fn = a.get_text(root, "LUT3DFileName") ?? (a.get_text(root, "lut3DFileName") ?? "")
+    let safe_fn = if raw_fn.is_empty() || is_red18_forbidden_name(raw_fn) {
+        ""
+    } else {
+        path_safe.sanitize_leaf_lossy(raw_fn, "lookup.cube")
+    }
+    let lfmt = a.get_enum_val(root, "LUTFormat") ?? (a.get_enum_val(root, "lutFormat") ?? "")
+    if lfmt.is_empty() && !safe_fn.is_empty() {
+        lfmt = adj_infer_lut_format(safe_fn)
+    }
+    let lhash = if !lut.is_empty() {
+        std.enc.hex_32(std.crypto.sha256(lut.view_of()))
+    } else {
+        ""
+    }
+    .Ok(PsdColorLookup {
+        version: ver,
+        lookup_type: a.get_enum_val(root, "lookupType") ?? "3DLUT",
+        name: codec_io.sanitize_display_name(a.get_text(root, "Nm  ") ?? ""),
+        profile_data: move prof,
+        lut_format: lfmt,
+        lut_file_name: safe_fn,
+        lut_data: move lut,
+        data_order: a.get_enum_val(root, "dataOrder") ?? "",
+        table_order: a.get_enum_val(root, "tableOrder") ?? "",
+        dither: a.get_bool(root, "dither") ?? false,
+        lut_blob_hash: lhash,
+    })
+}
+
+pub fn encode_clrl(cl: PsdColorLookup, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    let a = codec_io.DescArena.new()
+    let es: Vec<codec_io.DescEntry> = []
+    let vlt = a.push_enum(codec_io.DescKey.ident("colorLookupType"), codec_io.DescKey.ident(cl.lookup_type))
+    es.push(psd_dei("lookupType", vlt))
+    let vn = a.push_text(cl.name, true)
+    es.push(psd_de4("Nm  ", vn))
+    if !cl.profile_data.is_empty() {
+        let vp = a.push_raw(['t', 'd', 't', 'a'], cl.profile_data.view_of())
+        es.push(psd_dei("profile", vp))
+    }
+    if !cl.lut_format.is_empty() {
+        let vlf = a.push_enum(codec_io.DescKey.ident("LUTFormatType"), codec_io.DescKey.ident(cl.lut_format))
+        es.push(psd_dei("LUTFormat", vlf))
+    }
+    if !cl.lut_file_name.is_empty() && !is_red18_forbidden_name(cl.lut_file_name) {
+        let safe = path_safe.sanitize_leaf_lossy(cl.lut_file_name, "lookup.cube")
+        let vfn = a.push_text(safe, true)
+        es.push(psd_dei("LUT3DFileName", vfn))
+    }
+    if !cl.lut_data.is_empty() {
+        let vld = a.push_raw(['t', 'd', 't', 'a'], cl.lut_data.view_of())
+        es.push(psd_dei("LUT3DFileData", vld))
+    }
+    if !cl.data_order.is_empty() {
+        let vdo = a.push_enum(codec_io.DescKey.ident("dataOrder"), codec_io.DescKey.ident(cl.data_order))
+        es.push(psd_dei("dataOrder", vdo))
+    }
+    if !cl.table_order.is_empty() {
+        let vto = a.push_enum(codec_io.DescKey.ident("tableOrder"), codec_io.DescKey.ident(cl.table_order))
+        es.push(psd_dei("tableOrder", vto))
+    }
+    let vd = a.push_bool(cl.dither)
+    es.push(psd_dei("dither", vd))
+    let root = a.push_obj("", false, codec_io.DescKey.fourcc("null"), move es)
+    let out: Vec<u8> = []
+    order.push_u16(mut out, 1u16)
+    match codec_io.desc_write_v16_ordered(a, root, order, false, mut out) {
+        .Ok(()) => .Ok(move out)
+        .Err(m) => .Err(PsdError.malformed("psd.encode_clrl", m))
+    }
+}
+
+pub fn parse_clrd(data: [u8], order: codec_io.ByteOrder, caps: codec_io.DescCaps) -> Result<PsdClarityDehaze, PsdError> {
+    let (a, root, _end) = psd_desc_read_v16(data, 0u64, order, caps, "psd.bad_clrd")?
+    let clarity = if a.get(root, "clarity") is .Some(_) {
+        psd_desc_num(a, root, "clarity", 0.0)
+    } else {
+        psd_desc_num(a, root, "Clrt", 0.0)
+    }
+    let dehaze = if a.get(root, "dehaze") is .Some(_) {
+        psd_desc_num(a, root, "dehaze", 0.0)
+    } else {
+        psd_desc_num(a, root, "Dhze", 0.0)
+    }
+    .Ok(PsdClarityDehaze {
+        version: a.get_i32(root, "Vrsn") ?? 1i32,
+        clarity,
+        dehaze,
+    })
+}
+
+pub fn encode_clrd(cd: PsdClarityDehaze, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    let a = codec_io.DescArena.new()
+    let vv = a.push_long(cd.version)
+    let vc = a.push_double(psd_fin_f64(cd.clarity, 0.0))
+    let vd = a.push_double(psd_fin_f64(cd.dehaze, 0.0))
+    let root = a.push_obj("", false, codec_io.DescKey.fourcc("null"), [
+        psd_de4("Vrsn", vv),
+        psd_dei("clarity", vc),
+        psd_dei("dehaze", vd),
+    ])
+    psd_desc_write_v16(a, root, order, "psd.encode_clrd")
+}
+
+pub fn parse_grna(data: [u8], order: codec_io.ByteOrder, caps: codec_io.DescCaps) -> Result<PsdGrainAdjust, PsdError> {
+    let (a, root, _end) = psd_desc_read_v16(data, 0u64, order, caps, "psd.bad_grna")?
+    let amount = if a.get(root, "grainAmount") is .Some(_) {
+        psd_desc_num(a, root, "grainAmount", 0.0)
+    } else if a.get(root, "amount") is .Some(_) {
+        psd_desc_num(a, root, "amount", 0.0)
+    } else {
+        psd_desc_num(a, root, "Amnt", 0.0)
+    }
+    let size = if a.get(root, "grainSize") is .Some(_) {
+        psd_desc_num(a, root, "grainSize", 25.0)
+    } else if a.get(root, "size") is .Some(_) {
+        psd_desc_num(a, root, "size", 25.0)
+    } else {
+        psd_desc_num(a, root, "Sz  ", 25.0)
+    }
+    let roughness = if a.get(root, "grainRoughness") is .Some(_) {
+        psd_desc_num(a, root, "grainRoughness", 50.0)
+    } else if a.get(root, "roughness") is .Some(_) {
+        psd_desc_num(a, root, "roughness", 50.0)
+    } else {
+        psd_desc_num(a, root, "Rghn", 50.0)
+    }
+    let seed = a.get_i32(root, "seed") ?? (a.get_i32(root, "RndS") ?? 0i32)
+    .Ok(PsdGrainAdjust {
+        version: a.get_i32(root, "Vrsn") ?? 1i32,
+        amount,
+        size,
+        roughness,
+        seed,
+    })
+}
+
+pub fn encode_grna(ga: PsdGrainAdjust, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    let a = codec_io.DescArena.new()
+    let vv = a.push_long(ga.version)
+    let va = a.push_double(psd_fin_f64(ga.amount, 0.0))
+    let vs = a.push_double(psd_fin_f64(ga.size, 25.0))
+    let vr = a.push_double(psd_fin_f64(ga.roughness, 50.0))
+    let vsd = a.push_long(ga.seed)
+    let root = a.push_obj("", false, codec_io.DescKey.fourcc("null"), [
+        psd_de4("Vrsn", vv),
+        psd_dei("grainAmount", va),
+        psd_dei("grainSize", vs),
+        psd_dei("grainRoughness", vr),
+        psd_de4("RndS", vsd),
+    ])
+    psd_desc_write_v16(a, root, order, "psd.encode_grna")
+}
+
+/// Dispatches any of the 20 supported adjustment tagged-block keys.
+pub fn parse_adjustment_block(
+    key: [u8; 4],
+    data: [u8],
+    order: codec_io.ByteOrder,
+    limits: codec_io.CodecLimits,
+) -> Result<PsdAdjustment, PsdError> {
+    let caps = psd_desc_caps(limits)
+    if codec_io.fourcc_eq(key, "levl") { return .Ok(.Levels(parse_levl(data, order)?)) }
+    if codec_io.fourcc_eq(key, "curv") { return .Ok(.Curves(parse_curv(data, order)?)) }
+    if codec_io.fourcc_eq(key, "hue ") { return .Ok(.HueSat(parse_hue(data, true, order)?)) }
+    if codec_io.fourcc_eq(key, "hue2") { return .Ok(.HueSat(parse_hue(data, false, order)?)) }
+    if codec_io.fourcc_eq(key, "brit") { return .Ok(.BrightnessContrast(parse_brit(data, order)?)) }
+    if codec_io.fourcc_eq(key, "CgEd") { return .Ok(.ContentGenExtra(parse_cged(data, order, caps)?)) }
+    if codec_io.fourcc_eq(key, "expA") { return .Ok(.Exposure(parse_expa(data, order)?)) }
+    if codec_io.fourcc_eq(key, "vibA") { return .Ok(.Vibrance(parse_viba(data, order, caps)?)) }
+    if codec_io.fourcc_eq(key, "blnc") { return .Ok(.ColorBalance(parse_blnc(data, order)?)) }
+    if codec_io.fourcc_eq(key, "blwh") { return .Ok(.BlackWhite(parse_blwh(data, order, caps)?)) }
+    if codec_io.fourcc_eq(key, "nvrt") { return .Ok(.Invert) }
+    if codec_io.fourcc_eq(key, "post") { return .Ok(.Posterize(parse_post(data, order)?)) }
+    if codec_io.fourcc_eq(key, "thrs") { return .Ok(.Threshold(parse_thrs(data, order)?)) }
+    if codec_io.fourcc_eq(key, "grdm") { return .Ok(.GradientMap(parse_grdm(data, order)?)) }
+    if codec_io.fourcc_eq(key, "selc") { return .Ok(.SelectiveColor(parse_selc(data, order)?)) }
+    if codec_io.fourcc_eq(key, "mixr") { return .Ok(.ChannelMixer(parse_mixr(data, order)?)) }
+    if codec_io.fourcc_eq(key, "phfl") { return .Ok(.PhotoFilter(parse_phfl(data, order)?)) }
+    if codec_io.fourcc_eq(key, "clrL") { return .Ok(.ColorLookup(parse_clrl(data, order, limits)?)) }
+    if codec_io.fourcc_eq(key, "clrd") { return .Ok(.ClarityDehaze(parse_clrd(data, order, caps)?)) }
+    if codec_io.fourcc_eq(key, "grnA") { return .Ok(.Grain(parse_grna(data, order, caps)?)) }
+    .Err(PsdError.unsupported("psd.unknown_adjust", "unknown adjustment tagged block"))
+}
+
+/// Encodes a `PsdAdjustment` into its canonical tagged-block payload (`hue ` -> `hue2`).
+pub fn encode_adjustment_block(adj: PsdAdjustment, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    match adj {
+        .Levels(v) => encode_levl(v, order)
+        .Curves(v) => encode_curv(v, order)
+        .HueSat(v) => .Ok(encode_hue2(v, order))
+        .BrightnessContrast(v) => .Ok(encode_brit(v, order))
+        .ContentGenExtra(v) => encode_cged(v, order)
+        .Exposure(v) => .Ok(encode_expa(v, order))
+        .Vibrance(v) => encode_viba(v, order)
+        .ColorBalance(v) => .Ok(encode_blnc(v, order))
+        .BlackWhite(v) => encode_blwh(v, order)
+        .Invert => .Ok([])
+        .Posterize(v) => .Ok(encode_post(v, order))
+        .Threshold(v) => .Ok(encode_thrs(v, order))
+        .GradientMap(v) => encode_grdm(v, order)
+        .SelectiveColor(v) => .Ok(encode_selc(v, order))
+        .ChannelMixer(v) => .Ok(encode_mixr(v, order))
+        .PhotoFilter(v) => .Ok(encode_phfl(v, order))
+        .ColorLookup(v) => encode_clrl(v, order)
+        .ClarityDehaze(v) => encode_clrd(v, order)
+        .Grain(v) => encode_grna(v, order)
+    }
+}
+
+priv fn adj_curve_to_doc_pts(cc: PsdCurveChannel, is_map: bool) -> Vec<doc.CurvePt> {
+    let out: Vec<doc.CurvePt> = []
+    if is_map {
+        let n = if cc.map.len() < 256u64 { cc.map.len() } else { 256u64 }
+        let i: u64 = 0u64
+        while i < n {
+            out.push(doc.CurvePt {
+                x: (i.to_f64() / 255.0).to_f32(),
+                y: (cc.map[i].to_f64() / 255.0).to_f32(),
+            })
+            i += 1u64
+        }
+        return out
+    }
+    let i: u64 = 0u64
+    while i < cc.points.len() {
+        let p = cc.points[i]
+        out.push(doc.CurvePt {
+            x: geom.clamp_f64(p.input.to_f64() / 255.0, 0.0, 1.0).to_f32(),
+            y: geom.clamp_f64(p.output.to_f64() / 255.0, 0.0, 1.0).to_f32(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Maps a parsed `PsdAdjustment` to `doc.Adjustment` (storing multi-channel /
+/// multi-range v2 tables in `Adjustment.extra` for `W4.13` integration).
+pub fn PsdAdjustment.to_doc_adjustment(adj: PsdAdjustment, id: u32) -> doc.Adjustment {
+    match adj {
+        .Levels(lv) => {
+            let m = if !lv.records.is_empty() { lv.records[0u64] } else { PsdLevelRec {} }
+            let extra: Vec<f32> = []
+            let n = if lv.records.len() < 5u64 { lv.records.len() } else { 5u64 }
+            let i: u64 = 0u64
+            while i < n {
+                let r = lv.records[i]
+                extra.push((r.in_lo.to_f64() / 255.0).to_f32())
+                extra.push((r.gamma.to_f64() / 100.0).to_f32())
+                extra.push((r.in_hi.to_f64() / 255.0).to_f32())
+                extra.push((r.out_lo.to_f64() / 255.0).to_f32())
+                extra.push((r.out_hi.to_f64() / 255.0).to_f32())
+                i += 1u64
+            }
+            doc.Adjustment {
+                id,
+                kind: .Levels,
+                params: doc.AdjParams {
+                    p0: (m.in_lo.to_f64() / 255.0).to_f32(),
+                    p1: (m.gamma.to_f64() / 100.0).to_f32(),
+                    p2: (m.in_hi.to_f64() / 255.0).to_f32(),
+                    p3: (m.out_lo.to_f64() / 255.0).to_f32(),
+                    p4: (m.out_hi.to_f64() / 255.0).to_f32(),
+                    p5: 0.0f32,
+                },
+                extra: move extra,
+            }
+        }
+        .Curves(cv) => {
+            let out = doc.Adjustment {
+                id,
+                kind: .Curves,
+                curve_mode: if cv.is_map { photo.CURVE_MODE_FREEHAND } else { photo.CURVE_MODE_NATURAL_CUBIC },
+            }
+            let i: u64 = 0u64
+            while i < cv.curves.len() {
+                let cc = cv.curves[i]
+                let pts = adj_curve_to_doc_pts(cc, cv.is_map)
+                match cc.channel {
+                    0u16 => out.curve_rgb = move pts
+                    1u16 => out.curve_r = move pts
+                    2u16 => out.curve_g = move pts
+                    3u16 => out.curve_b = move pts
+                    4u16 => out.curve_k = move pts
+                    _ => {}
+                }
+                i += 1u64
+            }
+            out
+        }
+        .HueSat(hs) => {
+            let src = if hs.colorize { hs.colorize_hsl } else { hs.master_hsl }
+            let extra: Vec<f32> = Vec.with_capacity(42u64)
+            let i: u64 = 0u64
+            while i < 6u64 {
+                let r = hs.ranges[i]
+                extra.push(r.bounds[0].to_f32()); extra.push(r.bounds[1].to_f32())
+                extra.push(r.bounds[2].to_f32()); extra.push(r.bounds[3].to_f32())
+                extra.push(r.hsl[0].to_f32())
+                extra.push((r.hsl[1].to_f64() / 100.0).to_f32())
+                extra.push((r.hsl[2].to_f64() / 100.0).to_f32())
+                i += 1u64
+            }
+            doc.Adjustment {
+                id,
+                kind: .HueSat,
+                params: doc.AdjParams {
+                    p0: src[0].to_f32(),
+                    p1: (src[1].to_f64() / 100.0).to_f32(),
+                    p2: (src[2].to_f64() / 100.0).to_f32(),
+                    p3: if hs.colorize { 1.0f32 } else { 0.0f32 },
+                },
+                extra: move extra,
+            }
+        }
+        .BrightnessContrast(bc) => doc.Adjustment {
+            id,
+            kind: .BrightnessContrast,
+            params: doc.AdjParams {
+                p0: (bc.brightness.to_f64() / 100.0).to_f32(),
+                p1: (bc.contrast.to_f64() / 100.0).to_f32(),
+                p2: 1.0f32,
+                p3: (bc.mean.to_f64() / 255.0).to_f32(),
+            },
+        }
+        .ContentGenExtra(cg) => doc.Adjustment {
+            id,
+            kind: .BrightnessContrast,
+            params: doc.AdjParams {
+                // Modern CgEd brightness spans [-150, 150]; legacy (`useLegacy`) spans [-100, 100].
+                p0: geom.clamp_f64(cg.brightness.to_f64() / (if cg.use_legacy { 100.0 } else { 150.0 }), -1.0, 1.0).to_f32(),
+                p1: geom.clamp_f64(cg.contrast.to_f64() / 100.0, -1.0, 1.0).to_f32(),
+                p2: if cg.use_legacy { 1.0f32 } else { 0.0f32 },
+                p3: (cg.means.to_f64() / 255.0).to_f32(),
+            },
+        }
+        .Exposure(ex) => doc.Adjustment {
+            id,
+            kind: .Exposure,
+            params: doc.AdjParams { p0: ex.exposure, p1: ex.offset, p2: ex.gamma },
+        }
+        .Vibrance(vb) => {
+            let is_color_vib = vb.temperature is .Some(_) || vb.tint is .Some(_)
+            let temp = (vb.temperature ?? 0i32).to_f64() / 100.0
+            let tint = (vb.tint ?? 0i32).to_f64() / 100.0
+            let leg = if vb.use_legacy ?? false { 1.0f32 } else { 0.0f32 }
+            doc.Adjustment {
+                id,
+                kind: if is_color_vib { .ColorVibrance } else { .Vibrance },
+                params: doc.AdjParams {
+                    p0: (vb.vibrance.to_f64() / 100.0).to_f32(),
+                    p1: (vb.saturation.to_f64() / 100.0).to_f32(),
+                    p2: temp.to_f32(),
+                    p3: tint.to_f32(),
+                    p4: leg,
+                },
+            }
+        }
+        .ColorBalance(cb) => doc.Adjustment {
+            id,
+            kind: .ColorBalance,
+            params: doc.AdjParams {
+                p0: (cb.shadows[0].to_f64() / 100.0).to_f32(),
+                p1: (cb.shadows[1].to_f64() / 100.0).to_f32(),
+                p2: (cb.shadows[2].to_f64() / 100.0).to_f32(),
+                p3: (cb.midtones[0].to_f64() / 100.0).to_f32(),
+                p4: (cb.midtones[1].to_f64() / 100.0).to_f32(),
+                p5: (cb.midtones[2].to_f64() / 100.0).to_f32(),
+                p6: (cb.highlights[0].to_f64() / 100.0).to_f32(),
+                p7: (cb.highlights[1].to_f64() / 100.0).to_f32(),
+                p8: (cb.highlights[2].to_f64() / 100.0).to_f32(),
+                p9: if cb.preserve_lum { 1.0f32 } else { 0.0f32 },
+            },
+        }
+        .BlackWhite(bw) => {
+            let tc = bw.tint_color.to_srgb()
+            doc.Adjustment {
+                id,
+                kind: .BlackWhite,
+                params: doc.AdjParams {
+                    p0: (bw.red.to_f64() / 100.0).to_f32(),
+                    p1: (bw.yellow.to_f64() / 100.0).to_f32(),
+                    p2: (bw.green.to_f64() / 100.0).to_f32(),
+                    p3: (bw.cyan.to_f64() / 100.0).to_f32(),
+                    p4: (bw.blue.to_f64() / 100.0).to_f32(),
+                    p5: (bw.magenta.to_f64() / 100.0).to_f32(),
+                    p6: if bw.use_tint { 1.0f32 } else { 0.0f32 },
+                    p7: tc.r,
+                    p8: tc.g,
+                    p9: tc.b,
+                },
+            }
+        }
+        .Invert => doc.Adjustment { id, kind: .Invert }
+        .Posterize(p) => doc.Adjustment { id, kind: .Posterize, params: doc.AdjParams { p0: p.levels.to_f32() } }
+        .Threshold(t) => doc.Adjustment {
+            id,
+            kind: .Threshold,
+            params: doc.AdjParams { p0: (t.level.to_f64() / 255.0).to_f32() },
+        }
+        .GradientMap(gm) => doc.Adjustment {
+            id,
+            kind: .GradientMap,
+            params: doc.AdjParams {
+                p0: if gm.reverse { 1.0f32 } else { 0.0f32 },
+                p1: if gm.dither { 1.0f32 } else { 0.0f32 },
+            },
+            stops: gm.gradient.to_doc_stops(256u64),
+        }
+        .SelectiveColor(sc) => {
+            let extra: Vec<f32> = Vec.with_capacity(36u64)
+            let i: u64 = 1u64
+            while i <= 9u64 {
+                let j: u64 = 0u64
+                while j < 4u64 {
+                    extra.push((sc.ranges[i][j].to_f64() / 100.0).to_f32())
+                    j += 1u64
+                }
+                i += 1u64
+            }
+            doc.Adjustment {
+                id,
+                kind: .SelectiveColor,
+                params: doc.AdjParams {
+                    p0: 0.0f32,
+                    p1: (sc.ranges[1u64][0].to_f64() / 100.0).to_f32(),
+                    p2: (sc.ranges[1u64][1].to_f64() / 100.0).to_f32(),
+                    p3: (sc.ranges[1u64][2].to_f64() / 100.0).to_f32(),
+                    p4: (sc.ranges[1u64][3].to_f64() / 100.0).to_f32(),
+                    p5: if sc.method == 0u16 { 1.0f32 } else { 0.0f32 },
+                },
+                extra: move extra,
+            }
+        }
+        .ChannelMixer(cm) => {
+            let r0: [i16; 5] = if cm.rows.len() > 0u64 { cm.rows[0u64] } else { [100i16, 0i16, 0i16, 0i16, 0i16] }
+            let r1: [i16; 5] = if cm.rows.len() > 1u64 { cm.rows[1u64] } else { [0i16, 100i16, 0i16, 0i16, 0i16] }
+            let r2: [i16; 5] = if cm.rows.len() > 2u64 { cm.rows[2u64] } else { [0i16, 0i16, 100i16, 0i16, 0i16] }
+            let extra: Vec<f32> = Vec.with_capacity(20u64)
+            let i: u64 = 0u64
+            while i < cm.rows.len() && i < 4u64 {
+                let j: u64 = 0u64
+                while j < 5u64 {
+                    extra.push((cm.rows[i][j].to_f64() / 100.0).to_f32())
+                    j += 1u64
+                }
+                i += 1u64
+            }
+            doc.Adjustment {
+                id,
+                kind: .ChannelMixer,
+                params: doc.AdjParams {
+                    p0: (r0[0].to_f64() / 100.0).to_f32(),
+                    p1: (r0[1].to_f64() / 100.0).to_f32(),
+                    p2: (r0[2].to_f64() / 100.0).to_f32(),
+                    p3: (r1[0].to_f64() / 100.0).to_f32(),
+                    p4: (r1[1].to_f64() / 100.0).to_f32(),
+                    p5: (r1[2].to_f64() / 100.0).to_f32(),
+                    p6: (r2[0].to_f64() / 100.0).to_f32(),
+                    p7: (r2[1].to_f64() / 100.0).to_f32(),
+                    p8: (r2[2].to_f64() / 100.0).to_f32(),
+                    p9: if cm.monochrome { 1.0f32 } else { 0.0f32 },
+                    p10: (r0[4].to_f64() / 100.0).to_f32(),
+                },
+                extra: move extra,
+            }
+        }
+        .PhotoFilter(pf) => {
+            let (sr, sg, sb) = if pf.version == 3u16 {
+                xyz_d50_rel_to_srgb(
+                    pf.xyz[0].to_f64() / 32768.0,
+                    pf.xyz[1].to_f64() / 32768.0,
+                    pf.xyz[2].to_f64() / 32768.0,
+                )
+            } else {
+                let c = color10_to_srgb(pf.color)
+                (c.r.to_f64(), c.g.to_f64(), c.b.to_f64())
+            }
+            doc.Adjustment {
+                id,
+                kind: .PhotoFilter,
+                params: doc.AdjParams {
+                    p0: sr.to_f32(),
+                    p1: sg.to_f32(),
+                    p2: sb.to_f32(),
+                    p3: geom.clamp_f64(pf.density.to_f64() / 100.0, 0.0, 1.0).to_f32(),
+                    p4: if pf.preserve_lum { 1.0f32 } else { 0.0f32 },
+                    p5: 0.0f32,
+                },
+            }
+        }
+        .ColorLookup(cl) => doc.Adjustment {
+            id,
+            kind: .Lut3d,
+            params: doc.AdjParams { p0: 1.0f32, p1: if cl.dither { 1.0f32 } else { 0.0f32 } },
+            lut_asset: cl.lut_blob_hash.clone(),
+        }
+        .ClarityDehaze(cd) => doc.Adjustment {
+            id,
+            kind: .ClarityDehaze,
+            params: doc.AdjParams {
+                p0: psd_f64_to_f32_safe(cd.clarity / 100.0, 0.0f32),
+                p1: psd_f64_to_f32_safe(cd.dehaze / 100.0, 0.0f32),
+            },
+        }
+        .Grain(ga) => doc.Adjustment {
+            id,
+            kind: .FilmGrain,
+            params: doc.AdjParams {
+                p0: psd_f64_to_f32_safe(ga.amount / 100.0, 0.0f32),
+                p1: psd_f64_to_f32_safe(ga.size / 25.0, 1.0f32),
+                p2: ga.seed.to_f32(),
+                p3: psd_f64_to_f32_safe(ga.roughness / 100.0, 0.5f32),
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `brst`, `extd`/`extn` (B-m13), `artb`/`artd`/`abdd` + global `artd` (B-m15),
+// and `Anno` (B-m7 / B-M25, text-only, bounded, never auto-exec)
+// ---------------------------------------------------------------------------
+
+/// `brst` channel blending restrictions (list of restricted channel indices).
+@derive(Eq, Show)
+pub struct PsdChannelRestrictions {
+    pub channels: Vec<u32> = []
+}
+
+pub fn parse_brst(data: [u8], order: codec_io.ByteOrder) -> Result<PsdChannelRestrictions, PsdError> {
+    if (data.len() & 3u64) != 0u64 {
+        return .Err(PsdError.malformed("psd.bad_brst", "brst length is not a multiple of 4"))
+    }
+    let n = data.len() / 4u64
+    if n > PSD_MAX_LAYER_CHANNELS.to_u64() {
+        return .Err(PsdError.limit("psd.brst_limit", "brst channel count exceeds limit"))
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(order.load_u32(data, i * 4u64))
+        i += 1u64
+    }
+    .Ok(PsdChannelRestrictions { channels: move out })
+}
+
+pub fn encode_brst(br: PsdChannelRestrictions, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    if br.channels.len() > PSD_MAX_LAYER_CHANNELS.to_u64() {
+        return .Err(PsdError.limit("psd.brst_limit", "brst channel count exceeds limit"))
+    }
+    let w = codec_io.BinWriter.with_capacity(order, br.channels.len() * 4u64)
+    let i: u64 = 0u64
+    while i < br.channels.len() {
+        w.write_u32(br.channels[i])
+        i += 1u64
+    }
+    .Ok(w.into_vec())
+}
+
+/// `extd` / `extn` extended block preserving its original 32-bit vs 64-bit
+/// PSB length-field width (B-m13). Payloads `> PSD_MAX_EXT_INLINE_BYTES` stay
+/// in `ForeignBlock` (`backed_by_foreign = true`) so RAM stays bounded.
+@derive(Eq, Show)
+pub struct PsdExtBlock {
+    pub key: [u8; 4] = ['e', 'x', 't', 'd']
+    pub is_u64_len: bool = false
+    pub is_8b64: bool = false
+    pub byte_len: u64 = 0u64
+    pub is_descriptor: bool = false
+    pub desc_class: str = ""
+    pub backed_by_foreign: bool = false
+    pub data: Vec<u8> = []
+}
+
+pub fn is_ext_key(key: [u8; 4]) -> bool {
+    codec_io.fourcc_eq(key, "extd") || codec_io.fourcc_eq(key, "extn")
+}
+
+/// Captured wire length-width flags for `extd` / `extn` (B-m13).
+@derive(Copy, Eq, Show)
+pub struct PsdExtWidth {
+    pub is_u64_len: bool = false
+    pub is_8b64: bool = false
+}
+
+pub fn parse_ext_block(
+    key: [u8; 4],
+    data: [u8],
+    width: PsdExtWidth,
+    order: codec_io.ByteOrder,
+    caps: codec_io.DescCaps,
+) -> Result<PsdExtBlock, PsdError> {
+    if !is_ext_key(key) {
+        return .Err(PsdError.unsupported("psd.bad_ext_key", "expected extd or extn"))
+    }
+    let is_desc = false
+    let dcls = ""
+    if data.len() >= 12u64 && order.load_u32(data, 0u64) == codec_io.DESC_VERSION_16 {
+        if codec_io.desc_read_v16_ordered(data, 0u64, order, caps, false) is .Ok((a, root, _end)) {
+            is_desc = true
+            dcls = psd_desc_class(a, root)
+        }
+    }
+    let use64 = width.is_u64_len
+    let sig64 = width.is_8b64 || width.is_u64_len
+    if data.len() > PSD_MAX_EXT_INLINE_BYTES {
+        return .Ok(PsdExtBlock {
+            key,
+            is_u64_len: use64,
+            is_8b64: sig64,
+            byte_len: data.len(),
+            is_descriptor: is_desc,
+            desc_class: dcls,
+            backed_by_foreign: true,
+        })
+    }
+    .Ok(PsdExtBlock {
+        key,
+        is_u64_len: use64,
+        is_8b64: sig64,
+        byte_len: data.len(),
+        is_descriptor: is_desc,
+        desc_class: dcls,
+        backed_by_foreign: false,
+        data: psd_copy_bytes(data),
+    })
+}
+
+/// Per-layer frame block (`artb`, `artd`, or `abdd`).
+@derive(Eq, Show)
+pub struct PsdFrameBlock {
+    pub key: [u8; 4] = ['a', 'r', 't', 'b']
+    pub rect: PsdRectF = PsdRectF {}
+    /// `1` = white, `2` = black, `3` = transparent, `4` = custom `color`.
+    pub bg_type: i32 = 1i32
+    pub color: Option<PsdDescColor> = .None
+    pub guide_indices: Vec<i32> = []
+    pub preset_name: str = ""
+}
+
+pub fn is_layer_frame_key(key: [u8; 4]) -> bool {
+    codec_io.fourcc_eq(key, "artb")
+        || codec_io.fourcc_eq(key, "artd")
+        || codec_io.fourcc_eq(key, "abdd")
+}
+
+pub fn parse_frame_block(
+    key: [u8; 4],
+    data: [u8],
+    order: codec_io.ByteOrder,
+    caps: codec_io.DescCaps,
+) -> Result<PsdFrameBlock, PsdError> {
+    if !is_layer_frame_key(key) {
+        return .Err(PsdError.unsupported("psd.bad_frame_key", "expected artb, artd, or abdd"))
+    }
+    let (a, root, _end) = psd_desc_read_v16(data, 0u64, order, caps, "psd.bad_artb")?
+    let rect = match a.get(root, "artboardRect") {
+        .Some(rid) => parse_desc_rect(a, rid)
+        .None => PsdRectF {}
+    }
+    let (gf, gl) = psd_desc_list_range(a, root, "guideIndeces")
+    let gn = if gl < PSD_MAX_GUIDE_INDICES { gl } else { PSD_MAX_GUIDE_INDICES }
+    let guides: Vec<i32> = Vec.with_capacity(gn)
+    let i: u64 = 0u64
+    while i < gn {
+        let gid = a.list_items[gf + i]
+        if gid.idx.to_u64() < a.vals.len() {
+            if a.vals[gid.idx.to_u64()] is .Long(v) { guides.push(v) }
+        }
+        i += 1u64
+    }
+    .Ok(PsdFrameBlock {
+        key,
+        rect,
+        bg_type: a.get_i32(root, "artboardBackgroundType") ?? 1i32,
+        color: parse_desc_color_key(a, root, "Clr "),
+        guide_indices: move guides,
+        preset_name: codec_io.sanitize_display_name(a.get_text(root, "artboardPresetName") ?? ""),
+    })
+}
+
+pub fn encode_frame_block(fb: PsdFrameBlock, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    let a = codec_io.DescArena.new()
+    let vr = write_desc_rect(mut a, fb.rect, codec_io.DescKey.ident("classFloatRect"), false)
+    let vbg = a.push_long(fb.bg_type)
+    let es: Vec<codec_io.DescEntry> = [
+        psd_dei("artboardRect", vr),
+        psd_dei("artboardBackgroundType", vbg),
+    ]
+    if fb.color is .Some(c) {
+        let vc = write_desc_color(mut a, c)
+        es.push(psd_de4("Clr ", vc))
+    }
+    if !fb.guide_indices.is_empty() {
+        let gn = if fb.guide_indices.len() < PSD_MAX_GUIDE_INDICES { fb.guide_indices.len() } else { PSD_MAX_GUIDE_INDICES }
+        let gids: Vec<codec_io.DescId> = Vec.with_capacity(gn)
+        let i: u64 = 0u64
+        while i < gn { gids.push(a.push_long(fb.guide_indices[i])); i += 1u64 }
+        let vg = a.push_list(gids.view_of())
+        es.push(psd_dei("guideIndeces", vg))
+    }
+    let vpn = a.push_text(fb.preset_name, true)
+    es.push(psd_dei("artboardPresetName", vpn))
+    let root = a.push_obj("", false, codec_io.DescKey.ident("artboard"), move es)
+    psd_desc_write_v16(a, root, order, "psd.encode_artb")
+}
+
+/// Global `artd` document-level frame settings (handled separately from
+/// per-layer `artb`/`artd`/`abdd` per B-m15).
+@derive(Eq, Show)
+pub struct PsdGlobalFrameSettings {
+    pub class_id: str = "artboardData"
+    pub auto_nest: Option<bool> = .None
+    pub auto_expand: Option<bool> = .None
+    pub auto_show_guides: Option<bool> = .None
+    pub bg_type: Option<i32> = .None
+    pub color: Option<PsdDescColor> = .None
+    pub guide_indices: Vec<i32> = []
+    /// Preserved raw v16 descriptor bytes (when parsed from disk) for lossless replay.
+    pub raw_desc: Vec<u8> = []
+    pub raw_order: codec_io.ByteOrder = .Big
+}
+
+pub fn parse_global_artd(
+    data: [u8],
+    order: codec_io.ByteOrder,
+    caps: codec_io.DescCaps,
+) -> Result<PsdGlobalFrameSettings, PsdError> {
+    if data.len() > PSD_MAX_GLOBAL_ARTD_BYTES {
+        return .Err(PsdError.limit("psd.artd_limit", "global artd exceeds limit"))
+    }
+    let (a, root, end) = psd_desc_read_v16(data, 0u64, order, caps, "psd.bad_global_artd")?
+    let (gf, gl) = psd_desc_list_range(a, root, "guideIndeces")
+    let gn = if gl < PSD_MAX_GUIDE_INDICES { gl } else { PSD_MAX_GUIDE_INDICES }
+    let guides: Vec<i32> = Vec.with_capacity(gn)
+    let i: u64 = 0u64
+    while i < gn {
+        let gid = a.list_items[gf + i]
+        if gid.idx.to_u64() < a.vals.len() {
+            if a.vals[gid.idx.to_u64()] is .Long(v) { guides.push(v) }
+        }
+        i += 1u64
+    }
+    .Ok(PsdGlobalFrameSettings {
+        class_id: psd_desc_class(a, root),
+        auto_nest: a.get_bool(root, "autoNestEnabled"),
+        auto_expand: a.get_bool(root, "autoExpandEnabled"),
+        auto_show_guides: a.get_bool(root, "autoShowGuides"),
+        bg_type: a.get_i32(root, "artboardBackgroundType"),
+        color: parse_desc_color_key(a, root, "Clr "),
+        guide_indices: move guides,
+        raw_desc: psd_copy_bytes(data[0u64..end]),
+        raw_order: order,
+    })
+}
+
+pub fn encode_global_artd(gs: PsdGlobalFrameSettings, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    if !gs.raw_desc.is_empty() && gs.raw_order == order {
+        return .Ok(psd_copy_bytes(gs.raw_desc.view_of()))
+    }
+    let a = codec_io.DescArena.new()
+    let es: Vec<codec_io.DescEntry> = []
+    if gs.auto_nest is .Some(v) { let id = a.push_bool(v); es.push(psd_dei("autoNestEnabled", id)) }
+    if gs.auto_expand is .Some(v) { let id = a.push_bool(v); es.push(psd_dei("autoExpandEnabled", id)) }
+    if gs.auto_show_guides is .Some(v) { let id = a.push_bool(v); es.push(psd_dei("autoShowGuides", id)) }
+    if gs.bg_type is .Some(v) { let id = a.push_long(v); es.push(psd_dei("artboardBackgroundType", id)) }
+    if gs.color is .Some(c) { let id = write_desc_color(mut a, c); es.push(psd_de4("Clr ", id)) }
+    if !gs.guide_indices.is_empty() {
+        let gn = if gs.guide_indices.len() < PSD_MAX_GUIDE_INDICES { gs.guide_indices.len() } else { PSD_MAX_GUIDE_INDICES }
+        let gids: Vec<codec_io.DescId> = Vec.with_capacity(gn)
+        let i: u64 = 0u64
+        while i < gn { gids.push(a.push_long(gs.guide_indices[i])); i += 1u64 }
+        let vg = a.push_list(gids.view_of())
+        es.push(psd_dei("guideIndeces", vg))
+    }
+    let cls = if gs.class_id.is_empty() {
+        codec_io.DescKey.ident("artboardData")
+    } else if gs.class_id == "null" {
+        codec_io.DescKey.fourcc("null")
+    } else {
+        codec_io.DescKey.ident(gs.class_id)
+    }
+    let root = a.push_obj("", false, move cls, move es)
+    psd_desc_write_v16(a, root, order, "psd.encode_global_artd")
+}
+
+/// One text-only `Anno` note (`txtA` / `txtC`). Sound (`sndA`) and unknown
+/// annotation records are never decoded or executed.
+@derive(Eq, Show)
+pub struct PsdAnnotation {
+    pub open: bool = false
+    pub flags: u8 = 0u8
+    pub icon_rect: PsdRect = PsdRect {}
+    pub popup_rect: PsdRect = PsdRect {}
+    pub color: codec_io.Color10 = codec_io.Color10.rgb(65535u16, 65535u16, 0u16)
+    pub author: str = ""
+    pub name: str = ""
+    pub mod_date: str = ""
+    pub text: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PsdAnnotations {
+    pub major: u16 = 2u16
+    pub minor: u16 = 1u16
+    pub notes: Vec<PsdAnnotation> = []
+    pub skipped_non_text: u32 = 0u32
+}
+
+pub fn PsdAnnotation.to_layer_note(n: PsdAnnotation, id: u32) -> doc.LayerNote {
+    doc.LayerNote {
+        id,
+        author: n.author.clone(),
+        text: n.text.clone(),
+        x: n.icon_rect.left.to_f64(),
+        y: n.icon_rect.top.to_f64(),
+        color: color10_to_srgb(n.color),
+        open: n.open,
+    }
+}
+
+priv fn adj_sanitize_note_text(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity_u8(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b == '\n' || b == '\r' || b == '\t' || (b >= 0x20u8 && b != 0x7Fu8) {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn adj_decode_anno_text(raw: [u8]) -> str {
+    if raw.len() >= 2u64 && raw[0u64] == 0xFEu8 && raw[1u64] == 0xFFu8 {
+        let body = raw[2u64..raw.len()]
+        let even = body.len() & 0xFFFF_FFFF_FFFF_FFFEu64
+        if codec_io.decode_utf16_bytes(body[0u64..even], .Big, false) is .Ok(u) {
+            return adj_sanitize_note_text(codec_io.strip_trailing_nuls(u.text))
+        }
+    }
+    if raw.len() >= 2u64 && raw[0u64] == 0xFFu8 && raw[1u64] == 0xFEu8 {
+        let body = raw[2u64..raw.len()]
+        let even = body.len() & 0xFFFF_FFFF_FFFF_FFFEu64
+        if codec_io.decode_utf16_bytes(body[0u64..even], .Little, false) is .Ok(u) {
+            return adj_sanitize_note_text(codec_io.strip_trailing_nuls(u.text))
+        }
+    }
+    adj_sanitize_note_text(codec_io.strip_trailing_nuls(codec_io.decode_latin1(raw)))
+}
+
+/// Parses an `Anno` tagged block, retaining ONLY bounded `txtA`/`txtC` text notes.
+/// Non-text records (such as `sndA` audio) are skipped and counted in `skipped_non_text`.
+pub fn parse_anno(
+    data: [u8],
+    order: codec_io.ByteOrder,
+    mut issues: Vec<doc.ImportIssue>,
+) -> Result<PsdAnnotations, PsdError> {
+    if data.len() < 8u64 {
+        return .Err(PsdError.truncated("Anno header shorter than 8 bytes"))
+    }
+    if data.len() > PSD_MAX_ANNO_TOTAL_BYTES {
+        return .Err(PsdError.limit("psd.anno_limit", "Anno block exceeds 1 MiB limit"))
+    }
+    let major = order.load_u16(data, 0u64)
+    let minor = order.load_u16(data, 2u64)
+    let count = order.load_u32(data, 4u64).to_u64()
+    if major != 2u16 {
+        return .Err(PsdError.unsupported("psd.bad_anno_ver", "unsupported Anno major version"))
+    }
+    if count > PSD_MAX_ANNOTATIONS {
+        return .Err(PsdError.limit("psd.anno_limit", "Anno count exceeds limit"))
+    }
+    let out = PsdAnnotations { major, minor }
+    let cur: u64 = 8u64
+    let idx: u64 = 0u64
+    while idx < count && cur < data.len() {
+        if data.len() - cur < 8u64 {
+            if psd_is_all_zero(data, cur, data.len()) { break }
+            return .Err(PsdError.truncated("Anno record header truncated"))
+        }
+        let rec_len = order.load_u32(data, cur).to_u64()
+        let body_start = cur + 4u64
+        // In 8BPS, `rec_len` may include or exclude the 4-byte length field;
+        // validate against remaining bytes after parsing/checking bounds.
+        if rec_len < 4u64 {
+            return .Err(PsdError.malformed("psd.bad_anno_len", "Anno record length too small"))
+        }
+        let rec_end_excl = std.u64.saturating_add(body_start, rec_len)
+        let rec_end_incl = std.u64.saturating_add(cur, rec_len)
+        let rec_end = if rec_end_excl <= data.len() {
+            rec_end_excl
+        } else if rec_end_incl <= data.len() {
+            rec_end_incl
+        } else {
+            return .Err(PsdError.truncated("Anno record exceeds block length"))
+        }
+        let rtype = order.load_fourcc(data, body_start)
+        if !codec_io.fourcc_eq(rtype, "txtA") {
+            // Skip sound (`sndA`) or unknown annotations without touching payload.
+            // 8BPS `rec_len` is inclusive of the 4-byte length field with no 4-byte inter-record pad.
+            out.skipped_non_text = std.u32.saturating_add(out.skipped_non_text, 1u32)
+            push_psd_issue(mut issues, .Skipped, "psd.anno_non_text_skipped", "Anno")
+            let skip_end = if rec_len >= 8u64 && rec_end_incl <= data.len() { rec_end_incl } else { rec_end }
+            cur = if skip_end > data.len() { data.len() } else { skip_end }
+            idx += 1u64
+            continue
+        }
+        let rc = codec_io.BinCursor.new(data[body_start..rec_end], order)
+        let _ = rc.skip(4u64) // rtype
+        let .Ok(open_b) = rc.read_u8() else { return .Err(PsdError.truncated("Anno open")) }
+        let .Ok(flags) = rc.read_u8() else { return .Err(PsdError.truncated("Anno flags")) }
+        let .Ok(_opt_blocks) = rc.read_u16() else { return .Err(PsdError.truncated("Anno opt_blocks")) }
+        let .Ok(it) = rc.read_i32() else { return .Err(PsdError.truncated("Anno icon rect")) }
+        let .Ok(il) = rc.read_i32() else { return .Err(PsdError.truncated("Anno icon rect")) }
+        let .Ok(ib) = rc.read_i32() else { return .Err(PsdError.truncated("Anno icon rect")) }
+        let .Ok(ir) = rc.read_i32() else { return .Err(PsdError.truncated("Anno icon rect")) }
+        let .Ok(pt) = rc.read_i32() else { return .Err(PsdError.truncated("Anno popup rect")) }
+        let .Ok(pl) = rc.read_i32() else { return .Err(PsdError.truncated("Anno popup rect")) }
+        let .Ok(pb) = rc.read_i32() else { return .Err(PsdError.truncated("Anno popup rect")) }
+        let .Ok(pr) = rc.read_i32() else { return .Err(PsdError.truncated("Anno popup rect")) }
+        let .Ok(col) = codec_io.Color10.read(mut rc) else { return .Err(PsdError.truncated("Anno color")) }
+        let .Ok(author_raw) = rc.read_pascal_latin1(2u64) else { return .Err(PsdError.truncated("Anno author")) }
+        let .Ok(name_raw) = rc.read_pascal_latin1(2u64) else { return .Err(PsdError.truncated("Anno name")) }
+        let .Ok(date_raw) = rc.read_pascal_latin1(2u64) else { return .Err(PsdError.truncated("Anno date")) }
+        let .Ok(_dlen) = rc.read_u32() else { return .Err(PsdError.truncated("Anno data len")) }
+        let .Ok(dtype) = rc.read_fourcc() else { return .Err(PsdError.truncated("Anno data type")) }
+        let .Ok(actual_u32) = rc.read_u32() else { return .Err(PsdError.truncated("Anno text len")) }
+        let actual = actual_u32.to_u64()
+        if actual > rc.remaining() {
+            return .Err(PsdError.truncated("Anno text payload truncated"))
+        }
+        if codec_io.fourcc_eq(dtype, "txtC") {
+            if actual > PSD_MAX_ANNO_TEXT_BYTES {
+                return .Err(PsdError.limit("psd.anno_text_limit", "Anno note text exceeds 64 KiB"))
+            }
+            let .Ok(tb) = rc.read_bytes(actual) else { return .Err(PsdError.truncated("Anno text")) }
+            out.notes.push(PsdAnnotation {
+                open: open_b != 0u8,
+                flags,
+                icon_rect: PsdRect { top: it, left: il, bottom: ib, right: ir },
+                popup_rect: PsdRect { top: pt, left: pl, bottom: pb, right: pr },
+                color: col,
+                author: codec_io.sanitize_display_name(author_raw),
+                name: codec_io.sanitize_display_name(name_raw),
+                mod_date: codec_io.sanitize_display_name(date_raw),
+                text: adj_decode_anno_text(tb),
+            })
+        } else {
+            out.skipped_non_text = std.u32.saturating_add(out.skipped_non_text, 1u32)
+            push_psd_issue(mut issues, .Skipped, "psd.anno_non_text_skipped", "Anno")
+        }
+        // 8BPS `rec_len` includes the 4-byte length field and records are packed
+        // back-to-back without 4-byte inter-record padding; fall back to `rec_end`
+        // only when an exclusive-length writer stops past `rec_end_incl`.
+        let consumed_end = body_start + rc.pos()
+        let chosen_end = if rec_end_incl >= consumed_end && rec_end_incl <= data.len() {
+            rec_end_incl
+        } else {
+            rec_end
+        }
+        cur = if chosen_end > data.len() { data.len() } else { chosen_end }
+        idx += 1u64
+    }
+    .Ok(move out)
+}
+
+/// Encodes text-only `Anno` notes (`txtA` / `txtC`, UTF-16BE with BOM).
+pub fn encode_anno(an: PsdAnnotations, order: codec_io.ByteOrder) -> Result<Vec<u8>, PsdError> {
+    if an.notes.len() > PSD_MAX_ANNOTATIONS {
+        return .Err(PsdError.limit("psd.anno_limit", "Anno count exceeds limit"))
+    }
+    let w = codec_io.BinWriter.with_limit(order, PSD_MAX_ANNO_TOTAL_BYTES)
+    w.write_u16(2u16)
+    w.write_u16(1u16)
+    w.write_u32(an.notes.len().to_u32())
+    let i: u64 = 0u64
+    while i < an.notes.len() {
+        let n = an.notes[i]
+        let rec_start = w.len()
+        w.write_u32(0u32) // placeholder (8BPS record length including this u32)
+        w.write_fourcc(['t', 'x', 't', 'A'])
+        w.write_u8(if n.open { 1u8 } else { 0u8 })
+        w.write_u8(n.flags)
+        w.write_u16(1u16)
+        w.write_i32(n.icon_rect.top); w.write_i32(n.icon_rect.left)
+        w.write_i32(n.icon_rect.bottom); w.write_i32(n.icon_rect.right)
+        w.write_i32(n.popup_rect.top); w.write_i32(n.popup_rect.left)
+        w.write_i32(n.popup_rect.bottom); w.write_i32(n.popup_rect.right)
+        n.color.write(mut w)
+        let ab = to_pascal_ascii_bytes(n.author)
+        let nb = to_pascal_ascii_bytes(n.name)
+        let db = to_pascal_ascii_bytes(n.mod_date)
+        if w.write_pascal_bytes(ab.view_of(), 2u64) is .Err(m) { return .Err(PsdError.malformed("psd.encode_anno", m)) }
+        if w.write_pascal_bytes(nb.view_of(), 2u64) is .Err(m) { return .Err(PsdError.malformed("psd.encode_anno", m)) }
+        if w.write_pascal_bytes(db.view_of(), 2u64) is .Err(m) { return .Err(PsdError.malformed("psd.encode_anno", m)) }
+        let clean = adj_sanitize_note_text(n.text)
+        let units = std.utf16.utf8_to_utf16(clean)
+        let tbytes = psd_add_u64(2u64, psd_mul_u64(units.len(), 2u64, "Anno text")?, "Anno BOM")?
+        if tbytes > PSD_MAX_ANNO_TEXT_BYTES {
+            return .Err(PsdError.limit("psd.anno_text_limit", "Anno note text exceeds 64 KiB"))
+        }
+        // 8BPS data-section length includes itself (4) + `txtC` (4) + text length (4).
+        w.write_u32((12u64 + tbytes).to_u32())
+        w.write_fourcc(['t', 'x', 't', 'C'])
+        w.write_u32(tbytes.to_u32())
+        w.write_u8(0xFEu8); w.write_u8(0xFFu8)
+        let ui: u64 = 0u64
+        while ui < units.len() {
+            w.write_u16_be(units[ui])
+            ui += 1u64
+        }
+        let rlen = w.len() - rec_start
+        if w.patch_u32(rec_start, rlen.to_u32()) is .Err(m) { return .Err(PsdError.malformed("psd.encode_anno", m)) }
+        i += 1u64
+    }
+    match w.finish() {
+        .Ok(v) => .Ok(move v)
+        .Err(m) => .Err(PsdError.limit("psd.anno_limit", m))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "codec_psd.adjust: all 18 adjustments + clrd/grnA, fills, B-M25 keys, extd/extn, artd, Anno, and fuzz" {
+    let lim = codec_io.CodecLimits.browser()
+    let caps = psd_desc_caps(lim)
+
+    // 1. levl (29 base + Lvls v3 trailer -> 31 records)
+    let lrecs: Vec<PsdLevelRec> = []
+    let i: u64 = 0u64
+    while i < 31u64 {
+        lrecs.push(PsdLevelRec { in_lo: (i * 2u64).to_u16(), in_hi: 240u16, out_lo: 5u16, out_hi: 250u16, gamma: 125u16 })
+        i += 1u64
+    }
+    let lv = PsdAdjustment.Levels(PsdLevels { records: move lrecs, has_extra_trailer: true })
+    let .Ok(lvb) = encode_adjustment_block(lv, .Big) else { assert false; return }
+    let .Ok(.Levels(lv2)) = parse_adjustment_block(['l', 'e', 'v', 'l'], lvb.view_of(), .Big, lim) else { assert false; return }
+    assert lv2.records.len() == 31u64 && lv2.has_extra_trailer && lv2.records[30u64].in_lo == 60u16
+    assert lv.to_doc_adjustment(1u32).kind is .Levels
+
+    // 2. curv (points + Crv  v4 trailer, plus 256 B map)
+    let cv = PsdCurves {
+        is_map: false,
+        version: 1u16,
+        curves: [
+            PsdCurveChannel { channel: 0u16, points: [PsdCurvePt { input: 0u16, output: 10u16 }, PsdCurvePt { input: 255u16, output: 240u16 }] },
+            PsdCurveChannel { channel: 4u16, points: [PsdCurvePt { input: 0u16, output: 0u16 }, PsdCurvePt { input: 128u16, output: 180u16 }] },
+        ],
+        extra_curves: [
+            PsdCurveChannel { channel: 33u16, points: [PsdCurvePt { input: 0u16, output: 20u16 }, PsdCurvePt { input: 255u16, output: 200u16 }] },
+        ],
+    }
+    let .Ok(cvb) = encode_curv(cv, .Big) else { assert false; return }
+    let .Ok(cv2) = parse_curv(cvb.view_of(), .Big) else { assert false; return }
+    assert cv2.curves.len() == 2u64 && cv2.curves[0u64].points[0u64].output == 10u16 && cv2.curves[1u64].channel == 4u16
+    assert cv2.extra_curves.len() == 1u64 && cv2.extra_curves[0u64].channel == 33u16
+    let cv_doc = PsdAdjustment.Curves(move cv2).to_doc_adjustment(2u32)
+    assert cv_doc.curve_rgb.len() == 2u64 && cv_doc.curve_k.len() == 2u64
+
+    let lut256 = Vec.zeroed_u8(256u64)
+    i = 0u64
+    while i < 256u64 { lut256[i] = (255u64 - i).to_u8(); i += 1u64 }
+    let cvm = PsdCurves { is_map: true, version: 1u16, curves: [PsdCurveChannel { channel: 0u16, map: move lut256 }] }
+    let .Ok(cvmb) = encode_curv(cvm, .Big) else { assert false; return }
+    let .Ok(cvm2) = parse_curv(cvmb.view_of(), .Big) else { assert false; return }
+    assert cvm2.is_map && cvm2.curves[0u64].map[0u64] == 255u8
+    let cvm_doc = PsdAdjustment.Curves(move cvm2).to_doc_adjustment(6u32)
+    assert cvm_doc.curve_mode == photo.CURVE_MODE_FREEHAND
+    let cvs_doc = PsdAdjustment.Curves(PsdCurves { is_map: false, version: 1u16 }).to_doc_adjustment(7u32)
+    assert cvs_doc.curve_mode == photo.CURVE_MODE_NATURAL_CUBIC
+    let .Ok(cve_b) = encode_curv(PsdCurves { version: 1u16 }, .Big) else { assert false; return }
+    assert cve_b.len() == 17u64 && codec_io.fourcc_eq(codec_io.ByteOrder.Big.load_fourcc(cve_b.view_of(), 7u64), "Crv ")
+
+    // 3 & 4. hue  (v4 scales H * 1.8) and hue2 (always exported as hue2)
+    let hs = PsdHueSat { colorize: false, master_hsl: [50i16, -20i16, 15i16], extra_tail: [1u8, 2u8, 3u8, 4u8] }
+    let hsb = encode_hue2(hs, .Big)
+    let .Ok(hs_v4) = parse_hue(hsb.view_of(), true, .Big) else { assert false; return }
+    assert hs_v4.master_hsl[0] == 90i16 && hs_v4.from_legacy_v4
+    let .Ok(hs_v5) = parse_hue(hsb.view_of(), false, .Big) else { assert false; return }
+    assert hs_v5.master_hsl[0] == 50i16 && hs_v5.extra_tail.len() == 4u64
+    assert codec_io.fourcc_eq(PsdAdjustment.HueSat(move hs_v4).key(), "hue2")
+
+    // 5 & 6. brit + CgEd (`means` key per B-M25!)
+    let br = PsdBrightnessContrast { brightness: -30i16, contrast: 45i16, mean: 140u16, lab_only: true }
+    assert parse_brit(encode_brit(br, .Big).view_of(), .Big) == .Ok(br)
+    let cg = PsdContentGenExtra { version: 1i32, brightness: 120i32, contrast: -25i32, means: 111i32, lab: false, use_legacy: false, auto_flag: true, has_means: true }
+    let .Ok(cgb) = encode_cged(cg, .Big) else { assert false; return }
+    // Verify wire uses `means` (not `Mean`).
+    let .Ok((cga, cgr, _)) = psd_desc_read_v16(cgb.view_of(), 0u64, .Big, caps, "t") else { assert false; return }
+    assert cga.get_i32(cgr, "means") == .Some(111i32) && cga.get(cgr, "Mean") is .None
+    assert parse_cged(cgb.view_of(), .Big, caps) == .Ok(cg)
+    assert parse_cged_opt(cgb.view_of(), .Big, caps) == .Ok(.Some(cg))
+    let cg_nm = PsdContentGenExtra { version: 1i32, brightness: 5i32, contrast: -3i32, has_means: false }
+    let .Ok(cg_nmb) = encode_cged(cg_nm, .Big) else { assert false; return }
+    assert parse_cged(cg_nmb.view_of(), .Big, caps) == .Ok(cg_nm)
+    let pa = codec_io.DescArena.new()
+    let pv = pa.push_long(1i32); let pk = pa.push_long(1i32)
+    let proot = pa.push_obj("", false, codec_io.DescKey.fourcc("null"), [psd_de4("Vrsn", pv), psd_dei("presetKind", pk)])
+    let .Ok(pbytes) = psd_desc_write_v16(pa, proot, .Big, "t") else { assert false; return }
+    assert parse_cged_opt(pbytes.view_of(), .Big, caps) == .Ok(.None)
+
+    // 7. expA (including NaN rejection)
+    let ex = PsdExposure { exposure: 1.5f32, offset: -0.05f32, gamma: 1.2f32 }
+    assert parse_expa(encode_expa(ex, .Little).view_of(), .Little) == .Ok(ex)
+    let bad_ex = encode_expa(ex, .Big)
+    bad_ex[2u64] = 0x7Fu8; bad_ex[3u64] = 0xC0u8
+    assert parse_expa(bad_ex.view_of(), .Big) is .Err(_)
+
+    // 8. vibA with temperature/tint/useLegacy (B-M25)
+    let vb = PsdVibrance { vibrance: 35i32, saturation: -10i32, temperature: .Some(22i32), tint: .Some(-8i32), use_legacy: .Some(false) }
+    let .Ok(vbb) = encode_viba(vb, .Big) else { assert false; return }
+    assert parse_viba(vbb.view_of(), .Big, caps) == .Ok(vb)
+    assert PsdAdjustment.Vibrance(vb).to_doc_adjustment(3u32).kind is .ColorVibrance
+    let vb_old = PsdVibrance { vibrance: 10i32, saturation: 5i32 }
+    assert PsdAdjustment.Vibrance(vb_old).to_doc_adjustment(4u32).kind is .Vibrance
+
+    // 9..13. blnc, blwh, nvrt, post, thrs
+    let cb = PsdColorBalance { shadows: [-10i16, 0i16, 10i16], midtones: [5i16, -5i16, 20i16], highlights: [1i16, 2i16, 3i16], preserve_lum: false }
+    assert parse_blnc(encode_blnc(cb, .Big).view_of(), .Big) == .Ok(cb)
+    let bw = PsdBlackWhite { red: 80i32, yellow: 120i32, green: -10i32, cyan: 30i32, blue: 15i32, magenta: 90i32, use_tint: true, tint_color: .Rgb { r: 200.0, g: 180.0, b: 140.0 }, preset_kind: 2i32, preset_file_name: "warm.blw" }
+    let .Ok(bwb) = encode_blwh(bw, .Big) else { assert false; return }
+    assert parse_blwh(bwb.view_of(), .Big, caps) == .Ok(bw)
+    assert parse_adjustment_block(['n', 'v', 'r', 't'], [], .Big, lim) == .Ok(.Invert)
+    assert parse_post(encode_post(PsdPosterize { levels: 12u16 }, .Big).view_of(), .Big) == .Ok(PsdPosterize { levels: 12u16 })
+    assert parse_thrs(encode_thrs(PsdThreshold { level: 200u16 }, .Big).view_of(), .Big) == .Ok(PsdThreshold { level: 200u16 })
+
+    // 14. grdm v3 (with Perceptual method)
+    let gm = PsdGradientMap {
+        version: 3u16, reverse: true, dither: true, method: .Some(.Perceptual),
+        gradient: PsdGradient {
+            name: "Map",
+            smoothness: 4096.0,
+            color_stops: [
+                PsdGradColorStop { location: 0u32, midpoint: 50u32, color: .Rgb { r: 0.0, g: 0.0, b: 0.0 } },
+                PsdGradColorStop { location: 4096u32, midpoint: 50u32, color: .Rgb { r: 255.0, g: 255.0, b: 255.0 } },
+            ],
+            opacity_stops: [
+                PsdGradOpacityStop { location: 0u32, midpoint: 50u32, opacity_pct: 100.0 },
+                PsdGradOpacityStop { location: 4096u32, midpoint: 50u32, opacity_pct: 100.0 },
+            ],
+        },
+    }
+    let .Ok(gmb) = encode_grdm(gm, .Big) else { assert false; return }
+    let .Ok(gm2) = parse_grdm(gmb.view_of(), .Big) else { assert false; return }
+    assert gm2.version == 3u16 && gm2.reverse && gm2.dither && gm2.method == .Some(.Perceptual) && gm2.gradient.color_stops.len() == 2u64
+
+    // 15..18. selc, mixr (44 B + 14 B mono), phfl (v2 & v3), clrL (with path sanitization)
+    let sc = PsdSelectiveColor { method: 1u16 }
+    sc.ranges[1u64] = [-20i16, 10i16, 30i16, -5i16]
+    assert parse_selc(encode_selc(sc, .Big).view_of(), .Big) == .Ok(sc)
+    let cm = PsdChannelMixer { monochrome: true, rows: [[40i16, 40i16, 20i16, 0i16, 5i16]] }
+    let cmb = encode_mixr(cm, .Big)
+    assert cmb.len() == 44u64
+    let .Ok(cm2) = parse_mixr(cmb.view_of()[0u64..14u64], .Big) else { assert false; return }
+    assert cm2.monochrome && cm2.rows.len() == 1u64 && cm2.rows[0u64][4] == 5i16
+    let pf3 = PsdPhotoFilter { version: 3u16, xyz: [32768i32, 32768i32, 32768i32], density: 40u32, preserve_lum: true }
+    assert parse_phfl(encode_phfl(pf3, .Big).view_of(), .Big) == .Ok(pf3)
+    let pf3_doc = PsdAdjustment.PhotoFilter(pf3).to_doc_adjustment(5u32)
+    assert pf3_doc.params.p0 > 0.99f32 && pf3_doc.params.p1 > 0.99f32 && pf3_doc.params.p2 > 0.99f32
+    let pf2 = PsdPhotoFilter { version: 2u16, color: codec_io.Color10.rgb(65535u16, 0u16, 0u16), density: 50u32, preserve_lum: false }
+    let .Ok(pf2r) = parse_phfl(encode_phfl(pf2, .Big).view_of(), .Big) else { assert false; return }
+    assert pf2r.version == 2u16 && pf2r.density == 50u32 && !pf2r.preserve_lum
+    let cl = PsdColorLookup {
+        lookup_type: "3DLUT", name: "Film", lut_format: "LUTFormatCUBE",
+        lut_file_name: "../../evil.cube", lut_data: ['L', 'U', 'T'], dither: true,
+    }
+    let .Ok(clb) = encode_clrl(cl, .Big) else { assert false; return }
+    let .Ok(cl2) = parse_clrl(clb.view_of(), .Big, lim) else { assert false; return }
+    assert cl2.lut_data.len() == 3u64 && cl2.dither && path_safe.is_valid_leaf(cl2.lut_file_name)
+    let exp_lh = std.enc.hex_32(std.crypto.sha256(['L', 'U', 'T']))
+    assert cl2.lut_blob_hash == exp_lh
+    let cl_doc = PsdAdjustment.ColorLookup(move cl2).to_doc_adjustment(8u32)
+    assert cl_doc.lut_asset == exp_lh
+    let cg_leg = PsdAdjustment.ContentGenExtra(PsdContentGenExtra { brightness: 50i32, contrast: 25i32, use_legacy: true }).to_doc_adjustment(9u32)
+    assert std.f32.abs(cg_leg.params.p0 - 0.5f32) < 1.0e-5f32
+    let cg_mod = PsdAdjustment.ContentGenExtra(PsdContentGenExtra { brightness: 75i32, contrast: 25i32, use_legacy: false }).to_doc_adjustment(10u32)
+    assert std.f32.abs(cg_mod.params.p0 - 0.5f32) < 1.0e-5f32
+
+    // 19 & 20. clrd & grnA (B-M25)
+    let cd = PsdClarityDehaze { version: 1i32, clarity: 25.0, dehaze: -15.0 }
+    let .Ok(cdb) = encode_clrd(cd, .Big) else { assert false; return }
+    assert parse_clrd(cdb.view_of(), .Big, caps) == .Ok(cd)
+    let ga = PsdGrainAdjust { version: 1i32, amount: 30.0, size: 40.0, roughness: 60.0, seed: 7i32 }
+    let .Ok(gab) = encode_grna(ga, .Big) else { assert false; return }
+    assert parse_grna(gab.view_of(), .Big, caps) == .Ok(ga)
+
+    // 21. SoCo / GdFl (gradientsInterpolationMethod + gs99) / PtFl
+    let soco = PsdFillContent.Solid(PsdSolidFill { color: .Cmyk { c: 10.0, m: 20.0, y: 30.0, k: 40.0 } })
+    let .Ok(socob) = encode_fill_block(soco, .Big) else { assert false; return }
+    assert parse_fill_block(['S', 'o', 'C', 'o'], socob.view_of(), .Big, caps) == .Ok(soco)
+
+    let gdfl = PsdFillContent.Gradient(PsdGradientFill {
+        gradient: gm.gradient.clone_grad(),
+        grad_type: .Reflected, angle_deg: 45.0, scale_pct: 120.0,
+        offset: geom.Pt { x: 5.0, y: -5.0 }, reverse: true, dither: true, align: false,
+        interp_method: .Some(.Smooth),
+    })
+    let .Ok(gdflb) = encode_fill_block(gdfl, .Big) else { assert false; return }
+    let .Ok((gda, gdr, _)) = psd_desc_read_v16(gdflb.view_of(), 0u64, .Big, caps, "t") else { assert false; return }
+    assert gda.get_enum_val(gdr, "gradientsInterpolationMethod") == .Some("Smoo")
+    assert parse_fill_block(['G', 'd', 'F', 'l'], gdflb.view_of(), .Big, caps) == .Ok(gdfl)
+
+    let ptfl = PsdFillContent.Pattern(PsdPatternFill {
+        pattern: PsdPatternRef { name: "Dots", id: "uuid-123" },
+        scale_pct: 75.0, angle_deg: 15.0, phase: geom.Pt { x: 2.0, y: 3.0 }, align: true, linked: false,
+    })
+    let .Ok(ptflb) = encode_fill_block(ptfl, .Big) else { assert false; return }
+    assert parse_fill_block(['P', 't', 'F', 'l'], ptflb.view_of(), .Big, caps) == .Ok(ptfl)
+
+    // 22. brst, extd/extn width, per-layer artb vs global artd (B-m13, B-m15)
+    let brst = PsdChannelRestrictions { channels: [0u32, 2u32] }
+    let .Ok(brstb) = encode_brst(brst, .Big) else { assert false; return }
+    assert parse_brst(brstb.view_of(), .Big) == .Ok(brst)
+    let .Ok(eb64) = parse_ext_block(['e', 'x', 't', 'd'], [1u8, 2u8], PsdExtWidth { is_u64_len: true, is_8b64: true }, .Big, caps) else { assert false; return }
+    let .Ok(eb32) = parse_ext_block(['e', 'x', 't', 'n'], [3u8, 4u8], PsdExtWidth {}, .Big, caps) else { assert false; return }
+    assert eb64.is_u64_len && !eb32.is_u64_len
+
+    let fb = PsdFrameBlock {
+        key: ['a', 'r', 't', 'b'],
+        rect: PsdRectF { top: 0.0, left: 0.0, bottom: 800.0, right: 1200.0 },
+        bg_type: 4i32, color: .Some(.Rgb { r: 240.0, g: 240.0, b: 245.0 }),
+        guide_indices: [0i32, 3i32], preset_name: "Web",
+    }
+    let .Ok(fbb) = encode_frame_block(fb, .Big) else { assert false; return }
+    assert parse_frame_block(['a', 'r', 't', 'b'], fbb.view_of(), .Big, caps) == .Ok(fb)
+
+    let gart = PsdGlobalFrameSettings { auto_nest: .Some(true), auto_expand: .Some(false), guide_indices: [1i32] }
+    let .Ok(gartb) = encode_global_artd(gart, .Big) else { assert false; return }
+    let .Ok(gart2) = parse_global_artd(gartb.view_of(), .Big, caps) else { assert false; return }
+    assert gart2.auto_nest == .Some(true) && gart2.auto_expand == .Some(false) && gart2.guide_indices.len() == 1u64
+
+    // 23. Anno text-only + skip sndA
+    let an = PsdAnnotations {
+        notes: [PsdAnnotation {
+            open: true,
+            icon_rect: PsdRect { top: 10i32, left: 20i32, bottom: 30i32, right: 40i32 },
+            author: "Ada", name: "N1", mod_date: "2026-12-31", text: "Hello\nworld!",
+        }],
+    }
+    let .Ok(anb) = encode_anno(an, .Big) else { assert false; return }
+    let iss: Vec<doc.ImportIssue> = []
+    let .Ok(an2) = parse_anno(anb.view_of(), .Big, mut iss) else { assert false; return }
+    assert an2.notes.len() == 1u64 && an2.notes[0u64].text == "Hello\nworld!" && an2.notes[0u64].author == "Ada"
+    assert std.bytes.load_u32_be(anb.view_of(), 8u64).to_u64() + 8u64 == anb.len()
+    // Two packed notes where record 0 length is 2 mod 4 (no 4-byte inter-record padding).
+    let an_two = PsdAnnotations {
+        notes: [
+            PsdAnnotation { open: true, author: "Ada", name: "", mod_date: "D:20261231", text: "Hi" },
+            PsdAnnotation { open: false, author: "Bob", name: "", mod_date: "D:20261231", text: "Second" },
+        ],
+    }
+    let .Ok(an_twob) = encode_anno(an_two, .Big) else { assert false; return }
+    assert (std.bytes.load_u32_be(an_twob.view_of(), 8u64) % 4u32) == 2u32
+    let .Ok(an_two2) = parse_anno(an_twob.view_of(), .Big, mut iss) else { assert false; return }
+    assert an_two2.notes.len() == 2u64 && an_two2.notes[1u64].text == "Second"
+    // Append a sndA record and confirm it is skipped (never decoded/executed).
+    let sw = codec_io.BinWriter.be()
+    sw.write_u16(2u16); sw.write_u16(1u16); sw.write_u32(1u32)
+    sw.write_u32(8u32); sw.write_fourcc(['s', 'n', 'd', 'A']); sw.write_u32(0xDEAD_BEEFu32)
+    let .Ok(ans) = parse_anno(sw.into_vec().view_of(), .Big, mut iss) else { assert false; return }
+    assert ans.notes.is_empty() && ans.skipped_non_text == 1u32
+    assert has_psd_issue(iss.view_of(), "psd.anno_non_text_skipped")
+
+    // 24. Truncation & byte-flip fuzz across representative payloads (0 traps).
+    let samples: Vec<([u8; 4], Vec<u8>)> = [
+        (['l', 'e', 'v', 'l'], lvb),
+        (['c', 'u', 'r', 'v'], cvb),
+        (['g', 'r', 'd', 'm'], gmb),
+        (['C', 'g', 'E', 'd'], cgb),
+        (['v', 'i', 'b', 'A'], vbb),
+        (['c', 'l', 'r', 'L'], clb),
+    ]
+    let si: u64 = 0u64
+    while si < samples.len() {
+        let (k, buf) = samples[si]
+        let cut: u64 = 0u64
+        while cut < buf.len() {
+            let _ = parse_adjustment_block(k, buf.view_of()[0u64..cut], .Big, lim)
+            cut += if buf.len() > 64u64 { 7u64 } else { 1u64 }
+        }
+        let mutb = psd_copy_bytes(buf.view_of())
+        let fi: u64 = 0u64
+        while fi < mutb.len() {
+            let orig = mutb[fi]
+            mutb[fi] = orig ^ 0xFFu8
+            let _ = parse_adjustment_block(k, mutb.view_of(), .Big, lim)
+            mutb[fi] = orig
+            fi += if mutb.len() > 64u64 { 11u64 } else { 3u64 }
+        }
+        si += 1u64
+    }
+    let ac: u64 = 0u64
+    while ac < anb.len() {
+        let _ = parse_anno(anb.view_of()[0u64..ac], .Big, mut iss)
+        ac += 3u64
+    }
+}
